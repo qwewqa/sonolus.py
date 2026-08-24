@@ -1,6 +1,6 @@
 ---
 name: docstrings-and-comments
-description: Read before writing a docstring, a prose comment, or a docs/ page in this repo. Docstrings in sonolus/script/*.py and doc_stubs/*.pyi are published API text read by engine authors, and the house rules diverge from Google style: the section order is inverted, Note and Usage come before Args, dunder members render, Raises is never used, __init__ never carries a docstring, and there are three things a published docstring must never do. Also covers the durability bar a # comment must clear and which half of a fact belongs in a comment rather than the docstring. This is the authoring skill: to judge prose that already exists, in a diff or a review, use reviewing-prose.
+description: "Read before writing a docstring, a prose comment, or a docs/ page in this repo. Docstrings in sonolus/script/*.py and doc_stubs/*.pyi are published API text read by engine authors, and the house rules diverge from Google style: the section order is inverted, Note and Usage come before Args, dunder members render, Raises is never used, __init__ never carries a docstring, and there are three things a published docstring must never do. Also covers the durability bar a # comment must clear and which half of a fact belongs in a comment rather than the docstring. This is the authoring skill: to judge prose that already exists, in a diff or a review, use reviewing-prose."
 ---
 
 # Docstrings and comments

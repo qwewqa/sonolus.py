@@ -1,6 +1,6 @@
 ---
 name: reviewing-prose
-description: Read when judging docstrings, comments, or docs/ pages that already exist rather than writing new ones: reviewing a diff or a PR, doing a self-review pass before declaring work done, following up on /code-review or /simplify, deciding whether a comment is worth keeping, or trimming comments that do not meet this repo's bar. Gives the observable signature of each violation as it appears in a diff, the list of comments that read as redundant but are load-bearing and must not be deleted, and the report-then-trim order that keeps a review pass from silently under-reporting.
+description: "Read when judging docstrings, comments, or docs/ pages that already exist rather than writing new ones: reviewing a diff or a PR, doing a self-review pass before declaring work done, following up on /code-review or /simplify, deciding whether a comment is worth keeping, or trimming comments that do not meet this repo's bar. Gives the observable signature of each violation as it appears in a diff, the list of comments that read as redundant but are load-bearing and must not be deleted, and the report-then-trim order that keeps a review pass from silently under-reporting."
 ---
 
 # Reviewing prose
