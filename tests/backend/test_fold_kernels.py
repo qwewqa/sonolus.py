@@ -199,11 +199,11 @@ def test_round_negative_half_is_positive_zero():
     assert _bits(got) == _bits(0.0)  # +0.0, not -0.0 (oracle returns Python int 0)
 
 
-@pytest.mark.parametrize("bad", [math.inf, -math.inf, math.nan])
+@pytest.mark.parametrize("x", [math.inf, -math.inf, math.nan])
 @pytest.mark.parametrize("op", [Op.Round, Op.Ceil, Op.Floor, Op.Trunc])
-def test_round_family_inf_nan_not_constant(op, bad):
-    assert kernels.fold(op, [bad]) is None  # math.ceil/round(inf/nan) raises
-    check(op, [bad])
+def test_rounding_preserves_nonfinite_inputs(op, x):
+    assert same_bits(kernels.fold(op, [x]), x)
+    check(op, [x])
 
 
 @pytest.mark.parametrize(

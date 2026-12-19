@@ -501,7 +501,8 @@ class Interpreter:
             case Op.Arctan2:
                 return math.atan2(self.run(args[0]), self.run(args[1]))
             case Op.Ceil:
-                return math.ceil(self.run(args[0]))
+                x = self.run(args[0])
+                return math.ceil(x) if math.isfinite(x) else x
             case Op.Clamp:
                 x, a, b = (self.run(arg) for arg in args)
                 return max(a, min(b, x))
@@ -566,7 +567,8 @@ class Interpreter:
             case Op.Equal:
                 return 1.0 if self.run(args[0]) == self.run(args[1]) else 0.0
             case Op.Floor:
-                return math.floor(self.run(args[0]))
+                x = self.run(args[0])
+                return math.floor(x) if math.isfinite(x) else x
             case Op.Frac:
                 result = self.run(args[0]) % 1
                 return result if result >= 0 else result + 1
@@ -664,7 +666,8 @@ class Interpreter:
                 from_min, from_max, to_min, to_max, value = (self.run(arg) for arg in args)
                 return to_min + (to_max - to_min) * max(0, min(1, (value - from_min) / (from_max - from_min)))
             case Op.Round:
-                return round(self.run(args[0]))
+                x = self.run(args[0])
+                return round(x) if math.isfinite(x) else x
             case Op.Set:
                 block, index, value = (self.run(arg) for arg in args)
                 block, index = self.ensure_int(block), self.ensure_int(index)
@@ -739,7 +742,8 @@ class Interpreter:
             case Op.Tanh:
                 return math.tanh(self.run(args[0]))
             case Op.Trunc:
-                return math.trunc(self.run(args[0]))
+                x = self.run(args[0])
+                return math.trunc(x) if math.isfinite(x) else x
             case Op.Unlerp:
                 lo, hi, value = (self.run(arg) for arg in args)
                 return (value - lo) / (hi - lo)

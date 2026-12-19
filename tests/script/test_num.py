@@ -1,4 +1,4 @@
-from math import inf
+from math import ceil, floor, inf, trunc
 
 import pytest
 from hypothesis import given
@@ -53,6 +53,34 @@ def test_infinite_bounds(bound):
         return Array(-2 * x, (1 - x) / 2, 3 / x, min(x, 4), x < 0)
 
     assert run_and_validate(fn) == Array(-bound, -bound, 0, min(bound, 4), bound < 0)
+
+
+@pytest.mark.parametrize("bound", [inf, -inf])
+@pytest.mark.parametrize("op", [floor, ceil, trunc, int, round])
+def test_round_infinity(op, bound):
+    def fn():
+        return op(bound) == bound and op(bb(bound)) == bound
+
+    assert run_compiled(fn)
+
+
+@pytest.mark.parametrize("bound", [inf, -inf])
+def test_round_infinity_with_digits(bound):
+    def fn():
+        return round(bound, 2) == bound and round(bb(bound), 2) == bound
+
+    assert run_compiled(fn)
+
+
+@pytest.mark.parametrize("bound", [inf, -inf])
+@pytest.mark.parametrize("divisor", [1, -1, 2, -2])
+def test_floor_division_with_infinity(bound, divisor):
+    def fn():
+        x = bb(bound)
+        quotient = bound / divisor
+        return bound // divisor == quotient and x // divisor == quotient and divisor // bound == 0 and divisor // x == 0
+
+    assert run_compiled(fn)
 
 
 def are_valid_pow_operands(a, b):
