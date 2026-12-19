@@ -21,7 +21,7 @@ Instr (AoS)               one array; per-block slice == the initial schedule
                   const_is_int).
 * block     i32   owning block id.
 * arg_start i32   start index into ``args`` (operand value-ids).
-* nargs     i16   operand count.
+* nargs     i32   operand count.
 * aux       i32   op-specific: OPX_CONST -> const id; OPX_GET/OPX_SET ->
                   place id; runtime ops -> normally unused (-1), EXCEPT the
                   place-based fused RMW ops (Set<BinOp>/IncrementPost/
@@ -155,7 +155,7 @@ Ownership: every buffer is owned by ``Func`` and freed once in ``__dealloc__``.
 Growth doubles capacity via realloc. No per-node allocation.
 """
 
-from libc.stdint cimport int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t
+from libc.stdint cimport int32_t, int64_t, uint8_t, uint16_t, uint32_t
 
 from sonolus.backend._opt._khash cimport kh_i64i32_t
 
@@ -165,7 +165,7 @@ cdef struct Instr:
     uint8_t flags
     int32_t block
     int32_t arg_start
-    int16_t nargs
+    int32_t nargs
     int32_t aux
 
 
@@ -294,6 +294,7 @@ cdef class Func:
 
     # Growable-buffer + interning + marshal helpers (implemented in ir.pyx).
     cdef int32_t _alloc_instr(self) except -1
+    cdef int32_t _alloc_args(self, Py_ssize_t count) except -1
     cdef int32_t _emit(self, uint16_t op, uint8_t flags, int32_t block, int32_t aux, list arg_vids) except -1
     cdef int32_t _intern_const(self, double d) except -1
     cdef int _allocate_graph(self, int64_t blocks, int64_t edge_capacity) except -1

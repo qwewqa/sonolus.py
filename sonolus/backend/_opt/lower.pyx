@@ -32,7 +32,7 @@ The 4096-slot cap raises ``ValueError("Temporary memory limit exceeded")``.
 """
 
 from libc.math cimport INFINITY, fabs, isfinite, nextafterf, signbit
-from libc.stdint cimport INT32_MAX, int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
+from libc.stdint cimport INT32_MAX, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
 from libc.stdlib cimport free, malloc
 from libc.string cimport memcpy, memset
 from libcpp.algorithm cimport sort
@@ -872,7 +872,7 @@ cdef bint _values_equal(Func func, int32_t v1, int32_t v2) except -1:
     # (side-effecting OR merely order-sensitive like Random) is never equal.
     if not (func.instrs[v1].flags & FLAG_PURE):
         return False
-    cdef int16_t n1 = func.instrs[v1].nargs
+    cdef int32_t n1 = func.instrs[v1].nargs
     if n1 != func.instrs[v2].nargs:
         return False
     cdef int32_t s1 = func.instrs[v1].arg_start
@@ -2628,7 +2628,7 @@ cdef class _IfConv:
                         ins[0] = src.instrs[i]
                         ins.block = k
                         ins.arg_start = arg
-                        ins.nargs = <int16_t>incoming[b].size()
+                        ins.nargs = <int32_t>incoming[b].size()
                         for e in incoming[b]:
                             if e < 0:
                                 producer = heads[-e - 1]

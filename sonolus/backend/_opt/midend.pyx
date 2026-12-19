@@ -54,8 +54,7 @@ carried over 1:1, so identity is preserved), which keeps ``verify()`` green and
 lets ``to_basic_blocks`` export it unchanged.
 """
 
-from libc.stdint cimport INT32_MAX, int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
-from libc.stdlib cimport malloc, realloc
+from libc.stdint cimport INT32_MAX, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
 from libc.string cimport memcpy
 from libc.math cimport floor, isfinite, isnan, signbit
 from libcpp.algorithm cimport lower_bound
@@ -1400,18 +1399,11 @@ cdef class _SSABuilder:
                 aux = self.vals[v].aux
                 raw_arg_start = self.vals[v].arg_start
                 nargs = self.vals[v].nargs
-                # A phi has one operand per incoming edge. This path bypasses
-                # _emit's check that the operand count fits in the int16 field.
-                if nargs > 32767:
-                    raise ValueError(
-                        f"instruction operand count {nargs} exceeds the int16 limit (32767); "
-                        f"the arena stores nargs as int16"
-                    )
                 dst.instrs[ni].op = <uint16_t>op
                 dst.instrs[ni].flags = <uint8_t>flags
                 dst.instrs[ni].block = b
                 dst.instrs[ni].arg_start = arg_cursor
-                dst.instrs[ni].nargs = <int16_t>nargs
+                dst.instrs[ni].nargs = nargs
                 dst.instrs[ni].aux = aux
                 for k in range(nargs):
                     o = self.operands[raw_arg_start + k]
@@ -2665,7 +2657,7 @@ cdef Func _build_compacted(Func src, list order, list keep_instr, dict const_ove
                 ins[0] = src.instrs[i]
                 ins.block = k
                 ins.arg_start = arg
-                ins.nargs = <int16_t>incoming[b].size()
+                ins.nargs = <int32_t>incoming[b].size()
                 for ordinal in range(ins.nargs):
                     e = incoming[b][ordinal]
                     operand = phi_operand(src, i, e, positions)
@@ -2705,26 +2697,6 @@ cdef bint _is_c(Func f, int32_t v, double c):
 
 cdef bint _is_positive_zero(Func f, int32_t v):
     return _is_c(f, v, 0.0) and not signbit(f.consts[f.instrs[v].aux])
-
-
-cdef int32_t _gvn_pair_args(Func f, int32_t left, int32_t right) except -1:
-    cdef int32_t start = f.n_args
-    cdef int64_t capacity
-    cdef uint32_t* grown
-    if start > 2147483645:
-        raise OverflowError("instruction operand arena exceeds the int32 index limit")
-    if start + 2 > f.cap_args:
-        capacity = max(<int64_t>f.cap_args * 2, start + 2)
-        capacity = min(capacity, <int64_t>2147483647)
-        grown = <uint32_t*>realloc(f.args, <size_t>capacity * sizeof(uint32_t))
-        if grown == NULL:
-            raise MemoryError()
-        f.args = grown
-        f.cap_args = <int32_t>capacity
-    f.args[start] = <uint32_t>left
-    f.args[start + 1] = <uint32_t>right
-    f.n_args += 2
-    return start
 
 
 def _gvn_instr(Func f, int32_t i, dict avail, list undo, dict subst, list is_bool, list changed):
@@ -2779,7 +2751,7 @@ def _gvn_instr(Func f, int32_t i, dict avail, list undo, dict subst, list is_boo
             a = [a[0], a[2]]
         if op != OP_If:
             f.instrs[i].op = <uint16_t>op
-            f.instrs[i].nargs = <int16_t>n
+            f.instrs[i].nargs = n
             changed[0] = True
     # algebraic identities (binary/unary forms).
     if op == OP_Add and n == 2:
@@ -2919,7 +2891,7 @@ def _collapse_trivial_phis(Func f):
 
 cdef bint _complement_comparisons(Func f):
     cdef list uses = None
-    cdef int32_t i, inner, op, left, right
+    cdef int32_t i, inner, op, left, right, start
     cdef bint changed = False
     for i in range(f.n_instrs):
         if f.instrs[i].op != OP_Not or f.instrs[i].nargs != 1:
@@ -2936,7 +2908,10 @@ cdef bint _complement_comparisons(Func f):
             uses = _value_uses(f)
         if <int32_t>uses[inner] > 1:
             continue
-        f.instrs[i].arg_start = _gvn_pair_args(f, left, right)
+        start = f._alloc_args(2)
+        f.args[start] = left
+        f.args[start + 1] = right
+        f.instrs[i].arg_start = start
         f.instrs[i].op = OP_NotEqual if op == OP_Equal else OP_Equal
         f.instrs[i].nargs = 2
         uses[inner] = <int32_t>uses[inner] - 1
@@ -3580,8 +3555,6 @@ cdef Func _emit_from_model(Func src, list pblocks, list order):
             else:
                 newidx[old] = ni
             if src.instrs[old].op == OPX_PHI:
-                if ninc > 32767:
-                    raise ValueError(f"instruction operand count {ninc} exceeds the int16 limit (32767)")
                 if block.phi_count == 0:
                     block.phi_start = ni
                 block.phi_count += 1
@@ -3606,7 +3579,7 @@ cdef Func _emit_from_model(Func src, list pblocks, list order):
                     ins.flags = 0
                 ins.block = k
                 ins.arg_start = arg
-                ins.nargs = <int16_t>incoming[k].size()
+                ins.nargs = <int32_t>incoming[k].size()
                 for j in range(ins.nargs):
                     e = incoming[k][j]
                     if e == -1:
@@ -4397,10 +4370,10 @@ cdef bint _try_fuse_ptr(Func f, int32_t i, list uc, int32_t naddr, uint16_t get_
         dec_op = OP_DecrementPostShifted
     if vop == <uint16_t>OP_Add and _is_one(f, w):
         f.instrs[i].op = <uint16_t>inc_op
-        f.instrs[i].nargs = <int16_t>naddr
+        f.instrs[i].nargs = naddr
     elif vop == <uint16_t>OP_Subtract and _is_one(f, w):
         f.instrs[i].op = <uint16_t>dec_op
-        f.instrs[i].nargs = <int16_t>naddr
+        f.instrs[i].nargs = naddr
     else:
         f.instrs[i].op = <uint16_t>fused
         f.args[astart + naddr] = <uint32_t>w  # replace the binop operand with w

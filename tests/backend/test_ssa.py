@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import pytest
 
-from sonolus.backend._opt import analysis, ir  # ruff: ignore[import-private-name]
+from sonolus.backend._opt import analysis, driver, ir  # ruff: ignore[import-private-name]
 from sonolus.backend.interpret import Interpreter
 from sonolus.backend.ir import IRConst, IRGet, IRInstr, IRPureInstr, IRSet
 from sonolus.backend.mode import Mode
@@ -531,6 +531,23 @@ def test_parallel_edges_equal_operands():
     # Must not raise "unequal operands"; a phi merging b0 and b1 survives.
     text = _ssa_text(entry)
     assert "phi(" in text
+
+
+def test_phi_with_32768_incoming_edges():
+    switch = BasicBlock(statements=[IRSet(_sc("x"), IRConst(1))], test=IRGet(BlockPlace(500, 0)))
+    other = BasicBlock(statements=[IRSet(_sc("x"), IRConst(2))])
+    join = BasicBlock(statements=[IRInstr(Op.DebugLog, [IRGet(_sc("x"))])])
+    switch.connect_to(other)
+    other.connect_to(join)
+    # The labels are distinct, so skip connect_to's duplicate scan.
+    for label in range(32767):
+        edge = FlowEdge(switch, join, label)
+        switch.outgoing.add(edge)
+        join.incoming.add(edge)
+
+    func = driver._phase_ssa(ir.marshal_in(switch))
+    func.verify()
+    assert func.stats()["phis"] == 1
 
 
 def test_parallel_edges_nan_operands_export():

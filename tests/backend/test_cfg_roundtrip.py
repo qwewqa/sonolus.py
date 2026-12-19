@@ -200,19 +200,13 @@ def test_zero_and_wide_operand_lists_round_trip_in_order():
     assert [arg.value for arg in rt.statements[1].value.args] == [i + 0.5 for i in range(65)]
 
 
-def test_operand_count_beyond_arena_limit_is_rejected():
-    b0 = BasicBlock(statements=[IRSet(_scalar("too_wide"), IRPureInstr(Op.SwitchInteger, [IRConst(0)] * 32768))])
+@pytest.mark.parametrize("width", [32767, 32768, 65537])
+def test_wide_instruction_preserves_its_operand_count(width):
+    b0 = BasicBlock(statements=[IRSet(_scalar("result"), IRPureInstr(Op.SwitchInteger, [IRConst(0)] * width))])
 
-    with pytest.raises(ValueError, match=r"operand count 32768 exceeds the int16 limit"):
-        ir.marshal_in(b0, None, None)
-
-
-def test_exact_arena_operand_limit_is_accepted():
-    b0 = BasicBlock(statements=[IRSet(_scalar("max_width"), IRPureInstr(Op.SwitchInteger, [IRConst(0)] * 32767))])
-
-    func = ir.marshal_in(b0, None, None)
+    func = ir.marshal_in(b0)
     assert func.verify()
-    assert func.stats()["args"] == 32768  # 32767 for SwitchInteger, then one for the enclosing set
+    assert len(ir.to_basic_blocks(func).statements[0].value.args) == width
 
 
 def test_operand_count_beyond_int32_is_rejected_before_narrowing():
@@ -224,7 +218,7 @@ def test_operand_count_beyond_int32_is_rejected_before_narrowing():
 
     b0 = BasicBlock(statements=[IRSet(_scalar("impossible_width"), IRPureInstr(Op.SwitchInteger, HugeArgs()))])
 
-    with pytest.raises(ValueError, match=r"operand count 2147483648 exceeds the int16 limit"):
+    with pytest.raises(OverflowError, match="int32 traversal limit"):
         ir.marshal_in(b0, None, None)
 
 
