@@ -775,9 +775,8 @@ def run_cfg_cleanup(entry, mode=None, callback=None, phi_safe=False):
 # a provably-dead VarArray[Num,1] access). Phis are OPX_PHI instructions with one
 # operand PER INCOMING EDGE, in the incoming-edge contract order (see ir.pxd).
 #
-# Construction runs over Python-level working state (GIL held; correctness-first)
-# then compacts into a fresh tight arena ``Func`` with contiguous per-block instr
-# slices (phis first) so the downstream nogil passes get the flat value-based form.
+# Compact the provisional values into contiguous per-block slices, phis
+# first, after the final trivial-phi substitutions.
 # ==========================================================================
 
 
@@ -1401,8 +1400,8 @@ cdef class _SSABuilder:
                 aux = self.vals[v].aux
                 raw_arg_start = self.vals[v].arg_start
                 nargs = self.vals[v].nargs
-                # Phi operand counts (one per predecessor) are built here, not via
-                # the marshal-guarded _emit, so guard the same int16 nargs field.
+                # A phi has one operand per incoming edge. This path bypasses
+                # _emit's check that the operand count fits in the int16 field.
                 if nargs > 32767:
                     raise ValueError(
                         f"instruction operand count {nargs} exceeds the int16 limit (32767); "
@@ -1493,8 +1492,8 @@ def _seq_parallel_copies(list copies, make_fresh):
     ``copies`` is a list of ``(dst, src)`` with distinct ``dst`` keys (parallel
     semantics: all reads happen before all writes). ``make_fresh()`` yields a
     fresh temp key. Returns an ordered ``(dst, src)`` list for sequential
-    execution. dst keys are temp ids (ints); src keys may be ints (temps) or
-    tuples (const/undef leaves that are never dsts).
+    execution. Destination keys are temp ids. Sources can also be tuples
+    representing constants, undef or inlined runtime-constant trees.
     """
     cdef list pcopy = [(d, s) for (d, s) in copies if d != s]
     if len(pcopy) <= 1:
@@ -1890,13 +1889,8 @@ def run_unssa(entry, mode=None, callback=None):
 # ==========================================================================
 # Mid-end core: SCCP -> simplify/GVN -> DCE, driven once (or twice) per round.
 #
-# All three passes operate on the value-based SSA arena produced by ``build_ssa``
-# and leave it in valid SSA form (verify()-green), so ``out_of_ssa`` consumes the
-# optimized arena unchanged. SCCP and DCE produce fresh compacted arenas (via the
-# shared ``_build_compacted`` rebuilder); GVN rewrites operands in place.
-#
-# The passes run under the GIL (like ``build_ssa`` / ``out_of_ssa``), using
-# Python working state.
+# GVN rewrites operands in place. SCCP and DCE share _build_compacted
+# and can return their input unchanged. All three preserve SSA form.
 # ==========================================================================
 
 cdef inline uint64_t _dbits(double d) noexcept nogil:
@@ -2387,10 +2381,6 @@ cdef class _SCCP:
         self._visit_block_first(entry)
         self._drain()
         self._resolve_top_tests()
-
-    # -- iterative RPO over the surviving (executable) subgraph ------------
-
-    # -- build the rebuild decisions from the fixpoint ---------------------
 
     def decisions(self):
         cdef Func f = self.f
@@ -3457,10 +3447,9 @@ def _run_dce(Func f):
 # ==========================================================================
 # LICM and rewrite_switch -- standard-level SSA passes.
 #
-# Both reshape the CFG on SSA form (phis live). ``rewrite_switch`` rewrites block
-# tests + edge conds/targets, drops dead blocks, and relocates escaping consts to
-# entry; LICM relocates instructions into a fresh preheader block. Both rebuild
-# through the general model-driven rebuilder ``_emit_from_model`` below.
+# Both rebuild through _emit_from_model. LICM moves invariant values into
+# existing or new preheaders. Switch rewriting changes tests and edges,
+# drops dead blocks and moves escaping constants to the entry.
 # ==========================================================================
 
 

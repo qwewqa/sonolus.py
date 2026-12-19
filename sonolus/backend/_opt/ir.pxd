@@ -1,19 +1,10 @@
 # cython: language_level=3
 """Arena IR for the Cython optimizer core.
 
-Declares the flat, arena-allocated IR and the C layout the ``nogil`` passes read
-directly. This ``.pxd`` is the load-bearing contract the mid-end (SSA/SCCP/GVN),
-lowering/allocation, and emission build on.
-
-Design summary (read before extending):
-
-One ``Func`` arena per callback. No global mutable state (op metadata is the
-static ``const`` table in ``_ops_gen``), so the passes are thread-safe by
-construction -- builds are currently serial, and the ``nogil`` annotations are
-kept only to document that GIL-independence, not to spin up threads. All hot
-state is flat C arrays of integer ids; the only Python objects (``names``, the
-temp/place interning dicts, and the khash const-intern map) are touched at the
-marshal boundaries under the GIL and never inside ``nogil`` passes.
+Each pass works on a callback's ``Func`` and can return it or build a new
+arena. The arena owns its buffers and its numeric constant table. Import
+releases the Python place and temp lookup tables once the graph is built.
+Code running without the GIL may read the C arrays and static op metadata.
 
 Everything is index-addressed:
 
@@ -169,9 +160,6 @@ from libc.stdint cimport int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t
 from sonolus.backend._opt._khash cimport kh_i64i32_t
 
 
-cdef int32_t _next_capacity(int32_t cap, int64_t need, size_t elemsize) except -1 nogil
-
-
 cdef struct Instr:
     uint16_t op
     uint8_t flags
@@ -218,17 +206,9 @@ cdef enum:
     FLAG_PINNED = 4
     FLAG_STMT_ROOT = 8
     FLAG_CONST_IS_INT = 16
-    # Set by if-conversion (lower.pyx) on every strictly
-    # pure arm value it hoists into the head block P as an operand subtree of an
-    # ``If``/``Switch`` select. It is a MUST-FOLD contract for treeify (lower.pyx): the
-    # value is single-use by construction and MUST fold into its consuming select
-    # tree -- never materialized to a temp, never duplicated into several temps.
-    # Materialising an arm value would evaluate it UNCONDITIONALLY on both control
-    # paths (e.g. a guarded ``a/b``), which the interpret.py oracle faults on
-    # (ZeroDivisionError) even though the real runtime's lazy ``If`` tolerates it --
-    # i.e. a miscompile. ``_Lower._analyze`` reads this bit and forces FOLD,
-    # overriding any cost/loop rule, and asserts single-use. u8 ``flags`` bit 5;
-    # values 64 and 128 remain free.
+    # If-conversion hoists a single-use arm into a lazy select. _should_fold
+    # must keep the arm inside the select even if its cost favors a temp.
+    # Materializing it would evaluate guarded operations on both paths.
     FLAG_MUST_FOLD = 32
 
 
@@ -352,8 +332,6 @@ cdef class Func:
     cdef object _export_stmt(self, int32_t i, dict names)
     cdef object _export_fused_rmw(self, int32_t i, uint16_t op, dict names)
     cdef _assign_temp_names(self, dict names)
-    # SSA export helpers (_export_ssa / _export_phis / _ssa_* / _dom) are plain
-    # ``def`` methods in ir.pyx -- they run under the GIL at the export boundary.
 
 cdef int32_t shifted_store_op(uint16_t op) noexcept nogil
 cdef bint left_fold_op(uint16_t op) noexcept nogil

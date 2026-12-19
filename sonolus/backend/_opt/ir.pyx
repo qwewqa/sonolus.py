@@ -1,9 +1,7 @@
 # cython: language_level=3
 """Arena IR implementation: interning, marshal in/out, verify, debug entry.
 
-See ir.pxd for the data-layout contract. Marshal in/out hold the GIL (they touch
-Python BasicBlock/IR objects); the flat arena they build/consume is what the
-optimizer passes operate on in nogil regions.
+See ir.pxd for the data layout and ownership rules.
 """
 
 from libc.stdint cimport INT32_MAX, SIZE_MAX, int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
@@ -159,17 +157,15 @@ cdef inline bint _op_pure_c(uint16_t op) noexcept nogil:
 _CANON_NAN = _bits_to_double(_CANON_NAN_BITS)
 
 
-cdef int32_t _next_capacity(int32_t cap, int64_t need, size_t elemsize) except -1 nogil:
+cdef int32_t _next_capacity(int32_t cap, int64_t need, size_t elemsize) except -1:
     # Widen before doubling. Even a representable request can round up past INT32_MAX.
     cdef int64_t newcap = cap if cap > 0 else 8
     if need > INT32_MAX:
-        with gil:
-            raise MemoryError()
+        raise MemoryError()
     while newcap < need:
         newcap *= 2
     if newcap > INT32_MAX or <uint64_t>newcap > SIZE_MAX // elemsize:
-        with gil:
-            raise MemoryError()
+        raise MemoryError()
     return <int32_t>newcap
 
 
