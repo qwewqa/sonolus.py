@@ -1,7 +1,9 @@
 import copy
+import gc
 import json
 import sys
 import types
+import weakref
 from pathlib import Path
 from time import time
 
@@ -507,13 +509,11 @@ def test_rebuild_failure_in_compiled_code_keeps_the_verbose_hint(tmp_path, monke
     assert "--verbose" in _rebuild_output_for(server_state, from_compiled_code, monkeypatch, capsys)
 
 
-def test_server_with_an_ephemeral_port_prints_its_bound_port(tmp_path, monkeypatch, capsys):
+@pytest.fixture
+def local_server_port(monkeypatch):
     from sonolus.build import dev_server
 
     bound_port = 43123
-
-    class StopServingError(Exception):
-        pass
 
     class FakeServer:
         server_address = ("", bound_port)
@@ -525,28 +525,64 @@ def test_server_with_an_ephemeral_port_prints_its_bound_port(tmp_path, monkeypat
             return False
 
         def serve_forever(self):
-            raise StopServingError
+            pass
 
-    monkeypatch.setattr(dev_server, "load_resources_files_to_collection", lambda resources: Collection())
-    monkeypatch.setattr(dev_server, "build_project_to_existing_collection", lambda *args, **kwargs: None)
+        def shutdown(self):
+            pass
+
     monkeypatch.setattr(dev_server, "get_local_ips", lambda: ["192.0.2.1"])
     monkeypatch.setattr(dev_server.socketserver, "TCPServer", lambda *args: FakeServer())
 
-    import sonolus.build.cli
+    return bound_port
 
-    monkeypatch.setattr(sonolus.build.cli, "write_collection", lambda *args, **kwargs: None)
 
-    with pytest.raises(StopServingError):
-        dev_server.run_server(
-            tmp_path,
-            0,
-            None,
-            None,
-            tmp_path / "build",
-            BuildConfig(),
-            Project(engine=Engine(name="dev_server_test_engine", data=EngineData()), resources=tmp_path),
-        )
+def test_server_with_an_ephemeral_port_prints_its_bound_port(tmp_path, monkeypatch, capsys, local_server_port):
+    from sonolus.build import dev_server
 
+    monkeypatch.setattr(dev_server, "load_resources_files_to_collection", lambda resources: Collection())
+    monkeypatch.setattr(dev_server, "build_project_to_existing_collection", lambda *args, **kwargs: None)
+    project = Project(engine=Engine(name="dev_server_test_engine", data=EngineData()), resources=tmp_path)
+    project.dev(tmp_path / "build", port=0)
     output = capsys.readouterr().out
-    assert f"Server started on port {bound_port}" in output
-    assert f"http://192.0.2.1:{bound_port}" in output
+    assert f"Server started on port {local_server_port}" in output
+    assert f"http://192.0.2.1:{local_server_port}" in output
+
+
+def test_server_collects_cycles_after_a_failed_command(tmp_path, monkeypatch, capsys, local_server_port):
+    from sonolus.build import dev_server
+
+    state, _, _ = _make_rollback_server_state(tmp_path, monkeypatch)
+    abandoned = []
+
+    class FailedCommand:
+        def execute(self, server_state):
+            module = types.ModuleType("failed_import")
+            module.cycle = module
+            abandoned.append(weakref.ref(module))
+            raise OSError("cannot write the collection")
+
+    def commands(command_queue, prompt_event):
+        command_queue.put(FailedCommand())
+        command_queue.put(ExitCommand())
+
+    monkeypatch.setattr(dev_server, "command_input_thread", commands)
+    monkeypatch.setattr(dev_server, "build_project_to_existing_collection", lambda *args, **kwargs: None)
+    enabled = gc.isenabled()
+    try:
+        gc.disable()
+        with pytest.raises(SystemExit):
+            dev_server.run_server(
+                tmp_path,
+                0,
+                state.project_module_name,
+                state.core_module_names,
+                state.build_dir,
+                state.config,
+                state.project,
+            )
+        assert len(abandoned) == 1
+        assert abandoned[0]() is None
+    finally:
+        if enabled:
+            gc.enable()
+    assert "cannot write the collection" in capsys.readouterr().out
