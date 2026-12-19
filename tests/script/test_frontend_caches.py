@@ -1,16 +1,11 @@
-"""The wrapped-constant cache must not retain what a later compile can never look up again.
-
-`ConstantValue._parameterized_` mints a class and a singleton per wrapped value and is keyed on the value, so
-an entry for a function object or for a bound method of a per-build instance can never be hit again: a process
-that compiles repeatedly, a dev-server session or a test run, accumulates them for its whole life. Dropping
-entries wholesale is not the answer, because the class a wrapped value is given is its identity, and a Record
-generic over a constant is parameterized on that class. Only an entry nothing holds any more may go.
-"""
+"""Live constants and generic types keep their identity across builds. Unused ones can be collected."""
 
 import gc
 import weakref
+from collections import UserString
 
-from sonolus.script.internal.constant import ConstantValue
+from sonolus.script.array import Array
+from sonolus.script.internal.constant import BasicConstantValue
 from sonolus.script.num import Num
 from sonolus.script.record import Record
 from tests.script.conftest import compile_fn
@@ -39,16 +34,14 @@ def _make_caller():
 
 
 def test_repeated_compiles_do_not_accumulate_wrapped_constants():
-    # Assert on the entries this test mints, not on len(_parameterized_): the dict is process-global and every
-    # other test in the worker adds to it, so a count comparison measures whatever else the worker ran.
     refs = []
     for _ in range(3):
         caller, callee = _make_caller()
+        wrapped = BasicConstantValue.of(callee)
         compile_fn(caller)
-        minted = ConstantValue._parameterized_.get(callee)
-        assert minted is not None, "the compile wrapped no constant for the callee, so this pins nothing"
-        refs.append(weakref.ref(minted))
-        del caller, callee, minted
+        assert BasicConstantValue.of(callee) is wrapped
+        refs.append(weakref.ref(type(wrapped)))
+        del caller, callee, wrapped
     gc.collect()
     assert [ref() for ref in refs] == [None, None, None]
 
@@ -61,3 +54,66 @@ def test_a_constant_still_in_use_keeps_its_class_across_compiles():
     compile_fn(caller)
     gc.collect()
     assert type(_Tagged("tag", 1)) is type(tagged)
+
+
+def test_generic_arguments_can_refer_back_to_the_parameterized_class():
+    class Item(Record):
+        value: Num
+
+    Item.array = Array[Item, 3]
+    Item.tagged = _Tagged[Item]
+    item = weakref.ref(Item)
+    del Item
+    gc.collect()
+    assert item() is None
+
+
+def test_parameter_cache_preserves_private_record_fields():
+    # A private field can have the same mangled name as the cache's own attributes.
+    class ParameterizedClasses[T](Record):
+        __key: T
+
+        def key(self):
+            return self.__key
+
+    assert ParameterizedClasses[Num](3).key() == 3
+
+
+def test_wrapped_constant_can_refer_back_to_its_wrapper():
+    class Tag:
+        __slots__ = ("wrapped",)
+
+    tag = Tag()
+    tag.wrapped = BasicConstantValue.of(tag)
+    wrapper = weakref.ref(type(tag.wrapped))
+    del tag
+    gc.collect()
+    assert wrapper() is None
+
+
+def test_constant_keys_compare_like_dictionary_keys():
+    wrapped = BasicConstantValue.of("test tag")
+    assert BasicConstantValue.of(UserString("test tag")) is wrapped
+    nan = float("nan")
+    assert BasicConstantValue.of(nan) is BasicConstantValue.of(nan)
+
+
+def test_reentrant_parameterization_returns_one_class():
+    inner = None
+    constructing = False
+
+    class Box[T](Record):
+        value: T
+
+        @classmethod
+        def _validate_parameterized_(cls):
+            nonlocal constructing, inner
+            if not constructing:
+                constructing = True
+                inner = Box[Num]
+
+    outer = Box[Num]
+    assert outer is inner
+    del inner
+    gc.collect()
+    assert Box[Num] is outer

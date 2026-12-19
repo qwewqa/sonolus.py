@@ -1,8 +1,8 @@
-from collections.abc import Iterable, MutableMapping
+from collections.abc import Iterable
 from typing import Any, ClassVar, Self
-from weakref import WeakValueDictionary
 
 from sonolus.backend.place import BlockPlace
+from sonolus.script.internal.parameterized import ParameterizedClasses
 from sonolus.script.internal.simple_meta_fn import simple_meta_fn
 from sonolus.script.internal.value import DataValue, Value
 
@@ -36,9 +36,7 @@ def _parameter_name(parameter: Any) -> str:
 class ConstantValue(Value):
     """Wraps a python constant value usable in Sonolus scripts."""
 
-    # Weakly valued, with the key reachable from the class it maps to, so an entry lives exactly as long as
-    # something holds the class minted for its value.
-    _parameterized_: ClassVar[MutableMapping[Any, type[Self]]] = WeakValueDictionary()
+    _parameterized_: ClassVar[ParameterizedClasses[Self]] = ParameterizedClasses()
     _value: ClassVar[Any] = _MISSING
     instance: ClassVar[Self | _Missing] = _MISSING
 
@@ -56,8 +54,7 @@ class ConstantValue(Value):
     def of(cls, value: Any) -> Self:
         parameterized = cls._parameterized_.get(value)
         if parameterized is None:
-            parameterized = cls._get_parameterized(value)
-            cls._parameterized_[value] = parameterized
+            parameterized = cls._parameterized_.setdefault(value, cls._get_parameterized(value))
         # Parameterized classes always have _value set, so calling parameterized()
         # would just return parameterized.instance; return it directly.
         return parameterized.instance
