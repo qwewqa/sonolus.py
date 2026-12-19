@@ -3779,15 +3779,14 @@ cdef bint _licm_is_invariant(
     return False
 
 
-cdef tuple _licm_plan_loop(
+cdef set _licm_plan_loop(
     Func f, Dominators D, LoopForest F, int32_t L, dict placed,
-    const vector[uint8_t]& costs, vector[uint8_t]& movable,
+    const vector[uint8_t]& costs, vector[uint8_t]& movable, vector[int32_t]& members,
 ):
     cdef int32_t header = F.header[L]
     cdef int32_t entry = f.entry_block
     cdef int32_t e, u, vid, b, a, location
     cdef int32_t istart, icount
-    cdef vector[int32_t] members
     if header == entry:
         return None
 
@@ -3858,7 +3857,7 @@ cdef tuple _licm_plan_loop(
     if not H:
         return None
 
-    return (L, header, H)
+    return H
 
 
 cdef Func _licm_apply_batch(Func f, LoopForest F, list loops, dict placed):
@@ -3937,6 +3936,7 @@ def _licm_pass_once(Func f, int32_t max_plans=2147483647, batch_count=None):
     # operand's membership, latch or exit, and new phis are never invariant.
     # Thus only placement (dominance and instruction order) needs updating.
     cdef int32_t header, v, j
+    cdef vector[int32_t] members
     cdef vector[uint8_t] costs, movable
     movable.resize(f.n_instrs)
     _licm_costs(f, costs)
@@ -3944,14 +3944,14 @@ def _licm_pass_once(Func f, int32_t max_plans=2147483647, batch_count=None):
     loops = []
     placed = {}  # value -> (header, 0, rank), before (original block, 1, value)
     for L in range(nl - 1, -1, -1):
-        plan = _licm_plan_loop(f, D, F, L, placed, costs, movable)
-        if plan is None:
+        hoists = _licm_plan_loop(f, D, F, L, placed, costs, movable, members)
+        if hoists is None:
             continue
-        loops.append(L)
         header = F.header[L]
+        loops.append(L)
         # A preheader follows any existing predecessor values and immediately
         # precedes the header. Preserve this order on a second move outward.
-        items = sorted(plan[2], key=lambda x: placed.get(x, (f.instrs[<int32_t>x].block, 1, x)))
+        items = sorted(hoists, key=lambda x: placed.get(x, (f.instrs[<int32_t>x].block, 1, x)))
         for j, v in enumerate(items):
             placed[v] = (header, 0, j)
             # A faulting operand moved out of a descendant no longer needs
