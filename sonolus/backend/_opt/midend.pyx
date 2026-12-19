@@ -138,6 +138,7 @@ from sonolus.backend._opt._ops_gen cimport (
     OP_SetShifted,
     OP_SetSubtractPointed,
     OP_SetSubtractShifted,
+    OP_Sign,
     OP_Sinh,
     OP_Subtract,
     OP_Unlerp,
@@ -1999,6 +2000,22 @@ cdef enum:
     _MAKE_DEFAULT = 2
 
 
+cdef inline bint _f32_changes_test(int32_t op, const double* args, int32_t n) noexcept nogil:
+    cdef int32_t k
+    if n == 2 and op in (OP_Equal, OP_NotEqual, OP_Less, OP_LessOr, OP_Greater, OP_GreaterOr):
+        return _f32_collision(args[0], args[1])
+    if n == 1 and op in (OP_Not, OP_Sign):
+        return _f32_collision(args[0], 0)
+    if op in (OP_And, OP_Or):
+        # Only the tested prefix determines which operand is returned.
+        for k in range(n - 1):
+            if _f32_collision(args[k], 0):
+                return True
+            if (op == OP_And and args[k] == 0) or (op == OP_Or and args[k] != 0):
+                break
+    return False
+
+
 cdef class _SCCP:
     cdef Func f
     cdef vector[uint8_t] kinds
@@ -2181,10 +2198,7 @@ cdef class _SCCP:
         if saw_top:
             return _LAT_TOP
         if op < OP_RUNTIME_COUNT and SONOLUS_OP_FOLDABLE[op] != 0:
-            if (n == 2 and op in (OP_Equal, OP_NotEqual, OP_Less, OP_LessOr, OP_Greater, OP_GreaterOr)
-                    and _f32_collision(buf[0], buf[1])):
-                return _LAT_BOTTOM
-            if n == 1 and op == OP_Not and _f32_collision(buf[0], 0):
+            if _f32_changes_test(op, buf, n):
                 return _LAT_BOTTOM
             if fold_op(<uint16_t>op, buf, n, value) == FOLD_OK:
                 return _LAT_CONST
@@ -2431,17 +2445,9 @@ cdef class _SCCP:
                     continue
                 cv = self.constants[i]
                 if cv == 0.0 and signbit(cv):
-                    # Do NOT materialize a folded -0.0 as a standalone constant.
-                    # -0.0 is unrepresentable across the boundary: the Python
-                    # IRConst cache collapses -0.0 -> +0.0 at construction (export /
-                    # re-marshal), and emission int-demotes integral floats to int 0
-                    # (emit.pyx ``_emit_numeric``). A materialized -0.0 would therefore
-                    # ship as +0.0, diverging from the *unfolded* path where the runtime
-                    # computes e.g. 0 / -8 = -0.0 and keeps the sign -- a dual-run
-                    # (debug-log) parity break. Leaving the instruction in place lets
-                    # the real runtime fold it, preserving -0.0. The lattice value is
-                    # still -0.0, so consumers that fold to a non-(-0.0) result are
-                    # unaffected.
+                    # IRConst and emission both turn -0.0 into 0. Leave the
+                    # operation in place so debug logs see the computed sign.
+                    # Consumers can still fold using -0.0 in the lattice.
                     continue
                 const_override[i] = cv
         changed = (len(order) < nb) or (len(const_override) > 0)

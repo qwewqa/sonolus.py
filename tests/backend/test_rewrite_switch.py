@@ -267,6 +267,9 @@ def test_case_hitting_the_default_can_hide_a_later_float32_match():
         (IRConst(2**24), 2**24 + 1),
         (IRPureInstr(Op.Equal, [IRConst(2**24), IRConst(2**24 + 1)]), 1),
         (IRPureInstr(Op.Not, [IRConst(2**-150)]), 1),
+        (IRPureInstr(Op.Sign, [IRConst(-(2**-150))]), 0),
+        (IRPureInstr(Op.And, [IRConst(1), IRConst(2**-150), IRConst(1)]), 0),
+        (IRPureInstr(Op.Or, [IRConst(0), IRConst(2**-150), IRConst(5)]), 5),
     ],
 )
 def test_constant_test_can_match_only_in_float32(test, label):
