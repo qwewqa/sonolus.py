@@ -269,6 +269,26 @@ def _run_seeded(node, wsel):
     return it
 
 
+@pytest.mark.parametrize("selector", [0, 1])
+def test_sccp_pruning_a_parallel_edge_preserves_other_phi_operands(selector):
+    entry = BasicBlock(test=_w(0))
+    parallel = BasicBlock(statements=[IRSet(_sc("x"), IRConst(10))], test=IRConst(selector))
+    other = BasicBlock(statements=[IRSet(_sc("x"), IRConst(20))])
+    join = BasicBlock(statements=[_log(_rd("x"))])
+    entry.connect_to(other, 0)
+    entry.connect_to(parallel, None)
+    parallel.connect_to(join, 0)
+    parallel.connect_to(join, None)
+    other.connect_to(join, None)
+
+    # Skip cleanup so SSA sees all three incoming edges. After pruning, the
+    # last operand of [10, 10, 20] must move to the second slot.
+    cfg = ir.debug_run(entry, phases=["ssa", "sccp", "unssa"])
+    node = cfg_to_engine_node(run_passes(cfg, MINIMAL_PASSES, OptimizerConfig()))
+    assert _run_seeded(node, 0).log == [20]
+    assert _run_seeded(node, 1).log == [10]
+
+
 def test_sccp_defaultless_nonexhaustive_switch_missed_element_exits():
     # Set lattice {0,1,2}; the DEFAULT-LESS downstream switch has cases 0,1 only.
     # For selector 7 the phi is 2, which no case matches: with no default it must

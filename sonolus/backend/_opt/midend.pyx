@@ -60,7 +60,7 @@ lets ``to_basic_blocks`` export it unchanged.
 from libc.stdint cimport int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
 from libc.stdlib cimport calloc, free, malloc, realloc
 from libc.string cimport memcpy
-from libc.math cimport floor, isfinite, isinf, isnan, signbit
+from libc.math cimport floor, isfinite, signbit
 from libcpp.algorithm cimport lower_bound
 from libcpp.vector cimport vector
 
@@ -146,7 +146,15 @@ from sonolus.backend._opt._ops_gen cimport (
     OP_UnlerpClamped,
     SONOLUS_OP_FOLDABLE,
 )
-from sonolus.backend._opt.analysis cimport Dominators, LoopForest, compute_dominators, compute_loops
+from sonolus.backend._opt.analysis cimport (
+    Dominators,
+    LoopForest,
+    compute_dominators,
+    compute_loops,
+    index_incoming_edges,
+    mapped_index,
+    phi_operand,
+)
 from sonolus.backend._opt.kernels cimport FOLD_OK, fold_op
 from sonolus.backend._opt._khash cimport (
     khint_t,
@@ -1084,17 +1092,6 @@ def run_cfg_cleanup(entry, mode=None, callback=None, phi_safe=False):
 # ==========================================================================
 
 
-cdef inline int32_t _mapped_ssa_index(list mapping, int32_t old) except -1:
-    """Look up a compacted loose SSA value id, retaining dict-like failure checks."""
-    cdef int32_t new
-    if old < 0 or old >= len(mapping):
-        raise KeyError(old)
-    new = <int32_t>mapping[old]
-    if new < 0:
-        raise KeyError(old)
-    return new
-
-
 cdef inline uint64_t _ssa_def_key(int32_t temp, int32_t block) noexcept nogil:
     """Pack a temp/block pair injectively for the SSA current-definition map."""
     return (<uint64_t><uint32_t>temp << 32) | <uint64_t><uint32_t>block
@@ -1647,7 +1644,8 @@ cdef class _SSABuilder:
             if not self.vals[v].dead:
                 off = 1  # implies undef_val >= 0: the phi's first operand is the UNDEF
                 break
-        cdef int32_t nbd = nb + off
+        dst._allocate_graph(<int64_t>nb + off, <int64_t>src.n_edges + off)
+        cdef int32_t nbd = dst.n_blocks
 
         # Per-block emission order: [undef in entry] + live phis + live values.
         cdef list order = [[] for _ in range(nbd)]
@@ -1667,10 +1665,10 @@ cdef class _SSABuilder:
 
         # Dense loose value IDs index this remapping directly. Guarded lookups reject missing
         # mappings even when Cython bounds checks are disabled.
-        cdef list newidx = [-1] * self.vals.size()
+        cdef vector[int32_t] newidx = vector[int32_t](self.vals.size(), -1)
         cdef list block_start = [0] * nbd
         cdef int32_t next_idx = 0
-        cdef int32_t total_args = 0
+        cdef int64_t total_args = 0
         for b in range(nbd):
             block_start[b] = next_idx
             for v in <list>order[b]:
@@ -1688,30 +1686,17 @@ cdef class _SSABuilder:
             br = <int32_t>self.sp_block_ref[spid]
             iv = <int32_t>self.sp_index_val[spid]
             if kind == PLACE_DYNAMIC_BLOCK:
-                br = _mapped_ssa_index(newidx, self._resolve(br))
+                br = mapped_index(newidx, self._resolve(br))
             if iv >= 0:
-                iv = _mapped_ssa_index(newidx, self._resolve(iv))
+                iv = mapped_index(newidx, self._resolve(iv))
             dst._add_place(<uint8_t>kind, <uint8_t>self.sp_flags[spid], br, iv, <int32_t>self.sp_offset[spid])
 
         dst._copy_pools(src, True)
 
-        # blocks + instrs + args.
-        dst.blocks = <BlockInfo*>malloc(<size_t>(nbd if nbd > 0 else 1) * sizeof(BlockInfo))
-        if dst.blocks == NULL:
-            raise MemoryError()
-        dst.n_blocks = nbd
-        dst.cap_blocks = nbd
         dst.entry_block = 0 if off else self.entry
         dst.is_ssa = True
-
-        dst.instrs = <Instr*>malloc(<size_t>(total_instrs if total_instrs > 0 else 1) * sizeof(Instr))
-        dst.args = <uint32_t*>malloc(<size_t>(total_args if total_args > 0 else 1) * sizeof(uint32_t))
-        if dst.instrs == NULL or dst.args == NULL:
-            raise MemoryError()
-        dst.n_instrs = total_instrs
-        dst.cap_instrs = total_instrs
-        dst.n_args = total_args
-        dst.cap_args = total_args
+        dst._allocate_values(total_instrs, total_args)
+        dst.n_args = <int32_t>total_args
 
         cdef int32_t arg_cursor = 0
         cdef int32_t op, flags, aux, nargs, nphi, tv, phi_first, sb, raw_arg_start
@@ -1753,25 +1738,21 @@ cdef class _SSABuilder:
                 dst.instrs[ni].aux = aux
                 for k in range(nargs):
                     o = self.operands[raw_arg_start + k]
-                    dst.args[arg_cursor] = <uint32_t>_mapped_ssa_index(
+                    dst.args[arg_cursor] = <uint32_t>mapped_index(
                         newidx, self._resolve(o)
                     )
                     arg_cursor += 1
             sb = b - off
             tv = <int32_t>self.block_test[sb] if sb >= 0 else -1
             if tv >= 0:
-                dst.blocks[b].test_val = _mapped_ssa_index(newidx, self._resolve(tv))
+                dst.blocks[b].test_val = mapped_index(newidx, self._resolve(tv))
             else:
                 dst.blocks[b].test_val = -1
 
         # edges: the source topology, shifted by ``off`` blocks, plus the pre-header's
         # unconditional edge. That edge takes index 0, so it is the first incoming edge of the
         # old entry block and pairs with the UNDEF operand _drain put first.
-        cdef int32_t ne = src.n_edges + off
         cdef int32_t e
-        dst.edges = <Edge*>malloc(<size_t>(ne if ne > 0 else 1) * sizeof(Edge))
-        if dst.edges == NULL:
-            raise MemoryError()
         if off:
             dst.edges[0].src = 0
             dst.edges[0].dst = self.entry + 1
@@ -1788,20 +1769,19 @@ cdef class _SSABuilder:
             # src.edges is NULL for a branch-free single-block callback; memcpy
             # with a NULL src is UB even for n == 0, so guard like the other copies.
             memcpy(dst.edges, src.edges, <size_t>src.n_edges * sizeof(Edge))
-        dst.n_edges = ne
-        dst.cap_edges = ne
+        dst.n_edges = dst.cap_edges
         for b in range(nb):
             dst.blocks[b + off].edge_start = src.blocks[b].edge_start + off
             dst.blocks[b + off].edge_count = src.blocks[b].edge_count
 
-        dst.undef_val = _mapped_ssa_index(newidx, self.undef_val) if self.undef_val >= 0 else -1
+        dst.undef_val = mapped_index(newidx, self.undef_val) if self.undef_val >= 0 else -1
 
         # UNDEF-widened values (mapped to final indices) so verify() tolerates
         # their dead-path-relaxed uses; carried for downstream passes too.
         cdef set widened = set()
         cdef int32_t wv
         for wv in self.undef_widened:
-            widened.add(_mapped_ssa_index(newidx, self._resolve(wv)))
+            widened.add(mapped_index(newidx, self._resolve(wv)))
         dst._ssa_undef = widened
 
         return dst
@@ -2378,6 +2358,14 @@ cdef list _compute_bool(Func f):
 # SCCP -- Wegman-Zadeck sparse conditional constant propagation.
 # --------------------------------------------------------------------------
 
+# Both SCCP and DCE keep a subset of the original edges in source order.
+# Only a promoted default changes its condition. The destination never changes.
+cdef enum:
+    _DROP_EDGE = 0
+    _KEEP_EDGE = 1
+    _MAKE_DEFAULT = 2
+
+
 cdef class _SCCP:
     cdef Func f
     cdef list lk            # per vid: lattice kind
@@ -2795,12 +2783,12 @@ cdef class _SCCP:
         cdef Func f = self.f
         cdef int32_t nb = f.n_blocks
         cdef int32_t ne = f.n_edges
-        cdef int32_t e, b, bi, i, op, es, ec, tv, kind, si, mi
+        cdef int32_t e, b, bi, i, op, es, ec, tv, kind, mi
         cdef double cv
-        keep_edge = [False] * ne
+        cdef bytearray keep_edge = bytearray(ne)
         for e in range(ne):
             if self.executable[e] and self.reached[f.edges[e].src] and self.reached[f.edges[e].dst]:
-                keep_edge[e] = True
+                keep_edge[e] = _KEEP_EDGE
         # RPO over kept edges (deterministic: unconditional last, then by cond).
         succ = [[] for _ in range(nb)]
         for b in range(nb):
@@ -2818,13 +2806,6 @@ cdef class _SCCP:
             items.sort()
             succ[b] = [it[2] for it in items]
         order = self._rpo(succ)
-        keep_instr = [False] * f.n_instrs
-        for b in order:
-            bi = <int32_t>b
-            es = f.blocks[bi].instr_start
-            ec = f.blocks[bi].instr_count
-            for i in range(es, es + ec):
-                keep_instr[i] = True
         # Const-valued value instrs become OPX_CONST (their uses see the const).
         const_override = {}
         for b in order:
@@ -2858,32 +2839,30 @@ cdef class _SCCP:
         for e in range(ne):
             if self.reached[f.edges[e].src] and not <bint>keep_edge[e]:
                 changed = True
-        # Per-block surviving-edge spec, with const-fold / switch-prune rewrites.
-        out_spec = {}
+        # Rewrite only the conditions. Keep edge ids for phi realignment.
         for b in order:
             bi = <int32_t>b
             es = f.blocks[bi].edge_start
             ec = f.blocks[bi].edge_count
-            survivors = [e for e in range(es, es + ec) if <bint>keep_edge[e]]
             tv = f.blocks[bi].test_val
             kind = <int32_t>self.lk[tv] if tv >= 0 else -1
-            spec = []
             if kind == _LAT_CONST:
-                for e in survivors:
-                    spec.append((f.edges[e].dst, EDGE_COND_NONE, 0.0, 0, e))
-                    if f.edges[e].cond_kind != EDGE_COND_NONE:
-                        changed = True
+                for e in range(es, es + ec):
+                    if keep_edge[e]:
+                        keep_edge[e] = _MAKE_DEFAULT
+                        if f.edges[e].cond_kind != EDGE_COND_NONE:
+                            changed = True
             elif kind == _LAT_SET:
                 has_none = False
                 orig_has_none = False
+                mi = -1
                 for e in range(es, es + ec):
                     if f.edges[e].cond_kind == EDGE_COND_NONE:
                         orig_has_none = True
-                for e in survivors:
-                    if f.edges[e].cond_kind == EDGE_COND_NONE:
-                        has_none = True
-                    spec.append((f.edges[e].dst, f.edges[e].cond_kind, f.edges[e].cond,
-                                 f.edges[e].cond_is_int, e))
+                        if keep_edge[e]:
+                            has_none = True
+                    elif keep_edge[e] and (mi < 0 or f.edges[e].cond > f.edges[mi].cond):
+                        mi = e
                 # Promote the max-cond survivor to the default edge (dropping its
                 # case comparison) ONLY when the exit/default path is provably dead,
                 # i.e. every possible test value maps to a surviving case. This holds
@@ -2899,48 +2878,33 @@ cdef class _SCCP:
                 # that element must fall through to exit (default-less semantics), so
                 # the value edges are kept as-is -- promoting one to the default here
                 # would wrongly route the missed element to that target.
-                if not has_none and len(spec) > 0:
+                if not has_none and mi >= 0:
                     exhaustive = orig_has_none
                     if not exhaustive:
                         exhaustive = True
                         for bits in <object>self.ls[tv]:
                             cv = _bits_to_d(<uint64_t><object>bits)
                             matched = False
-                            for si in range(len(spec)):
-                                if spec[si][1] == EDGE_COND_VALUE and <double>spec[si][2] == cv:
+                            for e in range(es, es + ec):
+                                if keep_edge[e] and f.edges[e].cond_kind == EDGE_COND_VALUE and f.edges[e].cond == cv:
                                     matched = True
                                     break
                             if not matched:
                                 exhaustive = False
                                 break
                     if exhaustive:
-                        mi = -1
-                        mc = None
-                        for si in range(len(spec)):
-                            if spec[si][1] == EDGE_COND_VALUE and (mc is None or spec[si][2] > mc):
-                                mc = spec[si][2]
-                                mi = si
-                        if mi >= 0:
-                            old = spec[mi]
-                            spec[mi] = (old[0], EDGE_COND_NONE, 0.0, 0, old[4])
-                            changed = True
-            else:
-                for e in survivors:
-                    spec.append((f.edges[e].dst, f.edges[e].cond_kind, f.edges[e].cond,
-                                 f.edges[e].cond_is_int, e))
-            out_spec[bi] = spec
-        return order, keep_instr, const_override, out_spec, changed
+                        keep_edge[mi] = _MAKE_DEFAULT
+                        changed = True
+        return order, const_override, keep_edge, changed
 
 
 # --------------------------------------------------------------------------
-# Shared arena rebuilder: emit a fresh compacted SSA Func from a kept-block RPO
-# order, per-instr keep mask, const overrides, and per-block surviving-edge spec
-# (5-tuples ``(dst_old, cond_kind, cond, cond_is_int, old_edge)``). Realigns phi
-# operands to the surviving incoming edges in the new global-edge-index order.
+# Rebuild SSA from a kept-block RPO, optional value mask, constant overrides
+# and one decision per original edge.
 # --------------------------------------------------------------------------
 
 cdef int32_t _remap_place_c(
-    Func dst, Func src, int32_t old_pid, dict newidx, dict place_map, dict const_override
+    Func dst, Func src, int32_t old_pid, const vector[int32_t]& newidx, dict place_map, dict const_override
 ) except -1:
     cdef int32_t kind = src.places[old_pid].kind
     cdef int32_t flags = src.places[old_pid].flags
@@ -2967,9 +2931,9 @@ cdef int32_t _remap_place_c(
             # PLACE_RUNTIME_CONST is the only bit a baked index can turn on.
             flags = src._baked_index_flags(br, flags)
     if kind == PLACE_DYNAMIC_BLOCK:
-        br = <int32_t>newidx[br]
+        br = mapped_index(newidx, br)
     if iv >= 0:
-        iv = <int32_t>newidx[iv]
+        iv = mapped_index(newidx, iv)
     key = (kind, flags, br, iv, off)
     cached = place_map.get(key)
     if cached is not None:
@@ -2979,222 +2943,147 @@ cdef int32_t _remap_place_c(
     return pid
 
 
-def _build_compacted(Func src, list order, list keep_instr, dict const_override, dict out_spec):
+cdef inline int32_t _copy_ssa_value(
+    Func dst, Func src, int32_t ni, int32_t old, int32_t block, int32_t arg,
+    const vector[int32_t]& newidx, dict places, dict overrides,
+) except -1:
+    # Ordinary values keep their flags, arity and payload. Only place ids and
+    # value references change. Phis need the caller's incoming edge order.
+    cdef Instr ins = src.instrs[old]
+    cdef int32_t j, value
+    dst.instrs[ni] = ins
+    dst.instrs[ni].block = block
+    dst.instrs[ni].arg_start = arg
+    if ins.op == OPX_GET or ins.op == OPX_SET:
+        dst.instrs[ni].aux = _remap_place_c(dst, src, ins.aux, newidx, places, overrides)
+    for j in range(ins.nargs):
+        value = <int32_t>src.args[ins.arg_start + j]
+        dst.args[arg + j] = <uint32_t>mapped_index(newidx, value)
+    return arg + ins.nargs
+
+
+cdef void _remap_undef(Func dst, Func src, const vector[int32_t]& newidx) except *:
+    cdef int32_t v
+    dst.undef_val = newidx[src.undef_val] if 0 <= src.undef_val < src.n_instrs else -1
+    dst._ssa_undef = set()
+    if src._ssa_undef:
+        for v in src._ssa_undef:
+            if 0 <= v < src.n_instrs and newidx[v] >= 0:
+                dst._ssa_undef.add(newidx[v])
+
+
+cdef Func _build_compacted(Func src, list order, list keep_instr, dict const_override, bytearray edges):
     cdef Func dst = Func()
-    cdef int32_t nb_old = src.n_blocks
-    cdef int32_t nb_new = len(order)
-    cdef int32_t i, b, bi, k, e, kk
-
-    newblk = [-1] * nb_old
-    for k in range(nb_new):
-        newblk[<int32_t>order[k]] = k
-
-    dst._copy_pools(src, True)
-    dst.is_ssa = True
-
-    override_cinfo = {}
+    cdef int32_t nb = len(order)
+    cdef int32_t i, b, k, e, d, ni, operand, arg, ordinal
+    cdef vector[int32_t] newblk = vector[int32_t](src.n_blocks, -1)
+    cdef vector[int32_t] newidx = vector[int32_t](src.n_instrs, -1)
+    cdef vector[int32_t] counts, positions
+    cdef BlockInfo* block
+    cdef Instr* ins
     cdef double val
     cdef bint is_int
-    cdef int32_t cid
-    for i, oval in const_override.items():
-        val = <double>oval
-        cid = dst._intern_const(val)
-        is_int = (not isinf(val)) and (not isnan(val)) and (val == floor(val))
-        override_cinfo[i] = (cid, is_int)
+    cdef vector[vector[int32_t]] incoming
+    cdef dict places = {}
 
-    # phi operand maps keyed by old incoming edge.
-    src_incoming = [[] for _ in range(nb_old)]
-    for e in range(src.n_edges):
-        src_incoming[src.edges[e].dst].append(e)
-    phi_opmap = {}
-    cdef int32_t pstart, pcount, p, astart
-    for b in order:
-        bi = <int32_t>b
-        pstart = src.blocks[bi].phi_start
-        pcount = src.blocks[bi].phi_count
-        inclist = <list>src_incoming[bi]
-        for p in range(pstart, pstart + pcount):
-            astart = src.instrs[p].arg_start
-            m = {}
-            for k in range(src.instrs[p].nargs):
-                m[<int32_t>inclist[k]] = <int32_t>src.args[astart + k]
-            phi_opmap[p] = m
-
-    # Emit new edges block-by-block; build per-old-block incoming (new order).
-    new_edges = []
-    incoming_new = [[] for _ in range(nb_old)]
-    block_edge_start = [0] * nb_new
-    block_edge_count = [0] * nb_new
-    for k in range(nb_new):
+    incoming.resize(src.n_blocks)
+    dst._copy_pools(src, True)
+    dst.is_ssa = True
+    dst._allocate_graph(nb, src.n_edges)
+    for k in range(nb):
         b = <int32_t>order[k]
-        block_edge_start[k] = len(new_edges)
-        for spec in out_spec.get(b, []):
-            dst_old = <int32_t>spec[0]
-            nei = len(new_edges)
-            new_edges.append((k, newblk[dst_old], spec[1], spec[2], spec[3]))
-            (<list>incoming_new[dst_old]).append((nei, spec[4]))
-        block_edge_count[k] = len(new_edges) - block_edge_start[k]
+        newblk[b] = k
+    dst.entry_block = mapped_index(newblk, src.entry_block)
 
-    # Assign new instr ids + count args.
-    newidx = {}
-    block_instrs = [[] for _ in range(nb_new)]
-    block_start = [0] * nb_new
-    cdef int32_t next_idx = 0
-    cdef int32_t total_args = 0
-    cdef int32_t istart, icount, op
-    for k in range(nb_new):
+    # Count old positions before filtering. Two parallel edges from the same
+    # predecessor can be pruned independently.
+    index_incoming_edges(src, counts, positions)
+    for k in range(nb):
         b = <int32_t>order[k]
-        block_start[k] = next_idx
-        istart = src.blocks[b].instr_start
-        icount = src.blocks[b].instr_count
-        for i in range(istart, istart + icount):
-            if not <bint>keep_instr[i]:
+        block = &dst.blocks[k]
+        block.rpo = k
+        block.idom = -1
+        block.test_val = -1
+        block.edge_start = dst.n_edges
+        for e in range(src.blocks[b].edge_start, src.blocks[b].edge_start + src.blocks[b].edge_count):
+            if edges[e] == _DROP_EDGE:
                 continue
-            (<list>block_instrs[k]).append(i)
-            newidx[i] = next_idx
-            next_idx += 1
-            op = src.instrs[i].op
-            if i in const_override:
-                pass
-            elif op == OPX_PHI:
-                total_args += len(<list>incoming_new[b])
-            elif op == OPX_CONST or op == OPX_UNDEF:
-                pass
-            else:
-                total_args += src.instrs[i].nargs
-    cdef int32_t total_instrs = next_idx
+            d = src.edges[e].dst
+            dst.edges[dst.n_edges] = src.edges[e]
+            dst.edges[dst.n_edges].src = k
+            dst.edges[dst.n_edges].dst = mapped_index(newblk, d)
+            if edges[e] == _MAKE_DEFAULT:
+                dst.edges[dst.n_edges].cond_kind = EDGE_COND_NONE
+                dst.edges[dst.n_edges].cond = 0.0
+                dst.edges[dst.n_edges].cond_is_int = 0
+            elif src.edges[e].cond_kind == EDGE_COND_VALUE:
+                block.test_val = src.blocks[b].test_val
+            if src.blocks[d].phi_count:
+                incoming[d].push_back(e)
+            dst.n_edges += 1
+        block.edge_count = dst.n_edges - block.edge_start
 
-    dst.instrs = <Instr*>malloc(<size_t>(total_instrs if total_instrs > 0 else 1) * sizeof(Instr))
-    dst.args = <uint32_t*>malloc(<size_t>(total_args if total_args > 0 else 1) * sizeof(uint32_t))
-    if dst.instrs == NULL or dst.args == NULL:
-        raise MemoryError()
-    dst.n_instrs = total_instrs
-    dst.cap_instrs = total_instrs
-    dst.cap_args = total_args
-
-    dst.blocks = <BlockInfo*>malloc(<size_t>(nb_new if nb_new > 0 else 1) * sizeof(BlockInfo))
-    if dst.blocks == NULL:
-        raise MemoryError()
-    dst.n_blocks = nb_new
-    dst.cap_blocks = nb_new
-    dst.entry_block = newblk[src.entry_block]
-
-    place_map = {}
-    cdef int32_t arg_cursor = 0
-    cdef int32_t ni, oldv, phi_first, phi_cnt, cnt, nn, val_new, pid, old_edge, operand
-    cdef bint has_value_edge
-    for k in range(nb_new):
+    # Number the surviving values before rewriting uses. Compaction only drops
+    # instructions and edges, so the source counts bound both totals.
+    ni = 0
+    arg = 0
+    for k in range(nb):
         b = <int32_t>order[k]
-        phi_first = -1
-        phi_cnt = 0
-        for oldv in <list>block_instrs[k]:
-            ni = <int32_t>newidx[oldv]
-            op = src.instrs[oldv].op
-            dst.instrs[ni].block = k
-            dst.instrs[ni].arg_start = arg_cursor
-            if oldv in const_override:
-                cid = <int32_t>override_cinfo[oldv][0]
-                is_int = <bint>override_cinfo[oldv][1]
-                dst.instrs[ni].op = OPX_CONST
-                dst.instrs[ni].flags = <uint8_t>(FLAG_PURE | (FLAG_CONST_IS_INT if is_int else 0))
-                dst.instrs[ni].aux = cid
-                dst.instrs[ni].nargs = 0
-            elif op == OPX_PHI:
-                if phi_first == -1:
-                    phi_first = ni
-                phi_cnt += 1
-                m = <dict>phi_opmap[oldv]
-                cnt = 0
-                for pair in <list>incoming_new[b]:
-                    old_edge = <int32_t>pair[1]
-                    operand = <int32_t>m[old_edge]
-                    dst.args[arg_cursor] = <uint32_t><int32_t>newidx[operand]
-                    arg_cursor += 1
-                    cnt += 1
-                dst.instrs[ni].op = OPX_PHI
-                dst.instrs[ni].flags = src.instrs[oldv].flags
-                dst.instrs[ni].aux = src.instrs[oldv].aux
-                dst.instrs[ni].nargs = <int16_t>cnt
-            elif op == OPX_CONST:
-                dst.instrs[ni].op = OPX_CONST
-                dst.instrs[ni].flags = src.instrs[oldv].flags
-                dst.instrs[ni].aux = src.instrs[oldv].aux
-                dst.instrs[ni].nargs = 0
-            elif op == OPX_UNDEF:
-                dst.instrs[ni].op = OPX_UNDEF
-                dst.instrs[ni].flags = src.instrs[oldv].flags
-                dst.instrs[ni].aux = -1
-                dst.instrs[ni].nargs = 0
-            elif op == OPX_GET:
-                pid = _remap_place_c(dst, src, src.instrs[oldv].aux, newidx, place_map, const_override)
-                dst.instrs[ni].op = OPX_GET
-                dst.instrs[ni].flags = src.instrs[oldv].flags
-                dst.instrs[ni].aux = pid
-                dst.instrs[ni].nargs = 0
-            elif op == OPX_SET:
-                val_new = <int32_t>newidx[<int32_t>src.args[src.instrs[oldv].arg_start]]
-                pid = _remap_place_c(dst, src, src.instrs[oldv].aux, newidx, place_map, const_override)
-                dst.args[arg_cursor] = <uint32_t>val_new
-                arg_cursor += 1
-                dst.instrs[ni].op = OPX_SET
-                dst.instrs[ni].flags = src.instrs[oldv].flags
-                dst.instrs[ni].aux = pid
-                dst.instrs[ni].nargs = 1
+        block = &dst.blocks[k]
+        block.instr_start = ni
+        block.phi_start = ni
+        block.phi_count = 0
+        for i in range(src.blocks[b].instr_start, src.blocks[b].instr_start + src.blocks[b].instr_count):
+            if keep_instr is not None and not <bint>keep_instr[i]:
+                continue
+            newidx[i] = ni
+            if src.instrs[i].op == OPX_PHI:
+                if block.phi_count == 0:
+                    block.phi_start = ni
+                block.phi_count += 1
+                if incoming[b].size() > <size_t>src.instrs[i].nargs:
+                    raise ValueError("Too many incoming edges for phi")
+                arg += <int32_t>incoming[b].size()
+            elif not const_override or i not in const_override:
+                arg += src.instrs[i].nargs
+            ni += 1
+        block.instr_count = ni - block.instr_start
+
+    dst._allocate_values(ni, arg)
+    arg = 0
+    for k in range(nb):
+        b = <int32_t>order[k]
+        block = &dst.blocks[k]
+        if block.test_val >= 0:
+            block.test_val = mapped_index(newidx, block.test_val)
+        for i in range(src.blocks[b].instr_start, src.blocks[b].instr_start + src.blocks[b].instr_count):
+            ni = newidx[i]
+            if ni < 0:
+                continue
+            ins = &dst.instrs[ni]
+            if src.instrs[i].op == OPX_PHI:
+                ins[0] = src.instrs[i]
+                ins.block = k
+                ins.arg_start = arg
+                ins.nargs = <int16_t>incoming[b].size()
+                for ordinal in range(ins.nargs):
+                    e = incoming[b][ordinal]
+                    operand = phi_operand(src, i, e, positions)
+                    dst.args[arg] = <uint32_t>mapped_index(newidx, operand)
+                    arg += 1
+            elif const_override and i in const_override:
+                val = <double>const_override[i]
+                is_int = isfinite(val) and val == floor(val)
+                ins.block = k
+                ins.arg_start = arg
+                ins.op = OPX_CONST
+                ins.flags = <uint8_t>(FLAG_PURE | (FLAG_CONST_IS_INT if is_int else 0))
+                ins.aux = dst._intern_const(val)
+                ins.nargs = 0
             else:
-                astart = src.instrs[oldv].arg_start
-                nn = src.instrs[oldv].nargs
-                for kk in range(nn):
-                    dst.args[arg_cursor] = <uint32_t><int32_t>newidx[<int32_t>src.args[astart + kk]]
-                    arg_cursor += 1
-                dst.instrs[ni].op = <uint16_t>op
-                dst.instrs[ni].flags = src.instrs[oldv].flags
-                dst.instrs[ni].aux = src.instrs[oldv].aux
-                dst.instrs[ni].nargs = <int16_t>nn
-        dst.blocks[k].instr_start = <int32_t>block_start[k]
-        dst.blocks[k].instr_count = len(<list>block_instrs[k])
-        dst.blocks[k].phi_start = phi_first if phi_cnt > 0 else <int32_t>block_start[k]
-        dst.blocks[k].phi_count = phi_cnt
-        dst.blocks[k].rpo = k
-        dst.blocks[k].idom = -1
-        dst.blocks[k].edge_start = <int32_t>block_edge_start[k]
-        dst.blocks[k].edge_count = <int32_t>block_edge_count[k]
-        has_value_edge = False
-        for spec in out_spec.get(b, []):
-            if spec[1] == EDGE_COND_VALUE:
-                has_value_edge = True
-                break
-        if has_value_edge and src.blocks[b].test_val >= 0:
-            dst.blocks[k].test_val = <int32_t>newidx[src.blocks[b].test_val]
-        else:
-            dst.blocks[k].test_val = -1
-    dst.n_args = arg_cursor
-
-    # Edges array.
-    cdef int32_t nen = len(new_edges)
-    dst.edges = <Edge*>malloc(<size_t>(nen if nen > 0 else 1) * sizeof(Edge))
-    if dst.edges == NULL:
-        raise MemoryError()
-    for e in range(nen):
-        ne_t = new_edges[e]
-        dst.edges[e].src = <int32_t>ne_t[0]
-        dst.edges[e].dst = <int32_t>ne_t[1]
-        dst.edges[e].cond_kind = <uint8_t>ne_t[2]
-        dst.edges[e].cond = <double>ne_t[3]
-        dst.edges[e].cond_is_int = <uint8_t>ne_t[4]
-    dst.n_edges = nen
-    dst.cap_edges = nen
-
-    if src.undef_val >= 0 and <bint>keep_instr[src.undef_val]:
-        dst.undef_val = <int32_t>newidx[src.undef_val]
-    else:
-        dst.undef_val = -1
-    widened = set()
-    if src._ssa_undef:
-        for wv in src._ssa_undef:
-            if <bint>keep_instr[wv]:
-                widened.add(<int32_t>newidx[wv])
-    dst._ssa_undef = widened
-
+                arg = _copy_ssa_value(dst, src, ni, i, k, arg, newidx, places, const_override)
+    dst.n_args = arg
+    _remap_undef(dst, src, newidx)
     return dst
 
 
@@ -3916,12 +3805,11 @@ def _run_dce(Func f):
                 live[ivv] = True
                 wl.append(ivv)
     changed = False
-    out_spec = {}
+    cdef bytearray edges = bytearray(f.n_edges)
     succ = [[] for _ in range(nb)]
     for b in range(nb):
         es = f.blocks[b].edge_start
         ec = f.blocks[b].edge_count
-        spec = []
         if not <bint>live_branch[b] and f.blocks[b].test_val >= 0:
             # Choose an existing edge toward the virtual exit. Decreasing the rank
             # in the reversed graph's RPO prevents a dead finite cycle from becoming infinite.
@@ -3936,23 +3824,17 @@ def _run_dce(Func f):
                     best = <int32_t>rank[a]
                     selected = e
             if has_default and selected >= 0:
-                spec.append((f.edges[selected].dst, EDGE_COND_NONE, 0.0, 0, selected))
+                edges[selected] = _MAKE_DEFAULT
+                (<list>succ[b]).append(f.edges[selected].dst)
             changed = True
         else:
             for e in range(es, es + ec):
-                spec.append((f.edges[e].dst, f.edges[e].cond_kind, f.edges[e].cond, f.edges[e].cond_is_int, e))
-        out_spec[b] = spec
-        succ[b] = [item[0] for item in spec]
+                edges[e] = _KEEP_EDGE
+                (<list>succ[b]).append(f.edges[e].dst)
     order = _dce_rpo(succ, f.entry_block)
-    reachable = set(order)
-    for i in range(n):
-        if f.instrs[i].block not in reachable:
-            live[i] = False
-        if not <bint>live[i]:
-            changed = True
-    if not changed:
+    if not changed and len(order) == nb and False not in live:
         return (f, False)
-    newf = _build_compacted(f, order, live, {}, out_spec)
+    newf = _build_compacted(f, order, live, {}, edges)
     return (newf, True)
 
 
@@ -5072,11 +4954,11 @@ def _run_rewrite_switch(Func f):
 def _run_sccp(Func f):
     cdef _SCCP sc = _SCCP(f)
     sc.run()
-    order, keep_instr, const_override, out_spec, changed = sc.decisions()
+    order, const_override, edges, changed = sc.decisions()
     if not changed:
         return (f, False)
     sc = None  # Release the lattice and use lists before allocating the new arena.
-    newf = _build_compacted(f, order, keep_instr, const_override, out_spec)
+    newf = _build_compacted(f, order, None, const_override, edges)
     # Edge pruning can leave single-operand phis; collapse them so SCCP's SSA
     # output has no degenerate phis (the dead phi instrs are dropped by DCE).
     _collapse_trivial_phis(<Func>newf)
