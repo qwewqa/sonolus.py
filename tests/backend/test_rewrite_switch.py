@@ -32,11 +32,20 @@ from sonolus.backend.ir import IRConst, IRGet, IRInstr, IRPureInstr, IRSet
 from sonolus.backend.mode import Mode
 from sonolus.backend.node import FunctionNode
 from sonolus.backend.ops import Op
-from sonolus.backend.optimize import MINIMAL_PASSES, OptimizerConfig, cfg_to_engine_node, run_passes
+from sonolus.backend.optimize import (
+    FAST_PASSES,
+    MINIMAL_PASSES,
+    STANDARD_PASSES,
+    OptimizerConfig,
+    cfg_to_engine_node,
+    optimize_and_finalize,
+    run_passes,
+)
 from sonolus.backend.optimize.flow import BasicBlock, cfg_to_text
 from sonolus.backend.place import BlockPlace, TempBlock
 from tests.backend._cfg_gen import OBS_BLOCKS, OBS_CAPTURE_LEN, build_cfg, programs
 from tests.backend._corpus import MODE_SETUP, iter_callbacks
+from tests.backend._float32 import Float32Interpreter
 from tests.backend.test_random_cfg import _ROM, _observe
 
 SEL = PlayBlock.RuntimeUpdate  # read-only selector source (callback=None)
@@ -226,6 +235,30 @@ def test_duplicate_cond_edge_dropped():
     assert "DebugLog(101)" not in after
     _assert_semantics(build, seed={SEL.value: [1.0]})
     _assert_semantics(build, seed={SEL.value: [5.0]})
+
+
+def _check_dispatch(entry, selector, expected, expected_f32):
+    for level in (MINIMAL_PASSES, FAST_PASSES, STANDARD_PASSES):
+        node = optimize_and_finalize(entry, level, OptimizerConfig(Mode.PLAY))
+        for interpreter, log in ((Interpreter(), expected), (Float32Interpreter(), expected_f32)):
+            interpreter.blocks[SEL] = [selector, 0]
+            interpreter.run(node)
+            assert interpreter.log == log
+
+
+@pytest.mark.parametrize(("low", "high"), [(2**24, 2**24 + 1), (1, 1 + 2**-25), (0, 2**-150)])
+def test_merged_switch_preserves_first_match_after_rounding(low, high):
+    # Sorting would put low first. In float32 both labels match the selector.
+    _check_dispatch(_eq_chain([high, low]), low, [101], [100])
+
+
+def test_case_hitting_the_default_can_hide_a_later_float32_match():
+    entry = BasicBlock(test=_sel())
+    default = BasicBlock(statements=[_log(1)])
+    entry.connect_to(default, 2**24)
+    entry.connect_to(BasicBlock(statements=[_log(2)]), 2**24 + 1)
+    entry.connect_to(default)
+    _check_dispatch(entry, 2**24, [1], [1])
 
 
 def test_dropping_a_duplicate_case_can_enable_a_later_splice():

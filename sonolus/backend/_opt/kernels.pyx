@@ -103,13 +103,6 @@ cdef inline double _clamp01(double x) noexcept nogil:
     return m if m > 0.0 else 0.0
 
 
-cdef inline bint _f32_exact(double v) noexcept nogil:
-    # Fold guard for the If/Switch* test and keys: fold only when `v` survives an
-    # f32 roundtrip, so compile-time f64 selection agrees exactly with the 32-bit
-    # runtime. NaN folds through (truthiness and `==` key-miss agree in both widths).
-    return isnan(v) or v == <double><float>v
-
-
 cdef inline double _pymod(double a, double b) noexcept nogil:
     # CPython float_rem (``a % b``); caller must ensure b != 0. Remainder takes
     # the sign of the divisor; zero remainder -> copysign(0, b).

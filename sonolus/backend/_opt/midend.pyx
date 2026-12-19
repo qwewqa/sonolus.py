@@ -153,7 +153,7 @@ from sonolus.backend._opt.analysis cimport (
     mapped_index,
     phi_operand,
 )
-from sonolus.backend._opt.kernels cimport FOLD_OK, fold_op
+from sonolus.backend._opt.kernels cimport FOLD_OK, _f32_exact, fold_op
 from sonolus.backend._opt._khash cimport (
     khint_t,
     kh_destroy_i64i32,
@@ -328,19 +328,24 @@ cdef class _Cleaner:
         cdef int32_t start = self.blocks[h].edge_start
         cdef int32_t end = start + self.blocks[h].edge_count
         cdef int32_t default_dst = -1, default_edge = -1
+        cdef bint exact = True
         cdef int32_t e, write = start
         cdef _Successor edge
         for e in range(start, end):
             if self.edges[e].kind == EDGE_COND_NONE:
-                default_edge = e
-                default_dst = self.edges[e].dst
-                break
+                if default_edge < 0:
+                    default_edge = e
+                    default_dst = self.edges[e].dst
+            elif not _f32_exact(self.edges[e].cond):
+                # A case that goes to the default can mask a later case
+                # with a different label that rounds to the same float.
+                exact = False
         for e in range(start, end):
             edge = self.edges[e]
             if edge.kind == EDGE_COND_NONE:
                 if e != default_edge:
                     continue
-            elif edge.dst == default_dst:
+            elif exact and edge.dst == default_dst:
                 continue
             elif not isnan(edge.cond) and not seen.insert(edge.cond).second:
                 continue
@@ -4031,8 +4036,8 @@ cdef bint _rsw_chain(Func f, list plans, int32_t b, vector[int32_t]& incoming,
     cdef int32_t i, nxt, first, p, other, default = -1
     cdef _PlanEdge edge
     cdef bint changed = False
-    cdef set cases
-    cdef dict targets
+    cdef dict cases, targets
+    cdef object previous
     cdef vector[uint8_t] drop
     if head.test < 0:
         return False
@@ -4053,11 +4058,11 @@ cdef bint _rsw_chain(Func f, list plans, int32_t b, vector[int32_t]& incoming,
             break
 
         if not changed:
-            cases = set()
+            cases = {}
             targets = {}
             for edge in head.edges:
                 if edge.kind == EDGE_COND_VALUE:
-                    cases.add(edge.cond)
+                    cases[<float>edge.cond] = edge.cond
                     if f.blocks[edge.dst].phi_count:
                         targets[edge.dst] = edge.source_edge
 
@@ -4068,10 +4073,15 @@ cdef bint _rsw_chain(Func f, list plans, int32_t b, vector[int32_t]& incoming,
         drop.clear()
         for edge in tail.edges:
             if edge.kind == EDGE_COND_VALUE:
-                if edge.cond in cases:
+                # A merged switch sorts its labels. Stop before it can
+                # reorder two tests that compare equal only at runtime.
+                previous = cases.get(<float>edge.cond)
+                if previous is not None:
+                    if edge.cond != <double>previous:
+                        return changed
                     drop.push_back(1)
                     continue
-                cases.add(edge.cond)
+                cases[<float>edge.cond] = edge.cond
             drop.push_back(0)
             if not f.blocks[edge.dst].phi_count:
                 continue
