@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 from enum import Enum
-from types import EllipsisType, FunctionType, MethodType, ModuleType, NoneType, NotImplementedType, UnionType
+from types import EllipsisType, FunctionType, MethodType, ModuleType, NotImplementedType, UnionType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, TypeVar, Union, get_origin
 
 if TYPE_CHECKING:
@@ -29,6 +29,8 @@ def validate_callee(value: Any) -> Value | MethodType:
 
 
 def validate_value[T](value: T) -> Value | T:
+    if value is None:
+        return _NONE
     if isinstance(value, Value):
         return value
     if isinstance(value, _INT_FLOAT):
@@ -122,7 +124,6 @@ _CONSTANT_VALUE_TYPES = frozenset(
         MethodType,
         str,
         ModuleType,
-        NoneType,
         NotImplementedType,
         EllipsisType,
         super,
@@ -130,3 +131,4 @@ _CONSTANT_VALUE_TYPES = frozenset(
 )
 
 BUILTIN_IMPLS = {}
+_NONE = constant.BasicConstantValue.of(None)
