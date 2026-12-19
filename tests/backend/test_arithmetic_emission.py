@@ -136,7 +136,7 @@ def test_nary_input_and_left_nested_input_emit_identically(level, op):
 
 
 @pytest.mark.parametrize("level", _LEVELS)
-def test_arithmetic_wider_than_the_arena_operand_limit(level):
+def test_wide_subtraction_keeps_the_left_fold_order(level):
     expression = IRPureInstr(Op.Subtract, [_read(0), *([IRConst(1)] * 32768)])
     node, _ = _both_paths(_log_cfg(expression), level)
     interpreter = Interpreter()

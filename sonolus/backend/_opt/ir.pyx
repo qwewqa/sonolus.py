@@ -4,7 +4,7 @@
 See ir.pxd for the data layout and ownership rules.
 """
 
-from libc.stdint cimport INT32_MAX, SIZE_MAX, int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
+from libc.stdint cimport INT32_MAX, SIZE_MAX, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
 from libc.stdlib cimport free, malloc, realloc
 from libc.string cimport memcpy
 from libc.math cimport isinf, isnan
@@ -158,13 +158,13 @@ _CANON_NAN = _bits_to_double(_CANON_NAN_BITS)
 
 
 cdef int32_t _next_capacity(int32_t cap, int64_t need, size_t elemsize) except -1:
-    # Widen before doubling. Even a representable request can round up past INT32_MAX.
+    # Round up in 64 bits and keep the last representable chunk usable.
     cdef int64_t newcap = cap if cap > 0 else 8
     if need > INT32_MAX:
         raise MemoryError()
     while newcap < need:
-        newcap *= 2
-    if newcap > INT32_MAX or <uint64_t>newcap > SIZE_MAX // elemsize:
+        newcap = min(newcap * 2, <int64_t>INT32_MAX)
+    if <uint64_t>newcap > SIZE_MAX // elemsize:
         raise MemoryError()
     return <int32_t>newcap
 
@@ -352,32 +352,28 @@ cdef class Func:
         self.n_instrs += 1
         return i
 
-    cdef int32_t _emit(self, uint16_t op, uint8_t flags, int32_t block, int32_t aux, list arg_vids) except -1:
-        cdef Py_ssize_t arg_count = len(arg_vids)
-        cdef int32_t nargs
-        cdef int32_t astart = self.n_args
-        cdef int32_t k
-        if arg_count > 32767:
-            raise ValueError(
-                f"instruction operand count {arg_count} exceeds the int16 limit (32767); "
-                f"the arena stores nargs as int16"
-            )
-        nargs = <int32_t>arg_count
-        if self.n_args > 2147483647 - nargs:
+    cdef int32_t _alloc_args(self, Py_ssize_t count) except -1:
+        cdef int32_t start = self.n_args
+        if count == 0:
+            return start
+        if count < 0 or count > INT32_MAX - start:
             raise OverflowError("instruction operand arena exceeds the int32 index limit")
-        if nargs:
-            self.args = <uint32_t*>_grow(
-                <void*>self.args, &self.cap_args, self.n_args + nargs, sizeof(uint32_t)
-            )
+        self.args = <uint32_t*>_grow(self.args, &self.cap_args, start + count, sizeof(uint32_t))
+        self.n_args += <int32_t>count
+        return start
+
+    cdef int32_t _emit(self, uint16_t op, uint8_t flags, int32_t block, int32_t aux, list arg_vids) except -1:
+        cdef Py_ssize_t nargs = len(arg_vids)
+        cdef int32_t astart = self._alloc_args(nargs)
+        cdef int32_t k
         for k in range(nargs):
-            self.args[self.n_args] = <uint32_t>(<int32_t>arg_vids[k])
-            self.n_args += 1
+            self.args[astart + k] = <uint32_t>(<int32_t>arg_vids[k])
         cdef int32_t iid = self._alloc_instr()
         self.instrs[iid].op = op
         self.instrs[iid].flags = flags
         self.instrs[iid].block = block
         self.instrs[iid].arg_start = astart
-        self.instrs[iid].nargs = <int16_t>nargs
+        self.instrs[iid].nargs = <int32_t>nargs
         self.instrs[iid].aux = aux
         return iid
 
@@ -846,14 +842,7 @@ cdef class Func:
         cdef Py_ssize_t n = len(args)
         cdef Py_ssize_t k
         cdef bint left_fold = left_fold_op(op_id)
-        if not left_fold and n > 32767:
-            # Check before recursively expanding the operands. In particular,
-            # never narrow a Py_ssize_t length to int32 before rejecting it.
-            raise ValueError(
-                f"instruction operand count {n} exceeds the int16 limit (32767); "
-                f"the arena stores nargs as int16"
-            )
-        if n > 2147483647:
+        if n > INT32_MAX:
             raise OverflowError("n-ary instruction operand sequence exceeds the int32 traversal limit")
         if left_fold and n > 2:
             return self._emit_left_fold(op_id, args, n, block_id)
@@ -871,7 +860,7 @@ cdef class Func:
             prefix_depth = self._peak_depth
             v = self._value_of(args[k], block)
             child_constant = constant and self._is_runtime_constant(v, self._rtc_memo)
-            if len(run) == 32767 or (len(run) >= 2 and constant and not child_constant):
+            if len(run) >= 2 and constant and not child_constant:
                 # Only the accumulated prefix gains another parent.
                 if prefix_depth >= _MAX_IMPORT_DEPTH:
                     raise ValueError("Expression too deeply nested")
