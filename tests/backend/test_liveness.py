@@ -6,6 +6,8 @@ Unit tests pin the subtle array/scalar/size-0/block-test rules directly against
 
 from __future__ import annotations
 
+from itertools import pairwise
+
 import pytest
 
 from sonolus.backend._opt import analysis  # ruff: ignore[import-private-name]
@@ -344,6 +346,26 @@ def test_back_edge_changes_first_write_even_when_block_output_is_unchanged():
     assert list(d["is_array_init"].values()) == [False]
     assert d["live_in"] == {0: set(), 1: {"a"}, 2: set()}
     assert list(d["stmt_live"].values()) == [{"a"}]
+
+
+def test_overlapping_loops_propagate_array_reads_and_writes():
+    # Each back edge reaches the previous loop. The write must reach
+    # the first loop, and the read must keep the last loop's store live.
+    blocks = [BasicBlock() for _ in range(12)]
+    for block, successor in pairwise(blocks):
+        block.connect_to(successor, None)
+    for i in (4, 6, 8, 10):
+        blocks[i].test = IRGet(BlockPlace(200, 0))
+        blocks[i].connect_to(blocks[i - 3], 0)
+    a = _elem(TempBlock("a", 2), 0)
+    blocks[1].statements = [IRInstr(Op.DebugLog, [IRGet(a)])]
+    blocks[10].statements = [IRSet(a, IRConst(1))]
+
+    d = analysis.liveness_debug(blocks[0])
+    assert list(d["is_array_init"].values()) == [False]
+    assert d["array_defs_out"] == {i: {"a"} if i > 0 else set() for i in range(12)}
+    assert d["live_in"] == {i: {"a"} if 1 <= i <= 10 else set() for i in range(12)}
+    assert d["live_out"] == {i: {"a"} if i <= 10 else set() for i in range(12)}
 
 
 # --------------------------------------------------------------------------
