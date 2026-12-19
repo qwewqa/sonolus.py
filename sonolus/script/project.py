@@ -73,20 +73,14 @@ class Project:
             config: The build configuration. If unset, defaults to runtime checks that log, pause, and terminate
                 on errors, unlike [`build`][sonolus.script.project.Project.build]'s default of no checks.
         """
-        from sonolus.build.cli import run_server
+        from sonolus.build.dev_server import build_site, serve_site
 
         if config is None:
             config = BuildConfig(runtime_checks=RuntimeChecks.NOTIFY_AND_TERMINATE)
 
-        run_server(
-            Path(build_dir) / "site",
-            port=port,
-            project_module_name=None,
-            core_module_names=None,
-            build_dir=Path(build_dir),
-            config=config,
-            project=self,
-        )
+        build_dir = Path(build_dir)
+        build_site(self, build_dir, config)
+        serve_site(build_dir / "site", port)
 
     def build(self, build_dir: str | PathLike[str], config: BuildConfig | None = None):
         """Build the project.
