@@ -177,6 +177,26 @@ def test_sccp_nan_loop_phi_terminates():
     assert math.isnan(it.log[0])
 
 
+@pytest.mark.parametrize("zero_first", [True, False])
+def test_sccp_zero_product_on_a_back_edge_converges(zero_first):
+    # Switching between -0 and +0 for the product used to make the loop
+    # phi alternate between a constant and a set indefinitely.
+    def build():
+        entry = BasicBlock(statements=[IRSet(_sc("x"), IRConst(0)), IRSet(_sc("i"), IRConst(0))])
+        arg = IRPureInstr(Op.Subtract, [_rd("x"), IRConst(1)])
+        product = IRPureInstr(Op.Multiply, [IRConst(0), arg] if zero_first else [arg, IRConst(0)])
+        loop = BasicBlock(
+            statements=[IRSet(_sc("x"), product), IRSet(_sc("i"), IRPureInstr(Op.Add, [_rd("i"), IRConst(1)]))],
+            test=IRPureInstr(Op.Less, [_rd("i"), IRConst(3)]),
+        )
+        entry.connect_to(loop)
+        loop.connect_to(loop)
+        loop.connect_to(BasicBlock(statements=[_log(_rd("x"))]), 0)
+        return entry
+
+    assert _assert_semantics(build).log == [0]
+
+
 def test_sccp_neg_zero_distinct_but_equal_folds():
     # Equal(-0.0, 0.0) == 1 (== semantics); Arctan2(0, -0) == pi but Arctan2(0, 0)
     # == 0 -- proving -0.0 stays distinct from +0.0 in the lattice (not collapsed).
@@ -378,6 +398,22 @@ def test_sccp_multiply_by_zero_exception():
     assert it.log == [0.0]
 
 
+def test_sccp_revisits_a_zero_product_when_the_factor_changes():
+    entry = BasicBlock(statements=[IRSet(_sc("i"), IRConst(0))])
+    product = IRPureInstr(Op.Multiply, [_rd("i"), _w(0)])
+    loop = BasicBlock(
+        statements=[_log(product), IRSet(_sc("i"), IRPureInstr(Op.Add, [_rd("i"), IRConst(1)]))],
+        test=IRPureInstr(Op.Less, [_rd("i"), IRConst(2)]),
+    )
+    entry.connect_to(loop)
+    loop.connect_to(loop)
+    loop.connect_to(BasicBlock(), 0)
+
+    cfg = ir.debug_run(entry, phases=["ssa", "sccp", "unssa"])
+    node = cfg_to_engine_node(run_passes(cfg, MINIMAL_PASSES))
+    assert _run_seeded(node, 3).log == [0, 3]
+
+
 def test_sccp_and_or_boolean_exception_only_when_boolean():
     # And(bool, 0) -> 0 and Or(bool, 1) -> 1 (bool = comparison result); And/Or with
     # a non-boolean unknown arg does NOT short-circuit; And(2, 3) -> 3 by value.
@@ -444,21 +480,6 @@ def test_sccp_degenerate_constant_ops_never_raise():
     # exercising the isinf/isnan-guarded is_int path in the SCCP rebuild).
     assert "<- inf" in _text(_blk(big), phases)
     assert "<- nan" in _text(_blk(IRPureInstr(Op.Subtract, [big, big])), phases)
-
-
-def test_sccp_multiply_zero_by_constant_inf_folds_to_nan():
-    # The Multiply-by-0 SCCP exception is for a KNOWN 0 with an UNKNOWN other operand. When
-    # both operands are constant (0 * inf), it must fall through to the strict fold and yield
-    # nan (IEEE), not be absorbed to 0.
-    def _blk(rhs):
-        b0 = BasicBlock(statements=[IRSet(BlockPlace(W, 0), rhs)])
-        b0.connect_to(BasicBlock(), None)
-        return b0
-
-    phases = ["cfg_cleanup", "ssa", "sccp", "gvn", "dce"]
-    inf = IRPureInstr(Op.Multiply, [IRConst(1e308), IRConst(10.0)])  # overflow -> +inf
-    text = _text(_blk(IRPureInstr(Op.Multiply, [IRConst(0.0), inf])), phases)
-    assert "<- nan" in text  # 0 * inf == nan, not 0
 
 
 def test_sccp_switch_on_degenerate_constant_takes_default():

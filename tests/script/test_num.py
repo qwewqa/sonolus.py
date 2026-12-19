@@ -1,3 +1,5 @@
+from math import inf
+
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
@@ -42,6 +44,15 @@ def test_num_comparison(a, b):
         return Array(lt, le, eq, ne, ge, gt)
 
     assert run_and_validate(fn) == Array(a < b, a <= b, a == b, a != b, a >= b, a > b)
+
+
+@pytest.mark.parametrize("bound", [inf, -inf])
+def test_infinite_bounds(bound):
+    def fn():
+        x = bound if bb(True) else 2
+        return Array(-2 * x, (1 - x) / 2, 3 / x, min(x, 4), x < 0)
+
+    assert run_and_validate(fn) == Array(-bound, -bound, 0, min(bound, 4), bound < 0)
 
 
 def are_valid_pow_operands(a, b):

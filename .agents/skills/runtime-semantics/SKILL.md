@@ -51,6 +51,10 @@ to transform is always f32-safe, so returning nothing is the right answer whenev
 If you add a transformation that turns one arithmetic form into another, ask whether it is exact in f32, not just
 in f64. `numtools.py` has a `2**24` check of the same kind on the frontend side.
 
+Use the [Num contract](../../../docs/concepts/types.md#num) when simplifying arithmetic. For example, SCCP
+can replace `0 * x` with positive zero before it knows `x`. The interpreter and fold kernels still exercise
+NaN and signed zero. Keep runtime errors on skipped paths from becoming compile errors.
+
 ## Pinned op semantics
 
 The ones that surprise people, all verified against the oracle:
