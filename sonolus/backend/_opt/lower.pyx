@@ -1865,6 +1865,9 @@ cdef class _Lower(_UnSSA):
         cdef Func dst = self.dst
         cdef int32_t a0, k, na
         cdef list rest
+        # Every empty left fold evaluates to zero, including Multiply.
+        if not args:
+            return dst._emit(op, flags, block, -1, args)
         if dst._can_flatten_left(<uint16_t>op, args, self.emit_rtc_memo):
             a0 = <int32_t>args[0]
             na = dst.instrs[a0].nargs
