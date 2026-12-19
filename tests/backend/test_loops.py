@@ -8,6 +8,8 @@ test_ssa.py. Block ids are arena reverse-postorder ids; ``loops`` entries are
 
 from __future__ import annotations
 
+from itertools import pairwise
+
 from sonolus.backend._opt import analysis  # ruff: ignore[import-private-name]
 from sonolus.backend.ir import IRGet
 from sonolus.backend.optimize.flow import BasicBlock
@@ -78,3 +80,41 @@ def test_crosses_loop_pinning():
     assert crosses(2, 2) is False
     # neither endpoint is in any loop -> does not cross.
     assert crosses(0, 4) is False
+
+
+def test_irreducible_cycle_keeps_sibling_self_loops_separate():
+    # Neither side dominates the other. The two self-loops have a common
+    # outer loop, but there is no natural loop for the two-entry cycle.
+    entry, outer, left, right, latch, exit_block = (BasicBlock() for _ in range(6))
+    entry.connect_to(outer, None)
+    outer.test = IRGet(_sc("first"))
+    outer.connect_to(left, 0)
+    outer.connect_to(right, None)
+    for block, other in ((left, right), (right, left)):
+        block.test = IRGet(_sc("step"))
+        block.connect_to(block, 0)
+        block.connect_to(other, 1)
+        block.connect_to(latch, None)
+    latch.test = IRGet(_sc("again"))
+    latch.connect_to(outer, None)
+    latch.connect_to(exit_block, 0)
+
+    forest = analysis.loops_debug(entry)
+    assert forest["loops"] == [(1, -1, 1, [1, 2, 3, 4]), (2, 0, 2, [2]), (3, 0, 2, [3])]
+    assert forest["crosses"](2, 3)
+    assert forest["crosses"](3, 2)
+    assert not forest["crosses"](3, 4)
+
+
+def test_loop_members_follow_block_order_across_words():
+    # The backward walk finds the header's word, then the latch's, then
+    # the middle word. LICM needs values in forward order across all three.
+    entry = BasicBlock()
+    blocks = [BasicBlock() for _ in range(130)]
+    entry.connect_to(blocks[0], None)
+    for block, successor in pairwise(blocks):
+        block.connect_to(successor, None)
+    blocks[-1].test = IRGet(_sc("again"))
+    blocks[-1].connect_to(blocks[0], None)
+    blocks[-1].connect_to(BasicBlock(), 0)
+    assert analysis.loops_debug(entry)["loops"] == [(1, -1, 1, list(range(1, 131)))]

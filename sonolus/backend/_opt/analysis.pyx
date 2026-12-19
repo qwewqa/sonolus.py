@@ -40,6 +40,7 @@ block. Both are monotone so the result is order-independent (deterministic).
 from libc.stdint cimport SIZE_MAX, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
 from libc.stdlib cimport calloc, free, malloc
 from libc.string cimport memcmp, memcpy
+from libcpp.algorithm cimport sort
 from libcpp.vector cimport vector
 
 from sonolus.backend._opt.ir cimport (
@@ -683,28 +684,23 @@ def dominators_debug(entry, mode=None, callback=None):
 # --------------------------------------------------------------------------
 
 cdef class LoopForest:
-    def __cinit__(self):
-        self.func = None
-        self.n_blocks = 0
-        self.n_loops = 0
-        self.nwb = 0
-        self.depth = NULL
-        self.innermost = NULL
-        self.header = NULL
-        self.parent = NULL
-        self.loop_depth = NULL
-        self.body = NULL
-
-    def __dealloc__(self):
-        free(self.depth)
-        free(self.innermost)
-        free(self.header)
-        free(self.parent)
-        free(self.loop_depth)
-        free(self.body)
+    cdef void collect_members(self, int32_t loop_id, vector[int32_t]& result) except *:
+        # Only LICM and the debug API need the member list. Materialize
+        # one at a time, in ascending block order.
+        cdef int32_t w, bit
+        cdef size_t j
+        cdef uint64_t word
+        result.clear()
+        for j in range(self.body.active[loop_id >> 6].size()):
+            w = self.body.active[loop_id >> 6][j]
+            word = word_at(self.body, loop_id, w)
+            if word:
+                for bit in range(64):
+                    if (word >> bit) & <uint64_t>1:
+                        result.push_back((w << 6) + bit)
 
     cdef bint in_loop(self, int32_t loop_id, int32_t block) noexcept nogil:
-        return bs_get(&self.body[<int64_t>loop_id * self.nwb], block)
+        return has_bit(self.body, loop_id, block)
 
     cdef bint crosses_loop(self, int32_t def_block, int32_t use_block) noexcept nogil:
         # Sinking a def into use_block crosses a loop iff use_block is in some
@@ -720,9 +716,10 @@ cdef class LoopForest:
 
     def depth_map(self):
         cdef dict d = {}
-        cdef int32_t b
+        cdef int32_t b, li
         for b in range(self.n_blocks):
-            d[b] = self.depth[b]
+            li = self.innermost[b]
+            d[b] = self.loop_depth[li] if li >= 0 else 0
         return d
 
     def innermost_map(self):
@@ -735,9 +732,10 @@ cdef class LoopForest:
     def loops(self):
         # For each loop id: (header, parent, depth, sorted body block ids).
         cdef list out = []
-        cdef int32_t li, b
+        cdef vector[int32_t] members
+        cdef int32_t li
         for li in range(self.n_loops):
-            members = [b for b in range(self.n_blocks) if bs_get(&self.body[<int64_t>li * self.nwb], b)]
+            self.collect_members(li, members)
             out.append((self.header[li], self.parent[li], self.loop_depth[li], members))
         return out
 
@@ -747,151 +745,55 @@ cdef class LoopForest:
 
 cdef LoopForest compute_loops(Func func, Dominators D):
     cdef LoopForest F = LoopForest()
-    F.func = func
     cdef int32_t nb = func.n_blocks
-    cdef int32_t ne = func.n_edges
-    cdef int32_t nwb = (nb + 63) >> 6
+    cdef int32_t nwb = (<int64_t>nb + 63) >> 6
+    cdef int32_t b, h, li, p, u, parent
+    cdef vector[int32_t] stack
+    cdef size_t j
     F.n_blocks = nb
-    F.nwb = nwb
+    F.innermost.resize(nb, -1)
 
-    cdef Edge* edges = func.edges
-    cdef int32_t e, b, u, h, li, lj, p, w
+    # A header has at least one incoming edge from a block it dominates.
+    # Merge all latches of the same header, including self and parallel edges.
+    for h in range(nb):
+        for p in range(D.pred_head[h], D.pred_head[h + 1]):
+            if D.dominates(h, D.pred_src[p]):
+                F.header.push_back(h)
+                break
+    F.n_loops = <int32_t>F.header.size()
+    F.body = BitRows(F.n_loops, nwb)
+    F.parent.resize(F.n_loops)
+    F.loop_depth.resize(F.n_loops)
 
-    # Header blocks: a block h with a back edge u->h (h dominates u). Deterministic
-    # loop ids assigned in ascending header-block order.
-    cdef uint8_t* is_header = <uint8_t*>calloc(<size_t>(nb if nb > 0 else 1), sizeof(uint8_t))
-    if is_header == NULL:
-        raise MemoryError()
-    for e in range(ne):
-        u = edges[e].src
-        h = edges[e].dst
-        if D.dominates(h, u):
-            is_header[h] = 1
+    # Natural loops are disjoint or nested. An enclosing header dominates
+    # the inner header and precedes it in RPO, so on reaching each header
+    # its current innermost loop is its parent.
+    for li in range(F.n_loops):
+        h = F.header[li]
+        parent = F.innermost[h]
+        F.parent[li] = parent
+        F.loop_depth[li] = F.loop_depth[parent] + 1 if parent >= 0 else 1
 
-    cdef int32_t n_loops = 0
-    for b in range(nb):
-        if is_header[b]:
-            n_loops += 1
-    F.n_loops = n_loops
+        # Start the backward walk at the header, following only latches
+        # there and all predecessors elsewhere. Mark on push so we never
+        # leave the loop via a second visit to the header.
+        add_bit(F.body, li, h)
+        stack.push_back(h)
+        while not stack.empty():
+            b = stack.back()
+            stack.pop_back()
+            F.innermost[b] = li
+            for p in range(D.pred_head[b], D.pred_head[b + 1]):
+                u = D.pred_src[p]
+                if b == h and not D.dominates(h, u):
+                    continue
+                if add_bit(F.body, li, u):
+                    stack.push_back(u)
 
-    F.depth = <int32_t*>calloc(<size_t>(nb if nb > 0 else 1), sizeof(int32_t))
-    F.innermost = <int32_t*>malloc(<size_t>(nb if nb > 0 else 1) * sizeof(int32_t))
-    F.header = <int32_t*>malloc(<size_t>(n_loops if n_loops > 0 else 1) * sizeof(int32_t))
-    F.parent = <int32_t*>malloc(<size_t>(n_loops if n_loops > 0 else 1) * sizeof(int32_t))
-    F.loop_depth = <int32_t*>calloc(<size_t>(n_loops if n_loops > 0 else 1), sizeof(int32_t))
-    F.body = <uint64_t*>calloc(<size_t>(<int64_t>n_loops * nwb if n_loops > 0 and nwb > 0 else 1), sizeof(uint64_t))
-    if (F.depth == NULL or F.innermost == NULL or F.header == NULL or F.parent == NULL
-            or F.loop_depth == NULL or F.body == NULL):
-        free(is_header)
-        raise MemoryError()
-    for b in range(nb):
-        F.innermost[b] = -1
-
-    # loop id per header block (ascending header order == ascending block id).
-    cdef int32_t* loop_of_header = <int32_t*>malloc(<size_t>(nb if nb > 0 else 1) * sizeof(int32_t))
-    if loop_of_header == NULL:
-        free(is_header)
-        raise MemoryError()
-    for b in range(nb):
-        loop_of_header[b] = -1
-    li = 0
-    for b in range(nb):
-        if is_header[b]:
-            loop_of_header[b] = li
-            F.header[li] = b
-            F.parent[li] = -1
-            li += 1
-
-    # Predecessor CSR for backward reachability.
-    cdef int32_t* pred_head = <int32_t*>calloc(<size_t>(nb + 1), sizeof(int32_t))
-    cdef int32_t* pred_src = <int32_t*>malloc(<size_t>(ne if ne > 0 else 1) * sizeof(int32_t))
-    cdef int32_t* cursor = <int32_t*>malloc(<size_t>(nb if nb > 0 else 1) * sizeof(int32_t))
-    cdef int32_t* stack = <int32_t*>malloc(<size_t>(nb if nb > 0 else 1) * sizeof(int32_t))
-    if pred_head == NULL or pred_src == NULL or cursor == NULL or stack == NULL:
-        free(is_header); free(loop_of_header); free(pred_head); free(pred_src); free(cursor); free(stack)
-        raise MemoryError()
-    for e in range(ne):
-        pred_head[edges[e].dst + 1] += 1
-    for b in range(nb):
-        pred_head[b + 1] += pred_head[b]
-    for b in range(nb):
-        cursor[b] = pred_head[b]
-    for e in range(ne):
-        pred_src[cursor[edges[e].dst]] = edges[e].src
-        cursor[edges[e].dst] += 1
-
-    # Body of each loop: header + backward reach from every latch, stopping at
-    # the header (which is pre-seeded, so its own predecessors are not added).
-    cdef uint64_t* lbody
-    cdef int32_t sp
-    for e in range(ne):
-        u = edges[e].src
-        h = edges[e].dst
-        if not D.dominates(h, u):
-            continue
-        li = loop_of_header[h]
-        lbody = &F.body[<int64_t>li * nwb]
-        bs_set(lbody, h)
-        if not bs_get(lbody, u):
-            bs_set(lbody, u)
-            sp = 0
-            stack[sp] = u
-            sp += 1
-            while sp > 0:
-                sp -= 1
-                b = stack[sp]
-                for p in range(pred_head[b], pred_head[b + 1]):
-                    w = pred_src[p]
-                    if not bs_get(lbody, w):
-                        bs_set(lbody, w)
-                        stack[sp] = w
-                        sp += 1
-
-    # Loop depth = number of loops containing a loop's header (including itself).
-    cdef int32_t di
-    for li in range(n_loops):
-        di = 0
-        for lj in range(n_loops):
-            if bs_get(&F.body[<int64_t>lj * nwb], F.header[li]):
-                di += 1
-        F.loop_depth[li] = di
-
-    # Parent loop of L = the loop (other than L) containing L's header with the
-    # greatest depth (the immediately-enclosing loop).
-    cdef int32_t best, best_depth
-    for li in range(n_loops):
-        best = -1
-        best_depth = 0
-        for lj in range(n_loops):
-            if lj == li:
-                continue
-            if bs_get(&F.body[<int64_t>lj * nwb], F.header[li]):
-                if F.loop_depth[lj] > best_depth:
-                    best_depth = F.loop_depth[lj]
-                    best = lj
-        F.parent[li] = best
-
-    # Per-block innermost loop (max depth) and depth (count of containing loops).
-    cdef int32_t cnt, bi
-    for b in range(nb):
-        cnt = 0
-        best = -1
-        best_depth = 0
-        for li in range(n_loops):
-            if bs_get(&F.body[<int64_t>li * nwb], b):
-                cnt += 1
-                if F.loop_depth[li] > best_depth:
-                    best_depth = F.loop_depth[li]
-                    best = li
-        F.depth[b] = cnt
-        F.innermost[b] = best
-
-    free(is_header)
-    free(loop_of_header)
-    free(pred_head)
-    free(pred_src)
-    free(cursor)
-    free(stack)
+    # LICM requires ascending block ids. A tile's list of columns is
+    # shared by 64 rows, so order it once after all insertions.
+    for j in range(F.body.active.size()):
+        sort(F.body.active[j].begin(), F.body.active[j].end())
     return F
 
 
