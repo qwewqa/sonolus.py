@@ -182,8 +182,8 @@ cdef class Dominators:
     cdef Func func
     cdef int32_t n_blocks
     cdef int32_t* idom          # [nb]      immediate dominator (idom[entry]==entry)
-    cdef int32_t* tin           # [nb]      Euler-tour enter time over the dom tree
-    cdef int32_t* tout          # [nb]      Euler-tour exit time
+    cdef int32_t* tin           # [nb]      preorder index over the dom tree
+    cdef int32_t* tout          # [nb]      exclusive end of the subtree
     cdef int32_t* pred_head     # [nb+1]    predecessor CSR offsets
     cdef int32_t* pred_src      # [ne]      predecessor block ids
     cdef int32_t* child_head    # [nb+1]    dom-tree child CSR offsets

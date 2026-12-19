@@ -551,18 +551,17 @@ cdef Dominators compute_dominators(Func func):
     D.idom = <int32_t*>malloc(<size_t>(nb if nb > 0 else 1) * sizeof(int32_t))
     D.tin = <int32_t*>malloc(<size_t>(nb if nb > 0 else 1) * sizeof(int32_t))
     D.tout = <int32_t*>malloc(<size_t>(nb if nb > 0 else 1) * sizeof(int32_t))
-    D.pred_head = <int32_t*>calloc(<size_t>(nb + 1), sizeof(int32_t))
+    D.pred_head = <int32_t*>calloc(<size_t>nb + 1, sizeof(int32_t))
     D.pred_src = <int32_t*>malloc(<size_t>(ne if ne > 0 else 1) * sizeof(int32_t))
-    D.child_head = <int32_t*>calloc(<size_t>(nb + 1), sizeof(int32_t))
+    D.child_head = <int32_t*>calloc(<size_t>nb + 1, sizeof(int32_t))
     D.child_list = <int32_t*>malloc(<size_t>(nb if nb > 0 else 1) * sizeof(int32_t))
     if (D.idom == NULL or D.tin == NULL or D.tout == NULL or D.pred_head == NULL
             or D.pred_src == NULL or D.child_head == NULL or D.child_list == NULL):
         raise MemoryError()
 
     # Predecessor CSR.
-    cdef int32_t* cursor = <int32_t*>malloc(<size_t>(nb if nb > 0 else 1) * sizeof(int32_t))
-    if cursor == NULL:
-        raise MemoryError()
+    cdef vector[int32_t] cursor
+    cursor.resize(nb)
     for e in range(ne):
         D.pred_head[edges[e].dst + 1] += 1
     for b in range(nb):
@@ -572,7 +571,6 @@ cdef Dominators compute_dominators(Func func):
     for e in range(ne):
         D.pred_src[cursor[edges[e].dst]] = edges[e].src
         cursor[edges[e].dst] += 1
-    free(cursor)
 
     # CHK iterative idom over RPO (block id order). entry (0) dominates itself.
     cdef int32_t entry = func.entry_block
@@ -608,50 +606,35 @@ cdef Dominators compute_dominators(Func func):
             D.child_head[D.idom[b] + 1] += 1
     for b in range(nb):
         D.child_head[b + 1] += D.child_head[b]
-    cdef int32_t* ccur = <int32_t*>malloc(<size_t>(nb if nb > 0 else 1) * sizeof(int32_t))
-    if ccur == NULL:
-        raise MemoryError()
     for b in range(nb):
-        ccur[b] = D.child_head[b]
+        cursor[b] = D.child_head[b]
     for b in range(nb):
         if b != entry and D.idom[b] != -1:
             p = D.idom[b]
-            D.child_list[ccur[p]] = b
-            ccur[p] += 1
-    free(ccur)
+            D.child_list[cursor[p]] = b
+            cursor[p] += 1
 
-    # Euler-tour tin/tout over the dom tree (iterative DFS from entry).
+    # Each dominator subtree spans [tin, tout) in preorder. Ascend via
+    # idom, keeping only the next child index for each active block.
     for b in range(nb):
         D.tin[b] = -1
         D.tout[b] = -1
-    cdef int32_t* stack = <int32_t*>malloc(<size_t>(2 * nb if nb > 0 else 1) * sizeof(int32_t))
-    cdef int32_t* it = <int32_t*>malloc(<size_t>(nb if nb > 0 else 1) * sizeof(int32_t))
-    if stack == NULL or it == NULL:
-        free(stack); free(it)
-        raise MemoryError()
-    cdef int32_t timer = 0
-    cdef int32_t sp = 0
-    for b in range(nb):
-        it[b] = D.child_head[b]
-    stack[sp] = entry
-    sp += 1
-    D.tin[entry] = timer
-    timer += 1
-    while sp > 0:
-        cur = stack[sp - 1]
-        if it[cur] < D.child_head[cur + 1]:
-            s = D.child_list[it[cur]]
-            it[cur] += 1
-            D.tin[s] = timer
+        cursor[b] = D.child_head[b]
+    cur = entry
+    D.tin[cur] = 0
+    cdef int32_t timer = 1
+    while True:
+        if cursor[cur] < D.child_head[cur + 1]:
+            s = D.child_list[cursor[cur]]
+            cursor[cur] += 1
+            cur = s
+            D.tin[cur] = timer
             timer += 1
-            stack[sp] = s
-            sp += 1
         else:
             D.tout[cur] = timer
-            timer += 1
-            sp -= 1
-    free(stack)
-    free(it)
+            if cur == entry:
+                break
+            cur = D.idom[cur]
     return D
 
 
