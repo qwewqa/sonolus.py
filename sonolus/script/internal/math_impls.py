@@ -7,17 +7,17 @@ from sonolus.script.internal.native import native_function
 
 @native_function(Op.Sin, const_eval=True)
 def _sin(x: float) -> float:
-    return math.sin(x)
+    return math.sin(x) if math.isfinite(x) else math.nan
 
 
 @native_function(Op.Cos, const_eval=True)
 def _cos(x: float) -> float:
-    return math.cos(x)
+    return math.cos(x) if math.isfinite(x) else math.nan
 
 
 @native_function(Op.Tan, const_eval=True)
 def _tan(x: float) -> float:
-    return math.tan(x)
+    return math.tan(x) if math.isfinite(x) else math.nan
 
 
 @native_function(Op.Arcsin, const_eval=True)

@@ -514,7 +514,8 @@ class Interpreter:
                     self.set(dst_id, dst_index + i, value)
                 return 0.0
             case Op.Cos:
-                return math.cos(self.run(args[0]))
+                x = self.run(args[0])
+                return math.cos(x) if math.isfinite(x) else math.nan
             case Op.Cosh:
                 return math.cosh(self.run(args[0]))
             case Op.DebugLog:
@@ -732,13 +733,15 @@ class Interpreter:
             case Op.Sign:
                 return _sign(self.run(args[0]))
             case Op.Sin:
-                return math.sin(self.run(args[0]))
+                x = self.run(args[0])
+                return math.sin(x) if math.isfinite(x) else math.nan
             case Op.Sinh:
                 return math.sinh(self.run(args[0]))
             case Op.Subtract:
                 return self.reduce_args(args, operator.sub)
             case Op.Tan:
-                return math.tan(self.run(args[0]))
+                x = self.run(args[0])
+                return math.tan(x) if math.isfinite(x) else math.nan
             case Op.Tanh:
                 return math.tanh(self.run(args[0]))
             case Op.Trunc:

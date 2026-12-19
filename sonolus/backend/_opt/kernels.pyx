@@ -536,15 +536,18 @@ cdef int fold_op(uint16_t op, const double* a, int n, double* out) noexcept nogi
     if op == OP_Sin:
         if n != 1:
             return FOLD_NOT_CONSTANT
-        return _m1(sin(a[0]), a[0], out)
+        out[0] = sin(a[0])
+        return FOLD_OK
     if op == OP_Cos:
         if n != 1:
             return FOLD_NOT_CONSTANT
-        return _m1(cos(a[0]), a[0], out)
+        out[0] = cos(a[0])
+        return FOLD_OK
     if op == OP_Tan:
         if n != 1:
             return FOLD_NOT_CONSTANT
-        return _m1(tan(a[0]), a[0], out)
+        out[0] = tan(a[0])
+        return FOLD_OK
     if op == OP_Sinh:
         if n != 1:
             return FOLD_NOT_CONSTANT
