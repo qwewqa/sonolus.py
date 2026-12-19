@@ -14,6 +14,7 @@ from types import FunctionType, MethodType, MethodWrapperType, UnionType
 from typing import Any, Literal, Never, overload
 
 from sonolus.backend.excepthook import install_excepthook
+from sonolus.backend.optimize import profiling
 from sonolus.backend.utils import get_function, get_signature, is_async_generator_expression, scan_writes
 from sonolus.script.debug import assert_true, error, require
 from sonolus.script.internal.builtin_impls import (
@@ -596,6 +597,7 @@ def record_visit_time(function_name: str, total_time: int, own_time: int) -> Non
     stats.own_time += own_time
     stats.call_count += 1
     ctx().callback_state.visitor_own_time += own_time
+    profiling.record_visit(function_name, total_time, own_time)
 
 
 _SCOPE_DECLARATION_MESSAGES = {

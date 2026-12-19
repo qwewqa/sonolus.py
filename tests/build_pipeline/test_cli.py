@@ -9,6 +9,7 @@ import pytest
 from sonolus.backend.optimize import profiling
 from sonolus.build.cli import build_project, get_config, get_runtime_checks, main, write_collection
 from sonolus.build.collection import Collection
+from sonolus.script.internal import visitor
 from sonolus.script.internal.context import RuntimeChecks
 
 
@@ -168,11 +169,19 @@ from sonolus.script.engine import Engine, EngineData, PlayMode
 from sonolus.script.project import Project
 
 
+def report(value):
+    debug_log(value)
+
+
 class Note(PlayArchetype):
     name = "Note"
 
+    def preprocess(self):
+        report(0)
+
     def update_sequential(self):
-        debug_log(1)
+        report(1)
+        report(2)
 
 
 notes = [Note.derive("First", False), Note.derive("Second", False)]
@@ -181,7 +190,9 @@ project = Project(engine=Engine(name="test", data=EngineData(play=PlayMode(arche
 
 
 @pytest.mark.parametrize(("command", "level"), [("check", "-O2"), ("build", "-O0"), ("build", "-O1"), ("build", "-O2")])
-def test_profile_json_groups_stages_by_compiled_callback(tmp_path, monkeypatch, command, level):
+@pytest.mark.parametrize("visits", [False, True])
+def test_profile_json_groups_stages_by_compiled_callback(tmp_path, monkeypatch, command, level, visits):
+    monkeypatch.setattr(visitor, "VISIT_STATS_ENABLED", visits)
     (tmp_path / "profilemod_xyz.py").write_text(PROFILE_PROJECT_MODULE, encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.chdir(tmp_path)
@@ -203,8 +214,24 @@ def test_profile_json_groups_stages_by_compiled_callback(tmp_path, monkeypatch, 
     report = json.loads(path.read_text(encoding="utf-8"))
     rows = report["callbacks"]
     # Derived archetypes share one trace and one set of optimizer timings.
-    (note,) = [row for row in rows if row["mode"] == "PLAY"]
-    assert (note["archetype"], note["callback"]) == ("Note", "updateSequential")
+    play = [row for row in rows if row["mode"] == "PLAY"]
+    assert sorted((row["archetype"], row["callback"]) for row in play) == [
+        ("Note", "preprocess"),
+        ("Note", "updateSequential"),
+    ]
+    note = next(row for row in play if row["callback"] == "updateSequential")
+    if visits:
+        assert {row["callback"]: row["visits"]["profilemod_xyz.report"]["count"] for row in play} == {
+            "preprocess": 1,
+            "updateSequential": 2,
+        }
+        assert note["visits"]["sonolus.script.debug.debug_log"]["count"] == 2
+        for row in play:
+            times = row["visits"].values()
+            assert all(0 <= sample["own_ns"] <= sample["total_ns"] for sample in times)
+            assert sum(sample["own_ns"] for sample in times) <= row["stages"]["frontend"]
+    else:
+        assert all("visits" not in row for row in rows)
     assert note["trace"]["statements"] > 0
     if command == "check":
         assert set(note["stages"]) == {"frontend"}
