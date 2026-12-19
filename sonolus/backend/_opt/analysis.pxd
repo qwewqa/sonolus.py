@@ -10,6 +10,7 @@ See the module docstring in ``analysis.pyx`` for the full contract.
 """
 
 from libc.stdint cimport int32_t, uint8_t, uint64_t
+from libcpp.vector cimport vector
 
 from sonolus.backend._opt.ir cimport Func
 
@@ -31,25 +32,26 @@ cdef class Liveness:
     cdef Func func
 
     cdef int32_t n_temps
-    cdef int32_t n_words     # 64-bit words per per-block bitset
+    cdef int32_t n_words     # 64-bit words per block bitset
     cdef int32_t n_blocks
     cdef int32_t n_instrs
-    cdef int32_t n_roots     # count of FLAG_STMT_ROOT instructions
 
     # Per-block bitsets over temp ids (n_blocks * n_words each).
     cdef uint64_t* live_in    # NULL when materialize_live_in is False
     cdef uint64_t* live_out
-    cdef uint64_t* array_defs_out   # arrays written on at least one path reaching block end (may; union over preds)
-    cdef uint64_t* array_mask       # bitset (n_words) of size>1 temp ids
 
-    # Per-statement-root live-out (n_roots * n_words); root_slot maps an instr
-    # index to its root ordinal (or -1 for non-root instrs).
-    cdef uint64_t* root_live
-    cdef int32_t* root_slot
+    # Forward may-def sets. Store only words with at least one array write.
+    cdef vector[uint64_t] array_written   # mask over all temps
+    cdef vector[int32_t] array_words      # compact word -> original word
+    cdef uint64_t* array_defs_out         # n_blocks * array_words.size()
 
-    # Per-instr flag: this OPX_SET is the first (initializing) write to its array.
-    cdef uint8_t* is_array_init
+    # Per-instruction facts needed after convergence. Reconstruct full live
+    # sets one block at a time from live_out on the unchanged arena.
+    cdef vector[uint8_t] is_array_init    # first write to this array
+    cdef vector[uint8_t] target_live      # temp target live immediately after this store
 
+    cdef void live_at_end(self, int32_t b, uint64_t* live) noexcept nogil
+    cdef bint step_backward(self, int32_t i, uint64_t* live) noexcept nogil
     cdef object _bitset_names(self, const uint64_t* bs)
 
 

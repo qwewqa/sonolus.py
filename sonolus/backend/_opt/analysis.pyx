@@ -5,8 +5,9 @@ Liveness over the non-SSA arena form (size-1 temp reads/writes are explicit
 OPX_GET / OPX_SET; there are no phis). It computes, for every basic block:
 
 * ``live_in`` / ``live_out`` bitsets over temp ids;
-* per-statement-root live-out bitsets (``root_live``), shared with the
-  allocators for interference and dead-store elimination;
+* ``target_live`` for temp stores, used by coalescing and dead-store elimination.
+  Interference construction replays the block transfers from the converged
+  ``live_out`` instead of storing a full bitset at every statement.
 * ``is_array_init`` per OPX_SET (the forward array pass), and
   ``array_defs_out`` per block.
 
@@ -19,11 +20,12 @@ Semantics:
 * array_defs = the OPX_SET target when it is a size>1 (array) temp.
 * Array rule: an array is live once any element is *read*; an array-element
   *write* kills whole-array liveness only when it is provably the first write on
-  every path (``is_array_init``); arrays are not live before any write (the
-  live-out filter drops arrays not yet in ``array_defs_out``).
+  every path (``is_array_init``). The live-out filter drops written arrays
+  until they occur in ``array_defs_out``. A never-written array keeps its
+  own slot so reads see the original -1.0 padding.
 * Size-0 temps are treated as ordinary temps for use-gen (a read makes them
   live) but are never defs/array_defs; they are filtered out at allocation time.
-* ``can_skip``: a store whose value is not side-effecting and whose def set is
+* A store whose value is not side-effecting and whose def set is
   non-empty and disjoint from live-out contributes nothing (its uses do not
   keep operands alive).
 * Block tests count as uses at block end.
@@ -38,6 +40,7 @@ block. Both are monotone so the result is order-independent (deterministic).
 from libc.stdint cimport int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
 from libc.stdlib cimport calloc, free, malloc
 from libc.string cimport memcmp, memcpy, memset
+from libcpp.vector cimport vector
 
 from sonolus.backend._opt.ir cimport (
     BlockInfo,
@@ -140,19 +143,54 @@ cdef class Liveness:
         self.live_in = NULL
         self.live_out = NULL
         self.array_defs_out = NULL
-        self.array_mask = NULL
-        self.root_live = NULL
-        self.root_slot = NULL
-        self.is_array_init = NULL
 
     def __dealloc__(self):
         free(self.live_in)
         free(self.live_out)
         free(self.array_defs_out)
-        free(self.array_mask)
-        free(self.root_live)
-        free(self.root_slot)
-        free(self.is_array_init)
+
+    cdef void live_at_end(self, int32_t b, uint64_t* live) noexcept nogil:
+        cdef int32_t nw = self.n_words
+        cdef int64_t start = <int64_t>b * nw
+        cdef int32_t w, test = self.func.blocks[b].test_val
+        cdef int32_t k, na = <int32_t>self.array_words.size()
+        memcpy(live, &self.live_out[start], <size_t>nw * sizeof(uint64_t))
+        # Only written arrays have a first-write boundary. Never-written
+        # arrays must still interfere back to entry so they get their own slot.
+        for k in range(na):
+            w = self.array_words[k]
+            live[w] &= ~(self.array_written[w] & ~self.array_defs_out[<int64_t>b * na + k])
+        if test >= 0:
+            _gen_value(self.func.instrs, self.func.args, self.func.places, live, test)
+
+    cdef bint step_backward(self, int32_t i, uint64_t* live) noexcept nogil:
+        """Apply one statement root's transfer. Return whether a temp target was live after it."""
+        cdef Instr* instrs = self.func.instrs
+        cdef uint32_t* args = self.func.args
+        cdef PlaceInfo* places = self.func.places
+        cdef int32_t target, pid, vid
+        cdef uint8_t kind
+        cdef bint target_live = False
+        if instrs[i].op != OPX_SET:
+            _gen_value(instrs, args, places, live, i)
+            return False
+
+        pid = instrs[i].aux
+        vid = <int32_t>args[instrs[i].arg_start]
+        kind = places[pid].kind
+        if kind == PLACE_TEMP_SCALAR or kind == PLACE_TEMP_ARRAY or kind == PLACE_TEMP_SIZE0:
+            target = places[pid].block_ref
+            target_live = bs_get(live, target)
+            # Size-0 stores are never defs. A dead scalar/array store with a
+            # pure value contributes no uses and keeps no operands alive.
+            if kind != PLACE_TEMP_SIZE0:
+                if not target_live and not (instrs[vid].flags & FLAG_SIDE_EFFECT):
+                    return False
+                if kind == PLACE_TEMP_SCALAR or self.is_array_init[i]:
+                    bs_clear(live, target)
+        _gen_place_write(instrs, args, places, live, pid)
+        _gen_value(instrs, args, places, live, vid)
+        return target_live
 
     cdef object _bitset_names(self, const uint64_t* bs):
         cdef Func f = self.func
@@ -183,17 +221,25 @@ cdef class Liveness:
         """Map each statement-root instr index to its live-out temp-name set."""
         cdef dict d = {}
         cdef Func f = self.func
-        cdef int32_t i
-        for i in range(self.n_instrs):
-            if self.root_slot[i] >= 0:
-                d[i] = self._bitset_names(&self.root_live[<int64_t>self.root_slot[i] * self.n_words])
-        return d
+        cdef int32_t b, i, start
+        cdef vector[uint64_t] live = vector[uint64_t](self.n_words if self.n_words else 1)
+        for b in range(self.n_blocks):
+            self.live_at_end(b, live.data())
+            start = f.blocks[b].instr_start
+            for i in range(start + f.blocks[b].instr_count - 1, start - 1, -1):
+                if f.instrs[i].flags & FLAG_STMT_ROOT:
+                    d[i] = self._bitset_names(live.data())
+                    self.step_backward(i, live.data())
+        return dict(sorted(d.items()))
 
     def array_defs_out_names(self):
         cdef dict d = {}
-        cdef int32_t b
+        cdef int32_t b, k, na = <int32_t>self.array_words.size()
+        cdef vector[uint64_t] row = vector[uint64_t](self.n_words, 0)
         for b in range(self.n_blocks):
-            d[b] = self._bitset_names(&self.array_defs_out[<int64_t>b * self.n_words])
+            for k in range(na):
+                row[self.array_words[k]] = self.array_defs_out[<int64_t>b * na + k]
+            d[b] = self._bitset_names(row.data())
         return d
 
     def is_array_init_map(self):
@@ -202,7 +248,7 @@ cdef class Liveness:
         cdef Func f = self.func
         cdef int32_t i, pid
         for i in range(self.n_instrs):
-            if self.root_slot[i] < 0:
+            if not (f.instrs[i].flags & FLAG_STMT_ROOT):
                 continue
             if f.instrs[i].op != OPX_SET:
                 continue
@@ -224,50 +270,26 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True):
     cdef int32_t nb = func.n_blocks
     cdef int32_t ni = func.n_instrs
     cdef int32_t ne = func.n_edges
-    cdef int32_t nw = (n_temps + 63) >> 6
+    cdef int32_t nw = (<int64_t>n_temps + 63) >> 6
     L.n_temps = n_temps
     L.n_blocks = nb
     L.n_instrs = ni
     L.n_words = nw
 
     cdef Instr* instrs = func.instrs
-    cdef uint32_t* args = func.args
     cdef PlaceInfo* places = func.places
     cdef BlockInfo* blocks = func.blocks
     cdef Edge* edges = func.edges
 
-    cdef int32_t i, b, t, e, w
-
-    # Root slots.
-    L.root_slot = <int32_t*>malloc(<size_t>(ni if ni > 0 else 1) * sizeof(int32_t))
-    if L.root_slot == NULL:
-        raise MemoryError()
-    cdef int32_t n_roots = 0
-    for i in range(ni):
-        if instrs[i].flags & FLAG_STMT_ROOT:
-            L.root_slot[i] = n_roots
-            n_roots += 1
-        else:
-            L.root_slot[i] = -1
-    L.n_roots = n_roots
+    cdef int32_t i, b, t, e
 
     if materialize_live_in:
         L.live_in = _c64(<int64_t>nb * nw)
     L.live_out = _c64(<int64_t>nb * nw)
-    L.array_defs_out = _c64(<int64_t>nb * nw)
-    L.array_mask = _c64(nw)
-    L.root_live = _c64(<int64_t>n_roots * nw)
-    L.is_array_init = <uint8_t*>calloc(<size_t>(ni if ni > 0 else 1), sizeof(uint8_t))
-    if L.is_array_init == NULL:
-        raise MemoryError()
-
-    # array_mask: temps with size > 1.
-    for t in range(n_temps):
-        if func.temps[t].size > 1:
-            bs_set(L.array_mask, t)
+    L.target_live.resize(ni)
+    L.is_array_init.resize(ni)
 
     # Reject callbacks with no exit block, even though backward liveness can analyze them.
-    # Check before allocating scratch buffers; the allocations above belong to L.
     cdef bint has_exit = False
     for b in range(nb):
         if blocks[b].edge_count == 0:
@@ -276,40 +298,41 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True):
     if nb > 0 and not has_exit:
         raise ValueError("Never terminates, since no path reaches an exit; make sure every loop can be exited")
 
+    # Array writes usually touch few words of the temp bitset. Compact the
+    # forward pass by word so its result can mask live sets directly.
+    cdef int32_t pid, w, na
+    cdef vector[int32_t] slot = vector[int32_t](nw)
+    L.array_written.resize(nw)
+    for i in range(ni):
+        if instrs[i].op == OPX_SET and (instrs[i].flags & FLAG_STMT_ROOT):
+            pid = instrs[i].aux
+            if places[pid].kind == PLACE_TEMP_ARRAY:
+                bs_set(L.array_written.data(), places[pid].block_ref)
+    for w in range(nw):
+        if L.array_written[w]:
+            slot[w] = <int32_t>L.array_words.size()
+            L.array_words.push_back(w)
+    na = <int32_t>L.array_words.size()
+    L.array_defs_out = _c64(<int64_t>nb * na)
+
     # L owns its result buffers. These scratch buffers need explicit cleanup on allocation
-    # failure and completion; cursor can be freed once the predecessor CSR is built.
-    cdef uint64_t* array_written = <uint64_t*>calloc(<size_t>(nw if nw > 0 else 1), sizeof(uint64_t))
-    cdef int32_t* pred_head = <int32_t*>calloc(<size_t>(nb + 1), sizeof(int32_t))
+    # failure and completion. Release cursor once the predecessor CSR is built.
+    cdef int32_t* pred_head = <int32_t*>calloc(<size_t>nb + 1, sizeof(int32_t))
     cdef int32_t* pred_src = <int32_t*>malloc(<size_t>(ne if ne > 0 else 1) * sizeof(int32_t))
     cdef int32_t* cursor = <int32_t*>malloc(<size_t>(nb if nb > 0 else 1) * sizeof(int32_t))
-    cdef uint64_t* array_defs_in = <uint64_t*>calloc(<size_t>(<int64_t>nb * nw if nb > 0 and nw > 0 else 1), sizeof(uint64_t))
-    cdef uint64_t* acc = <uint64_t*>calloc(<size_t>(nw if nw > 0 else 1), sizeof(uint64_t))
+    cdef uint64_t* array_defs_in = <uint64_t*>calloc(<size_t>(<int64_t>nb * na if na else 1), sizeof(uint64_t))
+    cdef uint64_t* acc = <uint64_t*>calloc(<size_t>(na if na else 1), sizeof(uint64_t))
     cdef uint64_t* live = <uint64_t*>calloc(<size_t>(nw if nw > 0 else 1), sizeof(uint64_t))
     cdef uint8_t* visited = <uint8_t*>calloc(<size_t>(nb if nb > 0 else 1), sizeof(uint8_t))
     cdef uint8_t* inq = <uint8_t*>calloc(<size_t>(nb if nb > 0 else 1), sizeof(uint8_t))
     cdef int32_t* stack = <int32_t*>malloc(<size_t>(nb if nb > 0 else 1) * sizeof(int32_t))
-    if (array_written == NULL or pred_head == NULL or pred_src == NULL or cursor == NULL
+    if (pred_head == NULL or pred_src == NULL or cursor == NULL
             or array_defs_in == NULL or acc == NULL or live == NULL
             or visited == NULL or inq == NULL or stack == NULL):
-        free(array_written); free(pred_head); free(pred_src); free(cursor)
+        free(pred_head); free(pred_src); free(cursor)
         free(array_defs_in); free(acc); free(live)
         free(visited); free(inq); free(stack)
         raise MemoryError()
-
-    # array_written: arrays with at least one write anywhere in the func. The
-    # not-live-before-first-write rule only applies to these; a never-written
-    # array that is still read (a legal degenerate case, e.g. a provably-dead
-    # VarArray access) must keep ordinary read-liveness back to entry so it
-    # interferes with live temps and gets its own slot (reads then observe the
-    # never-written -1.0 padding, matching the bump allocators).
-    cdef int32_t aw_pid
-    cdef bint has_array_writes = False
-    for i in range(ni):
-        if instrs[i].op == OPX_SET and (instrs[i].flags & FLAG_STMT_ROOT):
-            aw_pid = instrs[i].aux
-            if places[aw_pid].kind == PLACE_TEMP_ARRAY:
-                has_array_writes = True
-                bs_set(array_written, places[aw_pid].block_ref)
 
     # Predecessor CSR (pred_head[b]..pred_head[b+1] index into pred_src).
     for e in range(ne):
@@ -324,15 +347,13 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True):
     free(cursor)
     cursor = NULL
 
-    cdef int32_t sp, istart, icount, s, vid, pid, dt, adt, tv, rs
-    cdef uint16_t op
-    cdef uint8_t kind, side_eff
-    cdef bint can_skip, has_defs, dlive, changed
+    cdef int32_t sp, istart, icount, s
+    cdef bint changed
 
     with nogil:
         # ---- forward array-init pass (from entry) ------------------------
         sp = 0
-        if has_array_writes:
+        if na > 0:
             stack[sp] = func.entry_block
             sp += 1
             inq[func.entry_block] = 1
@@ -340,7 +361,7 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True):
             sp -= 1
             b = stack[sp]
             inq[b] = 0
-            memcpy(acc, &array_defs_in[<int64_t>b * nw], <size_t>nw * sizeof(uint64_t))
+            memcpy(acc, &array_defs_in[<int64_t>b * na], <size_t>na * sizeof(uint64_t))
             istart = blocks[b].instr_start
             icount = blocks[b].instr_count
             for i in range(istart, istart + icount):
@@ -350,19 +371,17 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True):
                     pid = instrs[i].aux
                     if places[pid].kind == PLACE_TEMP_ARRAY:
                         t = places[pid].block_ref
-                        if not bs_get(acc, t):
-                            L.is_array_init[i] = 1
-                            bs_set(acc, t)
-                        else:
-                            L.is_array_init[i] = 0
-            changed = (not visited[b]) or (memcmp(acc, &L.array_defs_out[<int64_t>b * nw],
-                                                  <size_t>nw * sizeof(uint64_t)) != 0)
+                        t = (slot[t >> 6] << 6) | (t & 63)
+                        L.is_array_init[i] = not bs_get(acc, t)
+                        bs_set(acc, t)
+            changed = (not visited[b]) or (memcmp(acc, &L.array_defs_out[<int64_t>b * na],
+                                                  <size_t>na * sizeof(uint64_t)) != 0)
             if changed:
                 visited[b] = 1
-                memcpy(&L.array_defs_out[<int64_t>b * nw], acc, <size_t>nw * sizeof(uint64_t))
+                memcpy(&L.array_defs_out[<int64_t>b * na], acc, <size_t>na * sizeof(uint64_t))
                 for e in range(blocks[b].edge_start, blocks[b].edge_start + blocks[b].edge_count):
                     s = edges[e].dst
-                    _or_into(&array_defs_in[<int64_t>s * nw], acc, nw)
+                    _or_into(&array_defs_in[<int64_t>s * na], acc, na)
                     if not inq[s]:
                         stack[sp] = s
                         sp += 1
@@ -391,59 +410,12 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True):
             b = stack[sp]
             inq[b] = 0
 
-            # live := live_out[b] with written arrays not yet defined on any path
-            # dropped (never-written arrays keep ordinary read-liveness).
-            if has_array_writes:
-                for w in range(nw):
-                    live[w] = L.live_out[<int64_t>b * nw + w] & ~(
-                        (L.array_mask[w] & array_written[w]) & ~L.array_defs_out[<int64_t>b * nw + w]
-                    )
-            else:
-                memcpy(live, &L.live_out[<int64_t>b * nw], <size_t>nw * sizeof(uint64_t))
-
-            # Block test counts as a use at block end.
-            tv = blocks[b].test_val
-            if tv >= 0:
-                _gen_value(instrs, args, places, live, tv)
-
+            L.live_at_end(b, live)
             istart = blocks[b].instr_start
             icount = blocks[b].instr_count
             for i in range(istart + icount - 1, istart - 1, -1):
-                if not (instrs[i].flags & FLAG_STMT_ROOT):
-                    continue
-                rs = L.root_slot[i]
-                memcpy(&L.root_live[<int64_t>rs * nw], live, <size_t>nw * sizeof(uint64_t))
-                op = instrs[i].op
-                if op == OPX_SET:
-                    vid = <int32_t>args[instrs[i].arg_start]
-                    pid = instrs[i].aux
-                    side_eff = instrs[vid].flags & FLAG_SIDE_EFFECT
-                    kind = places[pid].kind
-                    dt = -1
-                    adt = -1
-                    if kind == PLACE_TEMP_SCALAR:
-                        dt = places[pid].block_ref
-                    elif kind == PLACE_TEMP_ARRAY:
-                        adt = places[pid].block_ref
-                    can_skip = False
-                    if not side_eff:
-                        has_defs = (dt >= 0) or (adt >= 0)
-                        if has_defs:
-                            dlive = ((dt >= 0 and bs_get(live, dt)) or
-                                     (adt >= 0 and bs_get(live, adt)))
-                            if not dlive:
-                                can_skip = True
-                    if can_skip:
-                        continue
-                    if dt >= 0:
-                        bs_clear(live, dt)
-                    if L.is_array_init[i] and adt >= 0:
-                        bs_clear(live, adt)
-                    _gen_place_write(instrs, args, places, live, pid)
-                    _gen_value(instrs, args, places, live, vid)
-                else:
-                    # Bare side-effecting statement root.
-                    _gen_value(instrs, args, places, live, i)
+                if instrs[i].flags & FLAG_STMT_ROOT:
+                    L.target_live[i] = L.step_backward(i, live)
 
             # live is now live_in[b]; always propagate to predecessors so a
             # first-touch reaches them even when live_in is empty. Re-enqueue a
@@ -461,7 +433,6 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True):
                         inq[s] = 1
 
     free(array_defs_in)
-    free(array_written)
     free(acc)
     free(live)
     free(visited)

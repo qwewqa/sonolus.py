@@ -273,76 +273,86 @@ cdef bint _bump_fits(Func func):
 # Interference and first-fit packing.
 # --------------------------------------------------------------------------
 
+cdef void _add_clique(uint64_t* adj, int32_t nw, vector[uint64_t]& current, vector[uint64_t]& previous,
+                      vector[int32_t]& active, vector[int32_t]& changed) except *:
+    cdef int32_t t, w
+    cdef size_t j, k
+    cdef uint64_t* row
+    cdef uint64_t word
+    # Every pair in the previous clique already interferes, even
+    # across a block boundary. Only edges incident to a new member
+    # can be missing. Skip empty words in both sets.
+    active.clear()
+    changed.clear()
+    for w in range(nw):
+        if current[w]:
+            active.push_back(w)
+            if current[w] & ~previous[w]:
+                changed.push_back(w)
+    if changed.empty():
+        return
+    for j in range(active.size()):
+        w = active[j]
+        word = current[w]
+        while word:
+            t = (w << 6) + _sonolus_ctz64(word)
+            word &= word - 1
+            row = &adj[t * nw]
+            if bs_get(previous.data(), t):
+                for k in range(changed.size()):
+                    row[changed[k]] |= current[changed[k]]
+            else:
+                for k in range(active.size()):
+                    row[active[k]] |= current[active[k]]
+    previous.swap(current)
+
+
 cdef void _build_interference(Func func, Liveness L, uint64_t* mask, uint64_t* adj, bint coalesce) except *:
     """Add a clique for each store's live-out set, restricted to the temps in mask."""
     cdef int32_t nw = L.n_words
     cdef vector[uint64_t] current = vector[uint64_t](nw)
     cdef vector[uint64_t] previous = vector[uint64_t](nw, 0)
     cdef vector[int32_t] active, changed
-    cdef int32_t i, t, w, rs, pid, target
-    cdef size_t j, k
-    cdef uint64_t* live
+    cdef int32_t b, start, i, t, w, pid, target
+    cdef vector[uint64_t] live = vector[uint64_t](nw)
     cdef uint64_t* row
     cdef uint64_t word
     active.reserve(nw)
     changed.reserve(nw)
-    for i in range(func.n_instrs):
-        if func.instrs[i].op != OPX_SET:
-            continue
-        rs = L.root_slot[i]
-        if rs < 0:
-            continue
-        live = &L.root_live[<int64_t>rs * nw]
-        for w in range(nw):
-            current[w] = live[w] & mask[w]
+    for b in range(func.n_blocks):
+        L.live_at_end(b, live.data())
+        start = func.blocks[b].instr_start
+        for i in range(start + func.blocks[b].instr_count - 1, start - 1, -1):
+            if not (func.instrs[i].flags & FLAG_STMT_ROOT):
+                continue
+            if func.instrs[i].op != OPX_SET:
+                L.step_backward(i, live.data())
+                continue
+            for w in range(nw):
+                current[w] = live[w] & mask[w]
+            L.step_backward(i, live.data())
 
-        if coalesce:
-            pid = func.instrs[i].aux
-            target = func.places[pid].block_ref
-            if (func.places[pid].kind == PLACE_TEMP_SCALAR and bs_get(mask, target)
-                    and not bs_get(current.data(), target)):
-                # Coalescing can turn a dead write into a live clobber, e.g.
-                # when loop phis share an UNDEF source. The target conflicts
-                # with live temps and with parallel-copy siblings live at
-                # block exit, even if their writes come later. Only the
-                # target needs the extra edges to those later definitions.
-                bs_set(current.data(), target)
-                row = &adj[target * nw]
-                live = &L.live_out[<int64_t>func.instrs[i].block * nw]
-                for w in range(nw):
-                    word = live[w] & mask[w]
-                    row[w] |= word
-                    while word:
-                        t = (w << 6) + _sonolus_ctz64(word)
-                        word &= word - 1
-                        bs_set(&adj[t * nw], target)
+            if coalesce:
+                pid = func.instrs[i].aux
+                target = func.places[pid].block_ref
+                if (func.places[pid].kind == PLACE_TEMP_SCALAR and bs_get(mask, target)
+                        and not bs_get(current.data(), target)):
+                    # Coalescing can turn a dead write into a live clobber, e.g.
+                    # when loop phis share an UNDEF source. The target conflicts
+                    # with live temps and with parallel-copy siblings live at
+                    # block exit, even if their writes come later. Only the
+                    # target needs the extra edges to those later definitions.
+                    bs_set(current.data(), target)
+                    row = &adj[target * nw]
+                    for w in range(nw):
+                        word = L.live_out[<int64_t>b * nw + w] & mask[w]
+                        row[w] |= word
+                        while word:
+                            t = (w << 6) + _sonolus_ctz64(word)
+                            word &= word - 1
+                            bs_set(&adj[t * nw], target)
 
-        # Every pair in the previous clique already interferes, even
-        # across a block boundary. Only edges incident to a new member
-        # can be missing. Skip empty words in both sets.
-        active.clear()
-        changed.clear()
-        for w in range(nw):
-            if current[w]:
-                active.push_back(w)
-                if current[w] & ~previous[w]:
-                    changed.push_back(w)
-        if changed.empty():
-            continue
-        for j in range(active.size()):
-            w = active[j]
-            word = current[w]
-            while word:
-                t = (w << 6) + _sonolus_ctz64(word)
-                word &= word - 1
-                row = &adj[t * nw]
-                if bs_get(previous.data(), t):
-                    for k in range(changed.size()):
-                        row[changed[k]] |= current[changed[k]]
-                else:
-                    for k in range(active.size()):
-                        row[active[k]] |= current[active[k]]
-        previous.swap(current)
+            _add_clique(adj, nw, current, previous, active, changed)
 
 
 cdef void _pack(Func func, Liveness L, int32_t* temp_offset, bint prefer_copy=False) except *:
@@ -761,13 +771,11 @@ cdef void _prefer_copy_allocation(Func func, Liveness L, uint64_t* adj, int32_t*
 
 cdef void _dead_store_elim(Func func, Liveness L):
     cdef int32_t ni = func.n_instrs
-    cdef int32_t nw = L.n_words
     cdef Instr* instrs = func.instrs
     cdef uint32_t* args = func.args
     cdef PlaceInfo* places = func.places
-    cdef int32_t i, rs, pid, vid, t
+    cdef int32_t i, pid, vid
     cdef uint8_t kind
-    cdef uint64_t* rl
     cdef bint disj1, disj2, is_live
 
     for i in range(ni):
@@ -775,16 +783,12 @@ cdef void _dead_store_elim(Func func, Liveness L):
             continue
         if not (instrs[i].flags & FLAG_STMT_ROOT):
             continue
-        rs = L.root_slot[i]
-        rl = &L.root_live[<int64_t>rs * nw]
         pid = instrs[i].aux
         vid = <int32_t>args[instrs[i].arg_start]
         kind = places[pid].kind
         disj1 = False
         if kind == PLACE_TEMP_SCALAR or kind == PLACE_TEMP_ARRAY or kind == PLACE_TEMP_SIZE0:
-            t = places[pid].block_ref
-            if not bs_get(rl, t):
-                disj1 = True
+            disj1 = not L.target_live[i]
         # Self-copy SET(p) = GET(p): detected by place id, which catches it only on
         # an arena whose places are interned (marshal-in's). The pipeline's own
         # self-copies reach here under distinct ids -- lower_from_ssa re-emits a
@@ -2743,7 +2747,7 @@ cdef void _coalesce(Func func) except *:
     if <int64_t>n_temps * <int64_t>nw > _INTERF_MATRIX_CAP:
         raise ValueError("Temporary interference graph too large")
 
-    cdef int32_t i, t, s, rs, pid, vid, spid
+    cdef int32_t i, t, s, pid, vid, spid
     cdef vector[uint64_t] endpoints = vector[uint64_t](nw, 0)
     cdef uint64_t* adj
 
@@ -2765,8 +2769,7 @@ cdef void _coalesce(Func func) except *:
         s = places[spid].block_ref
         if s == t:
             continue
-        rs = L.root_slot[i]
-        if not bs_get(&L.root_live[<int64_t>rs * nw], t):
+        if not L.target_live[i]:
             continue
         bs_set(endpoints.data(), t)
         bs_set(endpoints.data(), s)
