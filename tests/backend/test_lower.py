@@ -1078,16 +1078,10 @@ def test_corpus_run_lower(mode: Mode):
     raw_mine = raw_naive = eff_mine = eff_naive = 0
     count = 0
     for _label, cbname, factory in iter_callbacks(mode):
-        # This isolates the LOWERING strategy holding the mid-end constant: both
-        # sides run cfg_cleanup -> ssa -> mid-end, then differ only in out-of-SSA.
-        # STANDARD_PASSES can't be the naive baseline: it runs the full mid-end +
-        # real treeify, so using it would be circular -- it would re-lower with the
-        # very treeify under test. We build a genuine mid-end-then-naive-out_of_ssa
-        # baseline via the debug phase registry instead.
-        #   mine:  ... -> lower_from_ssa (real treeify) -> packing
+        # Hold the mid-end and allocator constant. The debug unssa phase
+        # inlines only single-use pure expressions in their defining block.
         node = cfg_to_engine_node(lower.run_lower(factory(), mode, cbname, midend=True))
         assert isinstance(node, FunctionNode)  # Block(JumpLoop(...))
-        #   naive: ... -> out_of_ssa (naive, materialize-everything) -> packing
         lowered = ir.debug_run(factory(), mode, cbname, phases=["cfg_cleanup", "ssa", "midend", "unssa", "packing"])
         naive = cfg_to_engine_node(lowered)
         raw_mine += _count_nodes(node)
