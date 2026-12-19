@@ -33,7 +33,6 @@ The 4096-slot cap raises ``ValueError("Temporary memory limit exceeded")``.
 
 from libc.math cimport INFINITY, fabs, isfinite, nextafterf, signbit
 from libc.stdint cimport INT32_MAX, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
-from libc.stdlib cimport free, malloc
 from libc.string cimport memcpy, memset
 from libcpp.algorithm cimport sort
 from libcpp.utility cimport pair
@@ -341,14 +340,14 @@ cdef void _build_interference(Func func, Liveness L, uint64_t* mask, BitRows adj
                 previous, current = current, previous
 
 
-cdef void _pack(Func func, Liveness L, int32_t* temp_offset, bint prefer_copy=False) except *:
+cdef BitRows _pack(Func func, Liveness L, int32_t* temp_offset):
     cdef int32_t n_temps = func.n_temps
     cdef int32_t nw = L.n_words
     cdef int32_t t, u, w, size, p, run, hi, start, end
     cdef size_t j
     cdef uint64_t word
     if n_temps == 0:
-        return
+        return None
 
     cdef vector[uint64_t] nonzero = vector[uint64_t](nw)
     for t in range(n_temps):
@@ -394,8 +393,7 @@ cdef void _pack(Func func, Liveness L, int32_t* temp_offset, bint prefer_copy=Fa
         else:
             raise ValueError("Temporary memory limit exceeded")
         memset(cover.data(), 0, hi)
-    if prefer_copy:
-        _prefer_copy_allocation(func, L, adj, temp_offset)
+    return adj
 
 
 # --------------------------------------------------------------------------
@@ -665,17 +663,16 @@ cdef int64_t _allocation_fusion_score(Func func, vector[Instr]& original,
     return score
 
 
-cdef void _prefer_copy_allocation(Func func, Liveness L, BitRows adj, int32_t* offsets) except *:
+cdef void _prefer_copy_allocation(Func func, BitRows adj, int32_t* offsets) except *:
     cdef int32_t p, t
     cdef vector[uint64_t] edges
     cdef vector[int32_t] candidate
     cdef vector[int32_t] dynamic_fusions
-    cdef vector[Instr] saved_instrs, live_instrs
+    cdef vector[Instr] saved_instrs
     cdef vector[uint32_t] saved_args
     cdef vector[PlaceInfo] saved_places
     cdef int64_t baseline_score, candidate_score
     cdef PlaceInfo place
-    cdef bint scoring = False
     if func.n_args == 0:
         return  # No stores to fuse.
     # Only static scalar addresses may move. Their literal addresses have equal
@@ -684,32 +681,28 @@ cdef void _prefer_copy_allocation(Func func, Liveness L, BitRows adj, int32_t* o
         place = func.places[p]
         if place.kind == PLACE_TEMP_SCALAR and (place.index_val >= 0 or place.offset != 0):
             return
+    _allocation_copy_edges(func, edges)
+    if edges.empty() or not _copy_allocation_candidate(func, adj, offsets, edges, candidate):
+        return
     saved_instrs.assign(func.instrs, func.instrs + func.n_instrs)
+    saved_args.assign(func.args, func.args + func.n_args)
+    saved_places.assign(func.places, func.places + func.n_places)
+    dynamic_fusions.resize(func.n_instrs, -2)
     try:
-        _dead_store_elim(func, L)
-        _allocation_copy_edges(func, edges)
-        if edges.empty() or not _copy_allocation_candidate(func, adj, offsets, edges, candidate):
-            return
-        saved_args.assign(func.args, func.args + func.n_args)
-        saved_places.assign(func.places, func.places + func.n_places)
-        dynamic_fusions.resize(func.n_instrs, -2)
-        live_instrs.assign(func.instrs, func.instrs + func.n_instrs)
-        scoring = True
         _rewrite_places(func, offsets)
-        baseline_score = _allocation_fusion_score(func, live_instrs, dynamic_fusions, True)
-        memcpy(func.instrs, live_instrs.data(), <size_t>func.n_instrs * sizeof(Instr))
+        baseline_score = _allocation_fusion_score(func, saved_instrs, dynamic_fusions, True)
+        memcpy(func.instrs, saved_instrs.data(), <size_t>func.n_instrs * sizeof(Instr))
         memcpy(func.args, saved_args.data(), <size_t>func.n_args * sizeof(uint32_t))
         memcpy(func.places, saved_places.data(), <size_t>func.n_places * sizeof(PlaceInfo))
         _rewrite_places(func, candidate.data())
-        candidate_score = _allocation_fusion_score(func, live_instrs, dynamic_fusions, False)
+        candidate_score = _allocation_fusion_score(func, saved_instrs, dynamic_fusions, False)
         if candidate_score > baseline_score:
             for t in range(func.n_temps):
                 offsets[t] = candidate[t]
     finally:
         memcpy(func.instrs, saved_instrs.data(), <size_t>func.n_instrs * sizeof(Instr))
-        if scoring:
-            memcpy(func.args, saved_args.data(), <size_t>func.n_args * sizeof(uint32_t))
-            memcpy(func.places, saved_places.data(), <size_t>func.n_places * sizeof(PlaceInfo))
+        memcpy(func.args, saved_args.data(), <size_t>func.n_args * sizeof(uint32_t))
+        memcpy(func.places, saved_places.data(), <size_t>func.n_places * sizeof(PlaceInfo))
 
 
 # --------------------------------------------------------------------------
@@ -797,31 +790,30 @@ cdef void _rewrite_places(Func func, int32_t* temp_offset) except *:
 
 cdef void allocate_func(Func func, int32_t strategy, int32_t* temp_slots=NULL) except *:
     cdef int32_t n_temps = func.n_temps
-    cdef int32_t* temp_offset = <int32_t*>malloc(<size_t>(n_temps if n_temps > 0 else 1) * sizeof(int32_t))
-    if temp_offset == NULL:
-        raise MemoryError()
+    cdef vector[int32_t] temp_offset = vector[int32_t](n_temps, -2)  # unallocated
     cdef int32_t t
-    for t in range(n_temps):
-        temp_offset[t] = -2  # unallocated sentinel
     cdef Liveness L
-    try:
-        if strategy == ALLOC_BUMP or (strategy in (ALLOC_TRY_BUMP, ALLOC_MINIMAL) and _bump_fits(func)):
-            _bump(func, temp_offset)
-        elif strategy in (ALLOC_PACKING, ALLOC_TRY_BUMP, ALLOC_MINIMAL):
-            L = compute_liveness(func, False, strategy == ALLOC_MINIMAL)
-            _pack(func, L, temp_offset, strategy == ALLOC_PACKING)
-            if strategy != ALLOC_MINIMAL:
-                _dead_store_elim(func, L)
-        else:
-            raise ValueError(f"Unknown allocation strategy code {strategy}")
-        _rewrite_places(func, temp_offset)
-        if temp_slots != NULL:
-            # Copy preferences can change offsets after packing.
-            temp_slots[0] = 0
-            for t in range(n_temps):
-                temp_slots[0] = max(temp_slots[0], temp_offset[t] + func.temps[t].size)
-    finally:
-        free(temp_offset)
+    cdef BitRows adj
+    if strategy == ALLOC_BUMP or (strategy in (ALLOC_TRY_BUMP, ALLOC_MINIMAL) and _bump_fits(func)):
+        _bump(func, temp_offset.data())
+    elif strategy in (ALLOC_PACKING, ALLOC_TRY_BUMP, ALLOC_MINIMAL):
+        L = compute_liveness(func, False, strategy == ALLOC_MINIMAL)
+        adj = _pack(func, L, temp_offset.data())
+        # Build interference on the original schedule, then score copies
+        # on the stores that will actually be emitted.
+        if strategy != ALLOC_MINIMAL:
+            _dead_store_elim(func, L)
+        L = None
+        if strategy == ALLOC_PACKING and adj is not None:
+            _prefer_copy_allocation(func, adj, temp_offset.data())
+    else:
+        raise ValueError(f"Unknown allocation strategy code {strategy}")
+    _rewrite_places(func, temp_offset.data())
+    if temp_slots != NULL:
+        # Copy preferences can change offsets after packing.
+        temp_slots[0] = 0
+        for t in range(n_temps):
+            temp_slots[0] = max(temp_slots[0], temp_offset[t] + func.temps[t].size)
 
 
 # --------------------------------------------------------------------------
