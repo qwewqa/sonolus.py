@@ -133,6 +133,7 @@ from sonolus.backend._opt.analysis cimport (
     add_word,
     bs_get,
     bs_set,
+    check_exit,
     clear_live,
     compute_dominators,
     compute_liveness,
@@ -1956,18 +1957,14 @@ cdef void _merge_copies(Func func, set copy_pairs, BitRows adj) except *:
 
 
 cdef void _coalesce(Func func) except *:
-    cdef Liveness L = compute_liveness(func, False)
-    cdef int32_t nw = L.n_words
+    cdef Liveness L = None
     cdef int32_t n_temps = func.n_temps
     cdef int32_t ni = func.n_instrs
     cdef Instr* instrs = func.instrs
     cdef uint32_t* args = func.args
     cdef PlaceInfo* places = func.places
-    if n_temps == 0:
-        return
-
     cdef int32_t i, t, s, pid, vid, spid
-    cdef vector[uint64_t] endpoints = vector[uint64_t](nw, 0)
+    cdef vector[uint64_t] endpoints
     cdef BitRows adj
 
     # Copy pairs: SET(scalar t) = GET(scalar s), with t live-out.
@@ -1988,16 +1985,22 @@ cdef void _coalesce(Func func) except *:
         s = places[spid].block_ref
         if s == t:
             continue
+        if L is None:
+            L = compute_liveness(func, False)
+            endpoints.resize(L.n_words)
         if not L.target_live[i]:
             continue
         bs_set(endpoints.data(), t)
         bs_set(endpoints.data(), s)
         copy_pairs.add((t, s) if t < s else (s, t))
 
+    if L is None:
+        check_exit(func)
+        return
     if not copy_pairs:
         return
 
-    adj = BitRows(n_temps, nw)
+    adj = BitRows(n_temps, L.n_words)
     _build_interference(func, L, endpoints.data(), adj, True)
     _merge_copies(func, copy_pairs, adj)
 

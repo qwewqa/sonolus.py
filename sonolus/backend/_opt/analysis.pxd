@@ -163,6 +163,7 @@ cdef class Liveness:
     cdef object _bitset_names(self, const uint64_t* bs)
 
 
+cdef void check_exit(Func func) except *
 cdef Liveness compute_liveness(Func func, bint materialize_live_in=*, bint preserve_stores=*)
 
 

@@ -80,9 +80,7 @@ def test_a_failing_global_callback_is_located_without_an_archetype_clause():
 
 
 def test_a_non_terminating_callback_is_still_packaged_at_the_minimal_level():
-    # The rejection above fires inside `compute_liveness`, which the minimal level does not run, so -O0
-    # packages the callback that -O1 and -O2 reject. That split is deliberate, and this is the only test of
-    # its accepting half: without it, moving liveness earlier would flip -O0 to rejecting unnoticed.
+    # Minimal builds accept exit-free callbacks even if packing needs liveness.
     class Looper(PlayArchetype):
         name = "Looper"
 
