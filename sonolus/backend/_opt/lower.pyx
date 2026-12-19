@@ -2273,11 +2273,9 @@ cdef Func lower_from_ssa(Func func):
 # ternary/short-circuit motivation; multiway adds default-less handling and
 # per-case arm legality for a smaller payoff.
 #
-# ITERATION: single-pass batches of NON-OVERLAPPING conversions (claiming {P, arms,
-# J}), run to a LOCAL FIXPOINT (_if_convert_run loops until a pass converts nothing).
-# Converting an inner diamond turns its head into a pure single-succ block, which the
-# next pass may fold as an outer arm -- so nested diamonds resolve inner-out across
-# passes.
+# Diamonds may share a join, but a block cannot be both a head and a
+# join in one batch. Converting an inner diamond can make its head a
+# legal arm of an outer one, so repeat until no conversions remain.
 # ==========================================================================
 
 # If-conversion arm budget (effective runtime cost per select arm tree);
@@ -2286,7 +2284,7 @@ IFCONV_ARM_BUDGET = 8
 
 
 cdef class _Conversion:
-    cdef int32_t head, join, true_edge, false_edge
+    cdef int32_t join, true_edge, false_edge
     cdef tuple sources  # head followed by the arms moved into it
     cdef double condition
     cdef bint cond_is_int
@@ -2456,7 +2454,6 @@ cdef class _IfConv:
                 return None
 
         cdef _Conversion conv = _Conversion()
-        conv.head = p
         conv.join = j
         conv.true_edge = ejt
         conv.false_edge = ejf
@@ -2469,22 +2466,22 @@ cdef class _IfConv:
         conv.cond_is_int = cond_is_int
         return conv
 
-    cdef list _plan(self):
+    cdef dict _plan(self):
         cdef int32_t p
         cdef _Conversion conv
-        convs = []
-        claimed = set()
+        heads = {}
+        joins = set()
         for p in range(self.src.n_blocks):
+            if p in joins:
+                continue
             conv = self._try_head(p)
-            if conv is None:
+            if conv is None or conv.join in heads:
                 continue
-            used = set(conv.sources)
-            used.add(conv.join)
-            if used & claimed:
-                continue
-            claimed |= used
-            convs.append(conv)
-        return convs
+            # An arm has one predecessor and one successor. It cannot
+            # be a join, a head or an arm of another head.
+            heads[p] = conv
+            joins.add(conv.join)
+        return heads
 
     # -- build (fresh SSA arena) -------------------------------------------
 
@@ -2495,6 +2492,8 @@ cdef class _IfConv:
         cdef int32_t b, d, k, e, j, nb = 0
         cdef BlockInfo* block
         cdef _Conversion conv
+        # Removing the arms preserves reverse postorder. Each leads only
+        # to the join, so the first visit to the join stays in the same place.
         for b in range(src.n_blocks):
             if newblk[b] >= 0:
                 newblk[b] = nb
@@ -2526,11 +2525,11 @@ cdef class _IfConv:
                 j = conv.join
                 dst.edges[dst.n_edges] = Edge(k, mapped_index(newblk, j), EDGE_COND_NONE, 0, 0.0)
                 if src.blocks[j].phi_count:
-                    incoming[j].push_back(-1)  # new edge carrying the selects
+                    incoming[j].push_back(-b - 1)  # selects defined at head b
                 dst.n_edges += 1
             block.edge_count = dst.n_edges - block.edge_start
 
-    cdef Func _build(self, list conversions):
+    cdef Func _build(self, dict heads):
         cdef Func src = self.src
         cdef Func dst = Func()
         cdef int32_t b, k, e, s, i, j, p, ni, arg, test, start, n, operand, count
@@ -2538,8 +2537,8 @@ cdef class _IfConv:
         cdef vector[int32_t] newblk = vector[int32_t](src.n_blocks)
         cdef vector[int32_t] newidx = vector[int32_t](src.n_instrs, -1)
         cdef vector[vector[int32_t]] incoming = vector[vector[int32_t]](src.n_blocks)
-        cdef dict heads = {}, joins = {}, places = {}
-        cdef _Conversion conv, join
+        cdef dict places = {}
+        cdef _Conversion conv, producer
         cdef BlockInfo* block
         cdef Instr* ins
         cdef tuple sources
@@ -2547,8 +2546,7 @@ cdef class _IfConv:
 
         dst._copy_pools(src, True)
         dst.is_ssa = True
-        for conv in conversions:
-            heads[conv.head] = joins[conv.join] = conv
+        for conv in heads.values():
             for s in conv.sources[1:]:
                 newblk[s] = -1
             if conv.condition != 0.0:
@@ -2567,7 +2565,7 @@ cdef class _IfConv:
             block.phi_start = ni
             block.phi_count = 0
             n = <int32_t>incoming[b].size()
-            collapse = n == 1 and b in joins
+            collapse = n == 1 and incoming[b][0] < 0
             conv = heads.get(b)
             sources = (b,) if conv is None else conv.sources
             for s in sources:
@@ -2633,8 +2631,8 @@ cdef class _IfConv:
                         ins.nargs = <int16_t>incoming[b].size()
                         for e in incoming[b]:
                             if e < 0:
-                                join = joins[b]
-                                operand = join.select_start + (i - src.blocks[b].phi_start)
+                                producer = heads[-e - 1]
+                                operand = producer.select_start + (i - src.blocks[b].phi_start)
                             else:
                                 operand = mapped_index(newidx, phi_operand(src, i, e, self.edge_pos))
                             dst.args[arg] = operand
@@ -2672,26 +2670,25 @@ cdef class _IfConv:
 
 
 def _if_convert_once(Func func):
-    """One batch of non-overlapping conversions. Returns (Func, n_converted)."""
+    """One batch of conversions with disjoint heads and arms. Returns (Func, n_converted)."""
     cdef _IfConv ic = _IfConv(func)
-    convs = ic._plan()
-    if not convs:
+    heads = ic._plan()
+    if not heads:
         return (func, 0)
-    return (ic._build(convs), len(convs))
+    return (ic._build(heads), len(heads))
 
 
 def _if_convert_run(Func func):
     """Run if-conversion to a local fixpoint. Returns (Func, total_converted)."""
     cdef Func cur = func
     cdef int32_t total = 0
-    cdef int32_t guard = 0
+    # Each conversion removes at least one edge.
     while True:
         res = _if_convert_once(cur)
         cur = <Func>res[0]
         n = <int32_t>res[1]
         total += n
-        guard += 1
-        if n == 0 or guard > 4096:
+        if n == 0:
             break
     return (cur, total)
 
