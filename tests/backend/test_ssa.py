@@ -32,7 +32,7 @@ from sonolus.backend.optimize import (
     cfg_to_engine_node,
     run_passes,
 )
-from sonolus.backend.optimize.flow import BasicBlock, cfg_to_text, traverse_cfg_reverse_postorder
+from sonolus.backend.optimize.flow import BasicBlock, FlowEdge, cfg_to_text, traverse_cfg_reverse_postorder
 from sonolus.backend.place import BlockPlace, TempBlock
 from sonolus.script.internal.context import ReadOnlyMemory
 from tests.backend._corpus import MODE_SETUP, iter_callbacks
@@ -568,6 +568,30 @@ def test_critical_edge_split_creates_block():
     orig_blocks = len(list(traverse_cfg_reverse_postorder(ir.debug_run(_loop(), phases=["cfg_cleanup", "ssa"]))))
     new_blocks = len(list(traverse_cfg_reverse_postorder(lowered)))
     assert new_blocks > orig_blocks  # split blocks were inserted
+
+
+def test_only_repeated_switch_labels_share_phi_copy_blocks():
+    entry = BasicBlock(test=IRGet(BlockPlace(500, 0)))
+    switch = BasicBlock(statements=[IRSet(_sc("x"), IRConst(10))], test=IRGet(BlockPlace(500, 1)))
+    other = BasicBlock(statements=[IRSet(_sc("x"), IRConst(20))])
+    join = BasicBlock(statements=[IRInstr(Op.DebugLog, [IRGet(_sc("x"))])])
+    entry.connect_to(switch, 0)
+    entry.connect_to(other, None)
+    other.connect_to(join, None)
+    switch.connect_to(BasicBlock(), 1)
+    # The arena accepts repeated labels with the same destination.
+    # Bypass connect_to and cleanup so they reach the edge splitter.
+    for label in (0, -0.0, 2, None, None):
+        edge = FlowEdge(switch, join, label)
+        switch.outgoing.add(edge)
+        join.incoming.add(edge)
+
+    lowered = ir.debug_run(entry, phases=["ssa", "unssa"])
+    (dispatch,) = [edge.dst for edge in lowered.outgoing if edge.cond == 0]
+    assert len(dispatch.outgoing) == 6
+    for label in (0, None):
+        assert len({edge.dst for edge in dispatch.outgoing if edge.cond == label}) == 1
+    assert len({edge.dst for edge in dispatch.outgoing}) == 4
 
 
 def _swap_loop():
