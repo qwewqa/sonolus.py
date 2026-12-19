@@ -1,10 +1,12 @@
 import argparse
+import gc
 import json
 import sys
 from types import SimpleNamespace
 
 import pytest
 
+from sonolus.backend.optimize import profiling
 from sonolus.build.cli import build_project, get_config, get_runtime_checks, main, write_collection
 from sonolus.build.collection import Collection
 from sonolus.script.internal.context import RuntimeChecks
@@ -157,6 +159,64 @@ def test_schema_command_stdout_parses_as_json(tmp_path, monkeypatch, capsys):
     # The schema's shape is out of scope here: that stdout parses at all is the whole assertion.
     json.loads(captured.out)
     assert "Project imported in" in captured.err
+
+
+PROFILE_PROJECT_MODULE = """
+from sonolus.script.archetype import PlayArchetype
+from sonolus.script.debug import debug_log
+from sonolus.script.engine import Engine, EngineData, PlayMode
+from sonolus.script.project import Project
+
+
+class Note(PlayArchetype):
+    name = "Note"
+
+    def update_sequential(self):
+        debug_log(1)
+
+
+notes = [Note.derive("First", False), Note.derive("Second", False)]
+project = Project(engine=Engine(name="test", data=EngineData(play=PlayMode(archetypes=notes))))
+"""
+
+
+@pytest.mark.parametrize(("command", "level"), [("check", "-O2"), ("build", "-O0"), ("build", "-O1"), ("build", "-O2")])
+def test_profile_json_groups_stages_by_compiled_callback(tmp_path, monkeypatch, command, level):
+    (tmp_path / "profilemod_xyz.py").write_text(PROFILE_PROJECT_MODULE, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delitem(sys.modules, "profilemod_xyz", raising=False)
+    path = tmp_path / "profile.json"
+    monkeypatch.setattr(
+        sys, "argv", ["sonolus-py", command, "profilemod_xyz", level, "--play", "--profile-json", str(path)]
+    )
+    limit, gc_enabled = sys.getrecursionlimit(), gc.isenabled()
+    before = profiling.enabled
+    try:
+        main()
+    finally:
+        sys.setrecursionlimit(limit)
+        if gc_enabled:
+            gc.enable()
+    assert profiling.enabled is before
+    report = json.loads(path.read_text(encoding="utf-8"))
+    rows = report["callbacks"]
+    # Derived archetypes share one trace and one set of optimizer timings.
+    (note,) = [row for row in rows if row["mode"] == "PLAY"]
+    assert (note["archetype"], note["callback"]) == ("Note", "updateSequential")
+    assert note["trace"]["statements"] > 0
+    if command == "check":
+        assert set(note["stages"]) == {"frontend"}
+        assert note["ir"] == {}
+    else:
+        assert note["ir"]["marshal_in"]["blocks"] == note["trace"]["blocks"]
+        assert note["ir"]["cfg_cleanup"]["instrs"] > 0
+        assert ("lower" in note["ir"]) == (level != "-O0")
+        assert ("if_convert" in note["ir"]) == (level == "-O2")
+    for stage, totals in report["stages"].items():
+        samples = [row["stages"][stage] for row in rows if stage in row["stages"]]
+        assert (len(samples), sum(samples)) == (totals["count"], totals["total_ns"])
+    assert sum(row["total_ns"] for row in rows) == report["total_ns"]
 
 
 def _stub_project(*level_names: str, engine_name: str = "engine") -> SimpleNamespace:

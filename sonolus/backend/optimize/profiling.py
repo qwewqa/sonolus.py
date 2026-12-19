@@ -4,18 +4,20 @@ Accumulates wall time for named stages of compilation, including frontend tracin
 optimizer pipeline stages, and emission. The recorded stages are intentionally
 coarse and do not correspond one-to-one with individual optimizer passes.
 
-Enabled by the `SONOLUS_OPT_PROFILE=1` environment variable (read at import,
-mirroring `SONOLUS_OPT_TRACE`) or by `enable()` (the CLI `--profile` flag).
+Enable with `SONOLUS_OPT_PROFILE=1` before import, the CLI `--profile` flag, or `enable()`.
 When profiling is disabled, instrumented paths still test `enabled` but skip the
 clock reads and recording.
 
 The accumulator is process-global and is not isolated between concurrent callers.
-Call `reset()` before a build to measure just that build.
+Use `collect(callbacks=True)` to include callback timings and graph sizes for one build.
 """
 
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from copy import deepcopy
 from time import perf_counter_ns
 
 enabled: bool = os.environ.get("SONOLUS_OPT_PROFILE") == "1"
@@ -23,10 +25,12 @@ enabled: bool = os.environ.get("SONOLUS_OPT_PROFILE") == "1"
 # stage name -> [total_ns, call_count]. Insertion order is preserved for stable
 # reporting; it reflects first-touch order, not hash order.
 _stages: dict[str, list[int]] = {}
+_callbacks: list[dict] | None = None
+_current: dict | None = None
 
 
 def enable() -> None:
-    """Turn profiling on (e.g. from the CLI `--profile` flag)."""
+    """Turn on stage timing until disabled."""
     global enabled  # ruff: ignore[global-statement]
     enabled = True
 
@@ -34,6 +38,38 @@ def enable() -> None:
 def reset() -> None:
     """Clear all accumulated stage timings."""
     _stages.clear()
+    if _callbacks is not None:
+        _callbacks.clear()
+
+
+@contextmanager
+def collect(*, callbacks: bool = False) -> Iterator[None]:
+    """Profile a single build. Read `summary()` inside the scope."""
+    global enabled, _stages, _callbacks, _current  # ruff: ignore[global-statement]
+    previous = enabled, _stages, _callbacks, _current
+    enabled, _stages, _callbacks, _current = True, {}, [] if callbacks else None, None
+    try:
+        yield
+    finally:
+        enabled, _stages, _callbacks, _current = previous
+
+
+@contextmanager
+def callback(mode: str, archetype: str | None, name: str) -> Iterator[dict[str, int] | None]:
+    """Group stage samples for one callback and provide a destination for trace counts."""
+    global _current  # ruff: ignore[global-statement]
+    if _callbacks is None:
+        yield None
+        return
+    previous = _current
+    row = {"mode": mode, "archetype": archetype, "callback": name, "stages": {}, "trace": {}, "ir": {}}
+    _current = row
+    try:
+        yield row["trace"]
+        row["total_ns"] = sum(row["stages"].values())
+        _callbacks.append(row)
+    finally:
+        _current = previous
 
 
 def now_ns() -> int:
@@ -41,7 +77,7 @@ def now_ns() -> int:
     return perf_counter_ns()
 
 
-def record(name: str, ns: int) -> None:
+def record(name: str, ns: int, arena=None) -> None:
     """Add a `ns`-nanosecond sample to stage `name`."""
     entry = _stages.get(name)
     if entry is None:
@@ -49,6 +85,11 @@ def record(name: str, ns: int) -> None:
     else:
         entry[0] += ns
         entry[1] += 1
+    if _current is not None:
+        stages = _current["stages"]
+        stages[name] = stages.get(name, 0) + ns
+        if arena is not None:
+            _current["ir"][name] = arena.stats()
 
 
 def snapshot() -> dict[str, dict[str, int]]:
@@ -57,10 +98,17 @@ def snapshot() -> dict[str, dict[str, int]]:
 
 
 def summary() -> dict:
-    """Return the full profile: per-stage totals plus the summed stage time."""
+    """Return stage totals, summed stage time and any requested callback details.
+
+    Only completed callbacks have entries. If a caller catches a compilation error
+    inside `collect()`, stage totals still include work recorded before the failure.
+    """
     stages = snapshot()
     total_ns = sum(entry["total_ns"] for entry in stages.values())
-    return {"stages": stages, "total_ns": total_ns}
+    result = {"stages": stages, "total_ns": total_ns}
+    if _callbacks is not None:
+        result["callbacks"] = deepcopy(_callbacks)
+    return result
 
 
 def format_text() -> str:

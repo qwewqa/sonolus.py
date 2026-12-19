@@ -1562,9 +1562,17 @@ def marshal_context(entry, mode=None, callback=None):
     return func
 
 
-def release_context(entry):
-    """Release a callback-owned Context graph by deleting its outgoing links."""
+def release_context(entry, stats=None):
+    """Optionally count the reachable graph before deleting its outgoing links."""
     contexts = _reachable_contexts(entry)
+    cdef Py_ssize_t edges = 0, statements = 0
+    if stats is not None:
+        for context in contexts:
+            edges += len(context.outgoing)
+            statements += len(context.statements)
+        stats["blocks"] = len(contexts)
+        stats["edges"] = edges
+        stats["statements"] = statements
     for context in contexts:
         del context.outgoing
 

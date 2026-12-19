@@ -58,13 +58,36 @@ sonolus-py schema [module]
 | `--play`/`--watch`/`--preview`/`--tutorial` | all by default | Restrict built/checked components to those given. |
 | `-v`, `--verbose` | off | Print full compilation tracebacks. |
 | `--profile` | off | Print a per-stage compile timing summary to stderr. Not available for `dev`. |
-| `--profile-json PATH` | | Write per-stage timings as JSON; also print the profile summary. Not available for `dev`. |
+| `--profile-json PATH` | | Write stage and callback profiles to a JSON file and print the summary. Unavailable for `dev`. |
 
 `check` takes the `-O` options for compatibility with `build` and `dev`, but ignores them.
 
 For debugging, `-O0` skips dead-store elimination and the main optimization passes. If a callback needs
 more than 4096 temporary slots, the compiler tries to reuse slots after their last use. A callback can still
 exceed the limit. Try `-O1` if that happens or if the unoptimized engine runs too slowly.
+
+## Finding slow callbacks
+
+Run `sonolus-py build --profile-json profile.json`, then sort the callbacks by time.
+
+```python
+import json
+from pathlib import Path
+
+profile = json.loads(Path("profile.json").read_text(encoding="utf-8"))
+for row in sorted(profile["callbacks"], key=lambda item: item["total_ns"], reverse=True)[:10]:
+    name = ".".join(filter(None, [row["mode"], row["archetype"], row["callback"]]))
+    print(name, round(row["total_ns"] / 1e6, 1), "ms", row["trace"]["statements"], "statements")
+```
+
+Each entry covers one compiled callback. Derived archetypes share the entry for their base archetype.
+Global callbacks have a null `archetype`. The `stages` values in each entry are nanoseconds and `total_ns`
+is their sum. Importing the project, registering nodes and packaging the engine take additional time.
+
+Use `trace` to see how many blocks, edges and statements the frontend reached. Compare the instruction
+and block counts in `ir` before and after optimization to see where a callback grows. These counts describe
+the compiler's intermediate representation. Runtime cost depends on which paths the engine executes.
+`check --profile-json` only traces callbacks, so its `ir` entries are empty.
 
 ## Programmatic usage
 Most of the same functionality is available as methods on [`Project`][sonolus.script.project.Project]:
