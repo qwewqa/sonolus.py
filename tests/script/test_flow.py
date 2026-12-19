@@ -1515,6 +1515,29 @@ def test_no_error_when_a_rebound_reference_is_reassigned_before_the_read():
     assert run_and_validate(fn) == 1
 
 
+def test_short_circuit_assignments_merge_only_the_evaluated_operands():
+    def fn():
+        for i in range(4):
+            x = -1
+            debug_log(i and (x := i - 1) and (x := i - 2) and (x := 7))
+            debug_log(x)
+            debug_log(i or (x := i) or (x := i - 1) or (x := 8))
+            debug_log(x)
+
+    run_and_validate(fn)
+
+
+@pytest.mark.parametrize(("op", "value"), [("and", "1"), ("or", "0")])
+def test_long_boolean_chain(tmp_path, op, value):
+    expression = f" {op} ".join([value] * 4096 + ["7"])
+    source = f"def fn():\n    return {expression}\n"
+    path = tmp_path / "chain.py"
+    path.write_text(source)
+    namespace = {}
+    exec(compile(source, str(path), "exec"), namespace)
+    assert run_and_validate(namespace["fn"]) == 7
+
+
 def test_walrus_operator():
     def fn():
         x: int = 0
