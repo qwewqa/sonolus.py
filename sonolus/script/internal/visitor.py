@@ -10,14 +10,13 @@ from collections.abc import Callable, Iterable, Sequence
 from inspect import ismethod
 from time import perf_counter_ns
 from types import FunctionType, MethodType, MethodWrapperType, UnionType
-from typing import Any, Never
+from typing import Any, Literal, Never, overload
 
 from sonolus.backend.excepthook import install_excepthook
 from sonolus.backend.utils import get_function, get_signature, is_async_generator_expression, scan_writes
 from sonolus.script.debug import assert_true, error, require
 from sonolus.script.internal.builtin_impls import (
     BUILTIN_IMPL_NAMES,
-    BUILTIN_IMPLS,
     _iterator_result_error_message,
     _len,
     _matches_outside_alias_repr,
@@ -45,7 +44,7 @@ from sonolus.script.internal.context import (
 )
 from sonolus.script.internal.descriptor import SonolusDescriptor
 from sonolus.script.internal.error import CompilationError, caused_by_attribute_error
-from sonolus.script.internal.impl import bind_arguments, validate_value
+from sonolus.script.internal.impl import bind_arguments, validate_callee, validate_value
 from sonolus.script.internal.meta_fn import meta_fn
 from sonolus.script.internal.transient import TransientValue
 from sonolus.script.internal.tuple_impl import TupleImpl, has_tuple_iter, tuple_iter
@@ -88,10 +87,13 @@ def _lookup_lazy_global(name: str, global_vars: dict[str, Any], builtin_vars: di
     return lookup()
 
 
-def _callee_name(fn: Value):
-    if not fn._is_py_():
+def _callee_name(fn: Value | MethodType):
+    if type(fn) is MethodType:
+        py_fn = fn
+    elif fn._is_py_():
+        py_fn = fn._as_py_()
+    else:
         return _type_name(fn)
-    py_fn = fn._as_py_()
     name = BUILTIN_IMPL_NAMES.get(id(py_fn), _CALLEE_NAME_MISSING)
     if name is not _CALLEE_NAME_MISSING:
         return name
@@ -2236,7 +2238,10 @@ class Visitor(ast.NodeVisitor):
     def visit_Call(self, node):
         from sonolus.script.internal.dict_impl import DictImpl
 
-        fn = self.visit(node.func)
+        if isinstance(node.func, ast.Attribute):
+            fn = self.handle_getattr(node.func, self.visit(node.func.value), node.func.attr, as_callee=True)
+        else:
+            fn = self.visit(node.func)
         if not ctx().live:
             return validate_value(None)
         args = []
@@ -2278,7 +2283,7 @@ class Visitor(ast.NodeVisitor):
                     )
         if not ctx().live:
             return validate_value(None)
-        if not args and not kwargs and fn._is_py_() and fn._as_py_() is _super:
+        if not args and not kwargs and isinstance(fn, Value) and fn._is_py_() and fn._as_py_() is _super:
             if not self.has_class_cell:
                 raise RuntimeError("super(): __class__ cell not found")
             class_value = self.get_name("__class__")
@@ -2381,7 +2386,7 @@ class Visitor(ast.NodeVisitor):
                 value = _lookup_lazy_global(name, *self.globals.maps[-2:])
             if value is ctx:
                 raise ValueError("Unexpected use of ctx in non meta-function")
-            return validate_value(BUILTIN_IMPLS.get(id(value), value))
+            return validate_value(value)
         raise NameError(f"Name {name} is not defined")
 
     def visit_List(self, node):
@@ -2497,9 +2502,25 @@ class Visitor(ast.NodeVisitor):
                 raise NotImplementedError(f"Unsupported syntax: {type(node).__name__}")
         raise NotImplementedError(f"Unsupported syntax: {type(node).__name__}")
 
+    @overload
     def handle_getattr(
-        self, node: ast.stmt | ast.expr, target: Value, key: str, *, report_errors: bool = True
-    ) -> Value:
+        self, node: ast.stmt | ast.expr | ast.pattern, target: Value, key: str, *, report_errors: bool = True
+    ) -> Value: ...
+
+    @overload
+    def handle_getattr(
+        self, node: ast.stmt | ast.expr, target: Value, key: str, *, as_callee: Literal[True]
+    ) -> Value | MethodType: ...
+
+    def handle_getattr(
+        self,
+        node: ast.stmt | ast.expr | ast.pattern,
+        target: Value,
+        key: str,
+        *,
+        report_errors: bool = True,
+        as_callee: bool = False,
+    ) -> Value | MethodType:
         if not ctx().live:
             return validate_value(None)
 
@@ -2559,7 +2580,7 @@ class Visitor(ast.NodeVisitor):
                     attribute = getattr(attribute_target, key)
                     if isinstance(attribute_target, type):
                         reject_instance_only_attribute(attribute_target, key, attribute)
-                    return validate_value(attribute)
+                    return validate_callee(attribute) if as_callee else validate_value(attribute)
                 case non_descriptor if _raw_special_method(type(non_descriptor), "__get__") is _SPECIAL_METHOD_MISSING:
                     return validate_value(getattr(attribute_target, key))
                 case _:
@@ -2600,7 +2621,7 @@ class Visitor(ast.NodeVisitor):
                     )
 
     def handle_call[**P, R](
-        self, node: ast.stmt | ast.expr, fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs
+        self, node: ast.stmt | ast.expr | ast.pattern, fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs
     ) -> R | Value:
         """Handles a call to the given callable."""
         self.active_ctx = active_ctx = ctx()
