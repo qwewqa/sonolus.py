@@ -510,6 +510,29 @@ def test_join_with_extra_pred_keeps_phi():
     assert "phi(" in text, text  # the loop-header phi survives
 
 
+def test_loop_header_phi_uses_select_on_back_edge():
+    def build():
+        entry = BasicBlock(statements=[IRSet(_sc("i"), IRConst(0)), IRSet(_sc("r"), IRConst(0))])
+        loop = BasicBlock(
+            statements=[IRInstr(Op.DebugLog, [_rd("r")]), IRSet(BlockPlace(_OUT0, 0), _rd("r"))],
+            test=IRPureInstr(Op.Less, [_rd("i"), IRConst(3)]),
+        )
+        head = BasicBlock(statements=[IRSet(_sc("i"), IRPureInstr(Op.Add, [_rd("i"), IRConst(1)]))], test=_in(0))
+        entry.connect_to(loop, None)
+        loop.connect_to(head, None)
+        loop.connect_to(BasicBlock(), 0)
+        for condition, step in [(None, 1), (0, 2)]:
+            arm = BasicBlock(statements=[IRSet(_sc("r"), IRPureInstr(Op.Add, [_rd("r"), IRConst(step)]))])
+            head.connect_to(arm, condition)
+            arm.connect_to(loop, None)
+        return entry
+
+    assert _count_conversions(build) == 1
+    node = cfg_to_engine_node(lower.run_ifconv_full(build()))
+    assert _interp(node, {_IN: [1]}).log == [0, 1, 2, 3]
+    assert _interp(node, {_IN: [0]}).log == [0, 2, 4, 6]
+
+
 # ---------------------------------------------------------------------------
 # Nested diamonds (fixpoint) + multiway deferral.
 # ---------------------------------------------------------------------------

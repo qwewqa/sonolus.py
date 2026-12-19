@@ -32,7 +32,7 @@ The 4096-slot cap raises ``ValueError("Temporary memory limit exceeded")``.
 """
 
 from libc.math cimport INFINITY, fabs, isfinite, nextafterf, signbit
-from libc.stdint cimport int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
+from libc.stdint cimport INT32_MAX, int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
 from libc.stdlib cimport free, malloc
 from libc.string cimport memcpy, memset
 from libcpp.algorithm cimport sort
@@ -139,11 +139,14 @@ from sonolus.backend._opt.analysis cimport (
     compute_liveness,
     compute_loops,
     has_bit,
+    index_incoming_edges,
     live_add,
+    mapped_index,
+    phi_operand,
     put_word,
     word_at,
 )
-from sonolus.backend._opt.midend cimport build_ssa, cfg_cleanup, midend_round
+from sonolus.backend._opt.midend cimport build_ssa, cfg_cleanup, copy_ssa_value, midend_round, remap_undef
 
 from sonolus.backend._opt.ir import marshal_in, to_basic_blocks
 from sonolus.backend._opt.midend import _seq_parallel_copies
@@ -2992,36 +2995,39 @@ cdef Func lower_from_ssa(Func func):
 IFCONV_ARM_BUDGET = 8
 
 
+cdef class _Conversion:
+    cdef int32_t head, join, true_edge, false_edge
+    cdef tuple sources  # head followed by the arms moved into it
+    cdef double condition
+    cdef bint cond_is_int
+    cdef int32_t constant, select_start  # assigned during layout
+
+
 cdef class _IfConv:
     cdef Func src
-    cdef list incoming       # per block -> edge ids (ascending == contract)
-    cdef list edge_pos       # per edge -> its index in incoming[dst]
-    cdef list use_count      # per value -> total use count
+    cdef vector[int32_t] counts
+    cdef vector[int32_t] edge_pos
+    cdef vector[uint8_t] use_count
     cdef list rtc_memo       # per value -> runtime-constant tri-state (None unknown)
     cdef object undef_set    # _ssa_undef (set) or empty set
 
     def __cinit__(self, Func src):
         self.src = src
-        cdef int32_t nb = src.n_blocks
-        cdef int32_t ni = src.n_instrs
-        cdef int32_t ne = src.n_edges
-        cdef int32_t e, d
-        self.incoming = [[] for _ in range(nb)]
-        self.edge_pos = [0] * ne
-        for e in range(ne):
-            d = src.edges[e].dst
-            lst = <list>self.incoming[d]
-            self.edge_pos[e] = len(lst)
-            lst.append(e)
-        self.rtc_memo = [None] * ni
+        index_incoming_edges(src, self.counts, self.edge_pos)
+        self.rtc_memo = [None] * src.n_instrs
         self.undef_set = src._ssa_undef if src._ssa_undef is not None else set()
         self._count_uses()
 
-    def _count_uses(self):
+    cdef inline void _record_use(self, int32_t v) noexcept:
+        # An arm instruction can be dead, single-use or shared.
+        if self.use_count[v] < 2:
+            self.use_count[v] += 1
+
+    cdef void _count_uses(self) except *:
         cdef Func src = self.src
         cdef int32_t ni = src.n_instrs
         cdef int32_t i, op, astart, nargs, k, pid, b
-        cdef list uc = [0] * ni
+        self.use_count.resize(ni)
         for i in range(ni):
             op = src.instrs[i].op
             if op == OPX_CONST or op == OPX_UNDEF:
@@ -3029,17 +3035,16 @@ cdef class _IfConv:
             astart = src.instrs[i].arg_start
             nargs = src.instrs[i].nargs
             for k in range(nargs):
-                uc[<int32_t>src.args[astart + k]] += 1
+                self._record_use(<int32_t>src.args[astart + k])
             if op == OPX_GET or op == OPX_SET:
                 pid = src.instrs[i].aux
                 if src.places[pid].kind == PLACE_DYNAMIC_BLOCK:
-                    uc[src.places[pid].block_ref] += 1
+                    self._record_use(src.places[pid].block_ref)
                 if src.places[pid].index_val >= 0:
-                    uc[src.places[pid].index_val] += 1
+                    self._record_use(src.places[pid].index_val)
         for b in range(src.n_blocks):
             if src.blocks[b].test_val >= 0:
-                uc[src.blocks[b].test_val] += 1
-        self.use_count = uc
+                self._record_use(src.blocks[b].test_val)
 
     # -- analyses ----------------------------------------------------------
 
@@ -3104,7 +3109,7 @@ cdef class _IfConv:
             r += <int32_t>self._arm_cost(<int32_t>src.args[astart + k], arm_block, budget - r)
         return r
 
-    def _arm_legal_op(self, int32_t i):
+    cdef bint _arm_legal_op(self, int32_t i):
         # Non-const arm instr legality (called after OPX_CONST is filtered out).
         cdef int32_t op = self.src.instrs[i].op
         if op >= OP_RUNTIME_COUNT:
@@ -3115,16 +3120,12 @@ cdef class _IfConv:
             return False  # draw count must not change.
         return True
 
-    def _is_arm(self, int32_t s, int32_t p, int32_t e_ps):
-        # ``s`` is a valid arm block of head ``p`` reached via the single edge e_ps.
+    cdef bint _is_arm(self, int32_t s, int32_t p):
         cdef Func src = self.src
         cdef int32_t i, op, istart, icount
         # Entry also has an implicit incoming edge from outside the callback.
-        if s == p or s == src.entry_block:
+        if s == p or s == src.entry_block or self.counts[s] != 1:
             return False
-        inc = <list>self.incoming[s]
-        if len(inc) != 1 or <int32_t>inc[0] != e_ps:
-            return False  # exactly one predecessor, and it is P via e_ps.
         if src.blocks[s].edge_count != 1:
             return False  # single successor.
         if src.edges[src.blocks[s].edge_start].cond_kind != EDGE_COND_NONE:
@@ -3137,29 +3138,25 @@ cdef class _IfConv:
             op = src.instrs[i].op
             if op == OPX_CONST:
                 continue  # pure, freely duplicable, multi-use OK.
-            if not <bint>self._arm_legal_op(i):
+            if not self._arm_legal_op(i):
                 return False
-            if <int32_t>self.use_count[i] > 1:
+            if self.use_count[i] > 1:
                 return False  # must be single-use (a pure tree, not a shared DAG).
             if i in self.undef_set:
                 return False  # UNDEF-widened value cannot be must-fold.
         return True
 
-    def _side(self, int32_t e_ps, int32_t p):
+    cdef tuple _side(self, int32_t e_ps, int32_t p):
         # Classify head-out edge e_ps (P -> S): return (arm, edge_into_J, J).
         cdef Func src = self.src
         cdef int32_t s = src.edges[e_ps].dst
         cdef int32_t e_out
-        if <bint>self._is_arm(s, p, e_ps):
+        if self._is_arm(s, p):
             e_out = src.blocks[s].edge_start
             return (s, e_out, src.edges[e_out].dst)
         return (-1, e_ps, s)
 
-    def _phi_operand(self, int32_t phi, int32_t edge):
-        cdef int32_t pos = <int32_t>self.edge_pos[edge]
-        return <int32_t>self.src.args[self.src.instrs[phi].arg_start + pos]
-
-    def _try_head(self, int32_t p):
+    cdef _Conversion _try_head(self, int32_t p):
         cdef Func src = self.src
         cdef int32_t estart = src.blocks[p].edge_start
         cdef int32_t ecount = src.blocks[p].edge_count
@@ -3167,9 +3164,9 @@ cdef class _IfConv:
         cdef double cval = 0.0
         cdef int32_t cond_is_int = 0
         cdef int32_t test_old = src.blocks[p].test_val
-        cdef int32_t kind, true_edge_p, false_edge_p
+        cdef int32_t true_edge_p, false_edge_p
         cdef int32_t arm_t, ejt, jt, arm_f, ejf, jf, j
-        cdef int32_t jps, jpc, phi, budget
+        cdef int32_t jps, jpc, phi, operand, budget
         if ecount != 2 or test_old < 0:
             return None
         for e in range(estart, estart + ecount):
@@ -3183,18 +3180,16 @@ cdef class _IfConv:
             return None  # need exactly one NONE + one VALUE edge.
 
         if cval == 0.0:
-            kind = 0            # raw {VALUE 0, NONE}: If(test, none, zero).
+            # If(test, default, zero)
             true_edge_p = none_edge
             false_edge_p = val_edge
         else:
-            kind = 1            # equal {VALUE C, NONE}: If(Equal(test, C), C, none).
+            # If(Equal(test, C), case, default)
             true_edge_p = val_edge
             false_edge_p = none_edge
 
-        ti = self._side(true_edge_p, p)
-        fi = self._side(false_edge_p, p)
-        arm_t = <int32_t>ti[0]; ejt = <int32_t>ti[1]; jt = <int32_t>ti[2]
-        arm_f = <int32_t>fi[0]; ejf = <int32_t>fi[1]; jf = <int32_t>fi[2]
+        arm_t, ejt, jt = self._side(true_edge_p, p)
+        arm_f, ejf, jf = self._side(false_edge_p, p)
         if jt != jf:
             return None  # both sides must reach the same join.
         j = jt
@@ -3212,32 +3207,38 @@ cdef class _IfConv:
         jps = src.blocks[j].phi_start
         jpc = src.blocks[j].phi_count
         for phi in range(jps, jps + jpc):
-            if <int32_t>self._arm_cost(self._phi_operand(phi, ejt), arm_t, budget) > budget:
+            operand = phi_operand(src, phi, ejt, self.edge_pos)
+            if <int32_t>self._arm_cost(operand, arm_t, budget) > budget:
                 return None
-            if <int32_t>self._arm_cost(self._phi_operand(phi, ejf), arm_f, budget) > budget:
+            operand = phi_operand(src, phi, ejf, self.edge_pos)
+            if <int32_t>self._arm_cost(operand, arm_f, budget) > budget:
                 return None
 
-        return {
-            "P": p, "J": j,
-            "arm_true": arm_t, "arm_false": arm_f,
-            "sel_true_edge": ejt, "sel_false_edge": ejf,
-            "kind": kind, "cval": cval, "cond_is_int": cond_is_int,
-            "test_old": test_old,
-        }
+        cdef _Conversion conv = _Conversion()
+        conv.head = p
+        conv.join = j
+        conv.true_edge = ejt
+        conv.false_edge = ejf
+        conv.sources = (p,)
+        if arm_t >= 0:
+            conv.sources += (arm_t,)
+        if arm_f >= 0:
+            conv.sources += (arm_f,)
+        conv.condition = cval
+        conv.cond_is_int = cond_is_int
+        return conv
 
-    def _plan(self):
+    cdef list _plan(self):
         cdef int32_t p
+        cdef _Conversion conv
         convs = []
         claimed = set()
         for p in range(self.src.n_blocks):
             conv = self._try_head(p)
             if conv is None:
                 continue
-            used = {conv["P"], conv["J"]}
-            if conv["arm_true"] >= 0:
-                used.add(conv["arm_true"])
-            if conv["arm_false"] >= 0:
-                used.add(conv["arm_false"])
+            used = set(conv.sources)
+            used.add(conv.join)
             if used & claimed:
                 continue
             claimed |= used
@@ -3246,342 +3247,188 @@ cdef class _IfConv:
 
     # -- build (fresh SSA arena) -------------------------------------------
 
-    def _argcount(self, int32_t i):
-        cdef int32_t op = self.src.instrs[i].op
-        if op == OPX_CONST or op == OPX_UNDEF or op == OPX_GET:
-            return 0
-        if op == OPX_SET:
-            return 1
-        return self.src.instrs[i].nargs
-
-    def _resolve(self, dict newidx, dict subst_phi, int32_t v):
-        if v in subst_phi:
-            return <int32_t>subst_phi[v]
-        return <int32_t>newidx[v]
-
-    def _remap_place(self, Func dst, dict newidx, dict subst_phi, dict place_map, int32_t old_pid):
+    cdef void _build_edges(
+        self, Func dst, dict heads, vector[int32_t]& newblk, vector[vector[int32_t]]& incoming,
+    ) except *:
         cdef Func src = self.src
-        cdef int32_t kind = src.places[old_pid].kind
-        cdef int32_t flags = src.places[old_pid].flags
-        cdef int32_t br = src.places[old_pid].block_ref
-        cdef int32_t iv = src.places[old_pid].index_val
-        cdef int32_t off = src.places[old_pid].offset
-        if kind == PLACE_DYNAMIC_BLOCK:
-            br = <int32_t>self._resolve(newidx, subst_phi, br)
-        if iv >= 0:
-            iv = <int32_t>self._resolve(newidx, subst_phi, iv)
-        key = (kind, flags, br, iv, off)
-        cached = place_map.get(key)
-        if cached is not None:
-            return <int32_t>cached
-        cdef int32_t pid = dst._add_place(<uint8_t>kind, <uint8_t>flags, br, iv, off)
-        place_map[key] = pid
-        return pid
+        cdef int32_t b, d, k, e, j, nb = 0
+        cdef BlockInfo* block
+        cdef _Conversion conv
+        for b in range(src.n_blocks):
+            if newblk[b] >= 0:
+                newblk[b] = nb
+                nb += 1
 
-    def _build(self, list conversions):
+        # Each conversion replaces two incoming edges with one. For joins
+        # with phis, keep the source edge ids in their new incoming order.
+        dst._allocate_graph(nb, src.n_edges)
+        dst.entry_block = mapped_index(newblk, src.entry_block)
+        for b in range(src.n_blocks):
+            k = newblk[b]
+            if k < 0:
+                continue
+            block = &dst.blocks[k]
+            block.rpo = k
+            block.idom = -1
+            block.edge_start = dst.n_edges
+            block.test_val = -1
+            conv = heads.get(b)
+            if conv is None:
+                block.test_val = src.blocks[b].test_val
+                for e in range(src.blocks[b].edge_start, src.blocks[b].edge_start + src.blocks[b].edge_count):
+                    d = src.edges[e].dst
+                    dst.edges[dst.n_edges] = src.edges[e]
+                    dst.edges[dst.n_edges].src = k
+                    dst.edges[dst.n_edges].dst = mapped_index(newblk, d)
+                    if src.blocks[d].phi_count:
+                        incoming[d].push_back(e)
+                    dst.n_edges += 1
+            else:
+                j = conv.join
+                dst.edges[dst.n_edges] = Edge(k, mapped_index(newblk, j), EDGE_COND_NONE, 0, 0.0)
+                if src.blocks[j].phi_count:
+                    incoming[j].push_back(-1)  # new edge carrying the selects
+                dst.n_edges += 1
+            block.edge_count = dst.n_edges - block.edge_start
+
+    cdef Func _build(self, list conversions):
         cdef Func src = self.src
         cdef Func dst = Func()
-        cdef int32_t nb_old = src.n_blocks
-        cdef int32_t i, b, k, e, p, d, op, astart, nargs, kk, pos, oe
-        cdef int32_t jps, jpc, a_istart, a_icount, ef, arm, nei, ni
-        cdef int32_t pstart, pcount
-
-        head_conv = {}
-        join_conv = {}
-        arm_blocks = set()
-        for conv in conversions:
-            head_conv[conv["P"]] = conv
-            join_conv[conv["J"]] = conv
-            if conv["arm_true"] >= 0:
-                arm_blocks.add(conv["arm_true"])
-            if conv["arm_false"] >= 0:
-                arm_blocks.add(conv["arm_false"])
-
-        new_order = [b for b in range(nb_old) if b not in arm_blocks]
-        cdef int32_t nb_new = len(new_order)
-        newblk = [-1] * nb_old
-        for k in range(nb_new):
-            newblk[<int32_t>new_order[k]] = k
+        cdef int32_t b, k, e, s, i, j, p, ni, arg, test, start, n, operand, count
+        cdef int64_t total_args = 0
+        cdef vector[int32_t] newblk = vector[int32_t](src.n_blocks)
+        cdef vector[int32_t] newidx = vector[int32_t](src.n_instrs, -1)
+        cdef vector[vector[int32_t]] incoming = vector[vector[int32_t]](src.n_blocks)
+        cdef dict heads = {}, joins = {}, places = {}
+        cdef _Conversion conv, join
+        cdef BlockInfo* block
+        cdef Instr* ins
+        cdef tuple sources
+        cdef bint collapse
 
         dst._copy_pools(src, True)
         dst.is_ssa = True
-
-        # Intern each equality-form C into the fresh const pool.
         for conv in conversions:
-            if conv["kind"] == 1:
-                conv["_cid"] = <int32_t>dst._intern_const(<double>conv["cval"])
+            heads[conv.head] = joins[conv.join] = conv
+            for s in conv.sources[1:]:
+                newblk[s] = -1
+            if conv.condition != 0.0:
+                conv.constant = dst._intern_const(conv.condition)
+        self._build_edges(dst, heads, newblk, incoming)
 
-        # phi_opmap: phi old vid -> {old_edge: old_operand}.
-        phi_opmap = {}
-        for b in range(nb_old):
-            pstart = src.blocks[b].phi_start
-            pcount = src.blocks[b].phi_count
-            inclist = <list>self.incoming[b]
-            for p in range(pstart, pstart + pcount):
-                astart = src.instrs[p].arg_start
-                m = {}
-                for kk in range(src.instrs[p].nargs):
-                    m[<int32_t>inclist[kk]] = <int32_t>src.args[astart + kk]
-                phi_opmap[p] = m
-
-        # New edges + incoming provenance: (new_edge_idx, old_edge or -1 for select).
-        new_edges = []
-        incoming_new = [[] for _ in range(nb_old)]
-        block_edge_start = [0] * nb_new
-        block_edge_count = [0] * nb_new
-        for k in range(nb_new):
-            b = <int32_t>new_order[k]
-            block_edge_start[k] = len(new_edges)
-            if b in head_conv:
-                conv = head_conv[b]
-                d = <int32_t>conv["J"]
-                nei = len(new_edges)
-                new_edges.append((k, <int32_t>newblk[d], <int32_t>EDGE_COND_NONE, 0.0, 0))
-                (<list>incoming_new[d]).append((nei, -1))
-            else:
-                for e in range(src.blocks[b].edge_start, src.blocks[b].edge_start + src.blocks[b].edge_count):
-                    d = src.edges[e].dst
-                    nei = len(new_edges)
-                    new_edges.append(
-                        (k, <int32_t>newblk[d], src.edges[e].cond_kind, src.edges[e].cond, src.edges[e].cond_is_int)
-                    )
-                    (<list>incoming_new[d]).append((nei, e))
-            block_edge_count[k] = len(new_edges) - block_edge_start[k]
-
-        # Pass A: assign new instr ids + descriptors, forward over new_order (P
-        # precedes its J since P dominates J, so a J phi's select id is known when
-        # J is processed).
-        newidx = {}
-        subst_phi = {}
-        phi_select = {}
-        block_desc = [None] * nb_new
-        block_start = [0] * nb_new
-        cdef int32_t next_idx = 0
-        cdef int32_t total_args = 0
-        for k in range(nb_new):
-            b = <int32_t>new_order[k]
-            block_start[k] = next_idx
-            descs = []
-            conv = head_conv.get(b)
-            is_join = b in join_conv
-            n_in = len(<list>incoming_new[b])
-            for i in range(src.blocks[b].instr_start, src.blocks[b].instr_start + src.blocks[b].instr_count):
-                op = src.instrs[i].op
-                if op == OPX_PHI:
-                    if is_join and n_in == 1:
-                        subst_phi[i] = <int32_t>phi_select[i]  # collapse to the sole select
-                        continue
-                    descs.append(("phi", i))
-                    newidx[i] = next_idx
-                    next_idx += 1
-                    total_args += n_in
-                else:
-                    descs.append(("src", i, 0))
-                    newidx[i] = next_idx
-                    next_idx += 1
-                    total_args += <int32_t>self._argcount(i)
+        # Number all definitions before resolving uses. A loop header can
+        # keep a phi whose select on the back edge has a higher id.
+        ni = 0
+        for b in range(src.n_blocks):
+            k = newblk[b]
+            if k < 0:
+                continue
+            block = &dst.blocks[k]
+            block.instr_start = ni
+            block.phi_start = ni
+            block.phi_count = 0
+            n = <int32_t>incoming[b].size()
+            collapse = n == 1 and b in joins
+            conv = heads.get(b)
+            sources = (b,) if conv is None else conv.sources
+            for s in sources:
+                start = src.blocks[s].instr_start
+                count = src.blocks[s].instr_count
+                if collapse:
+                    count -= src.blocks[s].phi_count
+                if <int64_t>ni + count > INT32_MAX:
+                    raise MemoryError()
+                for i in range(start, start + src.blocks[s].instr_count):
+                    if src.instrs[i].op == OPX_PHI:
+                        if collapse:
+                            continue
+                        if n > src.instrs[i].nargs:
+                            raise ValueError("Too many incoming edges for phi")
+                        if block.phi_count == 0:
+                            block.phi_start = ni
+                        block.phi_count += 1
+                        total_args += n
+                    else:
+                        total_args += src.instrs[i].nargs
+                    newidx[i] = ni
+                    ni += 1
             if conv is not None:
-                for arm in (conv["arm_true"], conv["arm_false"]):
-                    if arm >= 0:
-                        a_istart = src.blocks[arm].instr_start
-                        a_icount = src.blocks[arm].instr_count
-                        for i in range(a_istart, a_istart + a_icount):
-                            op = src.instrs[i].op
-                            # must-fold only single-use pure-op arm values; dead ones
-                            # (use_count 0) drop, consts fold naturally -> no flag.
-                            if op < OP_RUNTIME_COUNT and <int32_t>self.use_count[i] == 1:
-                                ef = FLAG_MUST_FOLD
-                            else:
-                                ef = 0
-                            descs.append(("src", i, ef))
-                            newidx[i] = next_idx
-                            next_idx += 1
-                            total_args += <int32_t>self._argcount(i)
-                if conv["kind"] == 1:
-                    descs.append(("const", conv))
-                    conv["_const_id"] = next_idx
-                    next_idx += 1
-                    descs.append(("eq", conv))
-                    conv["_eq_id"] = next_idx
-                    next_idx += 1
+                j = conv.join
+                n = src.blocks[j].phi_count
+                if <int64_t>ni + n + (2 if conv.condition != 0.0 else 0) > INT32_MAX:
+                    raise MemoryError()
+                if conv.condition != 0.0:
+                    ni += 2  # constant and equality test
                     total_args += 2
-                jps = src.blocks[<int32_t>conv["J"]].phi_start
-                jpc = src.blocks[<int32_t>conv["J"]].phi_count
-                for p in range(jps, jps + jpc):
-                    descs.append(("sel", conv, p))
-                    phi_select[p] = next_idx
-                    next_idx += 1
-                    total_args += 3
-            block_desc[k] = descs
+                conv.select_start = ni
+                if incoming[j].size() == 1:
+                    # A select replaces a phi with no other incoming edge.
+                    for p in range(n):
+                        newidx[src.blocks[j].phi_start + p] = ni + p
+                ni += n
+                total_args += <int64_t>3 * n
+            block.instr_count = ni - block.instr_start
 
-        cdef int32_t total_instrs = next_idx
-        dst.instrs = <Instr*>malloc(<size_t>(total_instrs if total_instrs > 0 else 1) * sizeof(Instr))
-        dst.args = <uint32_t*>malloc(<size_t>(total_args if total_args > 0 else 1) * sizeof(uint32_t))
-        if dst.instrs == NULL or dst.args == NULL:
-            raise MemoryError()
-        dst.n_instrs = total_instrs
-        dst.cap_instrs = total_instrs
-        dst.cap_args = total_args
-        dst.blocks = <BlockInfo*>malloc(<size_t>(nb_new if nb_new > 0 else 1) * sizeof(BlockInfo))
-        if dst.blocks == NULL:
-            raise MemoryError()
-        dst.n_blocks = nb_new
-        dst.cap_blocks = nb_new
-        dst.entry_block = <int32_t>newblk[src.entry_block]
-
-        # Pass B: fill instrs.
-        place_map = {}
-        cdef int32_t arg_cursor = 0
-        cdef int32_t phi_first, phi_cnt, operand, test_new, t_op, f_op, tv
-        for k in range(nb_new):
-            b = <int32_t>new_order[k]
-            descs = <list>block_desc[k]
-            phi_first = -1
-            phi_cnt = 0
-            ni = block_start[k]
-            for desc in descs:
-                tag = desc[0]
-                dst.instrs[ni].block = k
-                dst.instrs[ni].arg_start = arg_cursor
-                if tag == "phi":
-                    p = <int32_t>desc[1]
-                    for prov in <list>incoming_new[b]:
-                        oe = <int32_t>prov[1]
-                        if oe < 0:
-                            operand = <int32_t>phi_select[p]
-                        else:
-                            operand = <int32_t>self._resolve(newidx, subst_phi, <int32_t>(<dict>phi_opmap[p])[oe])
-                        dst.args[arg_cursor] = <uint32_t>operand
-                        arg_cursor += 1
-                    dst.instrs[ni].op = OPX_PHI
-                    dst.instrs[ni].flags = src.instrs[p].flags
-                    dst.instrs[ni].aux = src.instrs[p].aux
-                    dst.instrs[ni].nargs = <int16_t>len(<list>incoming_new[b])
-                    if phi_first == -1:
-                        phi_first = ni
-                    phi_cnt += 1
-                elif tag == "src":
-                    p = <int32_t>desc[1]
-                    ef = <int32_t>desc[2]
-                    op = src.instrs[p].op
-                    dst.instrs[ni].flags = <uint8_t>(src.instrs[p].flags | ef)
-                    if op == OPX_CONST:
-                        dst.instrs[ni].op = OPX_CONST
-                        dst.instrs[ni].aux = src.instrs[p].aux
-                        dst.instrs[ni].nargs = 0
-                    elif op == OPX_UNDEF:
-                        dst.instrs[ni].op = OPX_UNDEF
-                        dst.instrs[ni].aux = -1
-                        dst.instrs[ni].nargs = 0
-                    elif op == OPX_GET:
-                        dst.instrs[ni].op = OPX_GET
-                        dst.instrs[ni].aux = <int32_t>self._remap_place(dst, newidx, subst_phi, place_map, src.instrs[p].aux)
-                        dst.instrs[ni].nargs = 0
-                    elif op == OPX_SET:
-                        operand = <int32_t>self._resolve(newidx, subst_phi, <int32_t>src.args[src.instrs[p].arg_start])
-                        dst.instrs[ni].op = OPX_SET
-                        dst.instrs[ni].aux = <int32_t>self._remap_place(dst, newidx, subst_phi, place_map, src.instrs[p].aux)
-                        dst.args[arg_cursor] = <uint32_t>operand
-                        arg_cursor += 1
-                        dst.instrs[ni].nargs = 1
+        dst._allocate_values(ni, total_args)
+        arg = 0
+        for b in range(src.n_blocks):
+            k = newblk[b]
+            if k < 0:
+                continue
+            block = &dst.blocks[k]
+            if block.test_val >= 0:
+                block.test_val = mapped_index(newidx, block.test_val)
+            conv = heads.get(b)
+            sources = (b,) if conv is None else conv.sources
+            ni = block.instr_start
+            for s in sources:
+                start = src.blocks[s].instr_start
+                for i in range(start, start + src.blocks[s].instr_count):
+                    if src.instrs[i].op == OPX_PHI:
+                        if block.phi_count == 0:
+                            continue
+                        ins = &dst.instrs[ni]
+                        ins[0] = src.instrs[i]
+                        ins.block = k
+                        ins.arg_start = arg
+                        ins.nargs = <int16_t>incoming[b].size()
+                        for e in incoming[b]:
+                            if e < 0:
+                                join = joins[b]
+                                operand = join.select_start + (i - src.blocks[b].phi_start)
+                            else:
+                                operand = mapped_index(newidx, phi_operand(src, i, e, self.edge_pos))
+                            dst.args[arg] = operand
+                            arg += 1
                     else:
-                        astart = src.instrs[p].arg_start
-                        nargs = src.instrs[p].nargs
-                        for kk in range(nargs):
-                            dst.args[arg_cursor] = <uint32_t><int32_t>self._resolve(
-                                newidx, subst_phi, <int32_t>src.args[astart + kk]
-                            )
-                            arg_cursor += 1
-                        dst.instrs[ni].op = <uint16_t>op
-                        dst.instrs[ni].aux = src.instrs[p].aux
-                        dst.instrs[ni].nargs = <int16_t>nargs
-                elif tag == "const":
-                    conv = desc[1]
-                    dst.instrs[ni].op = OPX_CONST
-                    dst.instrs[ni].flags = <uint8_t>(FLAG_PURE | (FLAG_CONST_IS_INT if conv["cond_is_int"] else 0))
-                    dst.instrs[ni].aux = <int32_t>conv["_cid"]
-                    dst.instrs[ni].nargs = 0
-                elif tag == "eq":
-                    conv = desc[1]
-                    test_new = <int32_t>self._resolve(newidx, subst_phi, <int32_t>conv["test_old"])
-                    dst.args[arg_cursor] = <uint32_t>test_new
-                    arg_cursor += 1
-                    dst.args[arg_cursor] = <uint32_t><int32_t>conv["_const_id"]
-                    arg_cursor += 1
-                    dst.instrs[ni].op = <uint16_t>OP_Equal
-                    dst.instrs[ni].flags = FLAG_PURE
-                    dst.instrs[ni].aux = -1
-                    dst.instrs[ni].nargs = 2
-                else:  # "sel"
-                    conv = desc[1]
-                    p = <int32_t>desc[2]
-                    if conv["kind"] == 0:
-                        test_new = <int32_t>self._resolve(newidx, subst_phi, <int32_t>conv["test_old"])
-                    else:
-                        test_new = <int32_t>conv["_eq_id"]
-                    t_op = <int32_t>self._resolve(
-                        newidx, subst_phi, <int32_t>(<dict>phi_opmap[p])[<int32_t>conv["sel_true_edge"]]
-                    )
-                    f_op = <int32_t>self._resolve(
-                        newidx, subst_phi, <int32_t>(<dict>phi_opmap[p])[<int32_t>conv["sel_false_edge"]]
-                    )
-                    dst.args[arg_cursor] = <uint32_t>test_new
-                    arg_cursor += 1
-                    dst.args[arg_cursor] = <uint32_t>t_op
-                    arg_cursor += 1
-                    dst.args[arg_cursor] = <uint32_t>f_op
-                    arg_cursor += 1
-                    dst.instrs[ni].op = <uint16_t>OP_If
-                    dst.instrs[ni].flags = FLAG_PURE
-                    dst.instrs[ni].aux = -1
-                    dst.instrs[ni].nargs = 3
+                        arg = copy_ssa_value(dst, src, ni, i, k, arg, newidx, places, None, False)
+                        if s != b and src.instrs[i].op < OP_RUNTIME_COUNT and self.use_count[i] == 1:
+                            dst.instrs[ni].flags |= FLAG_MUST_FOLD
+                    ni += 1
+            if conv is None:
+                continue
+            test = mapped_index(newidx, src.blocks[b].test_val)
+            if conv.condition != 0.0:
+                dst.instrs[ni] = Instr(OPX_CONST, FLAG_PURE, k, arg, 0, conv.constant)
+                if conv.cond_is_int:
+                    dst.instrs[ni].flags |= FLAG_CONST_IS_INT
+                dst.instrs[ni + 1] = Instr(OP_Equal, FLAG_PURE, k, arg, 2, -1)
+                dst.args[arg] = test
+                dst.args[arg + 1] = ni
+                test = ni + 1
+                ni += 2
+                arg += 2
+            j = conv.join
+            start = src.blocks[j].phi_start
+            for p in range(start, start + src.blocks[j].phi_count):
+                dst.instrs[ni] = Instr(OP_If, FLAG_PURE, k, arg, 3, -1)
+                dst.args[arg] = test
+                dst.args[arg + 1] = mapped_index(newidx, phi_operand(src, p, conv.true_edge, self.edge_pos))
+                dst.args[arg + 2] = mapped_index(newidx, phi_operand(src, p, conv.false_edge, self.edge_pos))
                 ni += 1
-            dst.blocks[k].instr_start = block_start[k]
-            dst.blocks[k].instr_count = ni - block_start[k]
-            dst.blocks[k].phi_start = phi_first if phi_cnt > 0 else block_start[k]
-            dst.blocks[k].phi_count = phi_cnt
-            dst.blocks[k].rpo = k
-            dst.blocks[k].idom = -1
-            dst.blocks[k].edge_start = block_edge_start[k]
-            dst.blocks[k].edge_count = block_edge_count[k]
-            if b in head_conv:
-                dst.blocks[k].test_val = -1
-            else:
-                tv = src.blocks[b].test_val
-                if tv >= 0:
-                    dst.blocks[k].test_val = <int32_t>self._resolve(newidx, subst_phi, tv)
-                else:
-                    dst.blocks[k].test_val = -1
-        dst.n_args = arg_cursor
-
-        # Edges array.
-        cdef int32_t nen = len(new_edges)
-        dst.edges = <Edge*>malloc(<size_t>(nen if nen > 0 else 1) * sizeof(Edge))
-        if dst.edges == NULL:
-            raise MemoryError()
-        for e in range(nen):
-            t = new_edges[e]
-            dst.edges[e].src = <int32_t>t[0]
-            dst.edges[e].dst = <int32_t>t[1]
-            dst.edges[e].cond_kind = <uint8_t><int32_t>t[2]
-            dst.edges[e].cond = <double>t[3]
-            dst.edges[e].cond_is_int = <uint8_t><int32_t>t[4]
-        dst.n_edges = nen
-        dst.cap_edges = nen
-
-        if src.undef_val >= 0 and src.undef_val in newidx:
-            dst.undef_val = <int32_t>newidx[src.undef_val]
-        else:
-            dst.undef_val = -1
-        widened = set()
-        if src._ssa_undef:
-            for wv in src._ssa_undef:
-                if wv in subst_phi:
-                    widened.add(<int32_t>subst_phi[wv])
-                elif wv in newidx:
-                    widened.add(<int32_t>newidx[wv])
-        dst._ssa_undef = widened
-
+                arg += 3
+        dst.n_args = arg
+        remap_undef(dst, src, newidx)
         return dst
 
 

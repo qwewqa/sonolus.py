@@ -9,7 +9,19 @@ wrappers (marshal_in -> passes -> to_basic_blocks) live in ``midend.pyx`` for
 tests/debugging.
 """
 
+from libc.stdint cimport int32_t
+from libcpp.vector cimport vector
+
 from sonolus.backend._opt.ir cimport Func
+
+
+# Shared by mid-end rebuilds and if-conversion. The mid-end folds known
+# constant address indices. If-conversion preserves the source addresses.
+cdef int32_t copy_ssa_value(
+    Func dst, Func src, int32_t ni, int32_t old, int32_t block, int32_t arg,
+    const vector[int32_t]& newidx, dict places, dict overrides, bint bake_indices,
+) except -1
+cdef void remap_undef(Func dst, Func src, const vector[int32_t]& newidx) except *
 
 
 # ``func`` MUST be non-SSA (no OPX_PHI): cfg_cleanup is not phi-aware and raises
