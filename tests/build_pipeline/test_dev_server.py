@@ -382,20 +382,22 @@ def test_rebuild_uses_edited_source_during_module_import(tmp_path, monkeypatch):
     server_state.project_module_name = module_name
     source = tmp_path / f"{module_name}.py"
     text = f"""from {FIXTURE_MODULE_NAME} import project
-from sonolus.script.internal.meta_fn import meta_fn
+from sonolus.backend.utils import get_function
 
-@meta_fn
 def moved():
     return 1
+
+_, definition = get_function(moved)
 """
     source.write_text(text, encoding="utf-8")
     get_tree_from_file(str(source))
     source.write_text("\n" * 10 + text, encoding="utf-8")
 
-    # The decorator looks up its definition while the new module is being imported.
     server_state.core_module_names = set(sys.modules)
     try:
         RebuildCommand().execute(server_state)
+        module = sys.modules[module_name]
+        assert module.definition.lineno == module.moved.__code__.co_firstlineno
         assert server_state.project is sys.modules[FIXTURE_MODULE_NAME].project
     finally:
         sys.modules.pop(module_name, None)

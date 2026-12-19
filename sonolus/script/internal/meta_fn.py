@@ -34,12 +34,16 @@ def meta_fn(fn=None, *, show_in_stack: bool = True):
             qualified_name = f"{module}.{getattr(base_fn, '__qualname__', function_name)}"
         else:
             qualified_name = f"<unknown>.{getattr(base_fn, '__qualname__', function_name)}"
-        source_file, node = get_function(base_fn)
-        stack_entry = f'File "{source_file}", line {node.lineno}, in {function_name}'
+        # Looking up one definition can parse the entire file during import.
+        stack_entry = None
 
         @wraps(fn)
         def wrapper(*args, **kwargs):
+            nonlocal stack_entry
             if ctx():
+                if show_in_stack and stack_entry is None:
+                    source_file, node = get_function(base_fn)
+                    stack_entry = f'File "{source_file}", line {node.lineno}, in {function_name}'
                 completion_timer = visitor.mark_start(qualified_name)
                 debug_stack = ctx().callback_state.debug_stack
                 try:
