@@ -9,8 +9,10 @@ from __future__ import annotations
 import pytest
 
 from sonolus.backend._opt import analysis  # ruff: ignore[import-private-name]
+from sonolus.backend.interpret import Interpreter
 from sonolus.backend.ir import IRConst, IRGet, IRInstr, IRPureInstr, IRSet
 from sonolus.backend.ops import Op
+from sonolus.backend.optimize import FAST_PASSES, STANDARD_PASSES, optimize_and_finalize
 from sonolus.backend.optimize.flow import BasicBlock
 from sonolus.backend.place import BlockPlace, TempBlock
 
@@ -153,6 +155,27 @@ def test_a_cfg_with_no_exit_block_at_all_is_rejected():
 
     with pytest.raises(ValueError, match="Never terminates, since no path reaches an exit"):
         _liveness(make)
+
+
+@pytest.mark.parametrize("level", [FAST_PASSES, STANDARD_PASSES])
+def test_switch_miss_can_be_the_only_exit(level):
+    x = _scalar("x")
+    entry = BasicBlock(statements=[IRSet(x, IRConst(0))])
+    loop = BasicBlock(
+        statements=[
+            IRInstr(Op.DebugLog, [IRGet(x)]),
+            IRSet(x, IRPureInstr(Op.Add, [IRGet(x), IRConst(1)])),
+        ],
+        test=IRGet(x),
+    )
+    entry.connect_to(loop)
+    loop.connect_to(loop, 1)
+    loop.connect_to(loop, 2)
+
+    assert "x" in analysis.liveness_debug(entry)["live_out"][1]
+    interpreter = Interpreter()
+    interpreter.run(optimize_and_finalize(entry, level))
+    assert interpreter.log == [0, 1, 2]
 
 
 # --------------------------------------------------------------------------

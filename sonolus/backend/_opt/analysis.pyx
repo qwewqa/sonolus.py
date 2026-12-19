@@ -31,7 +31,7 @@ Semantics:
 * Block tests count as uses at block end.
 
 Backward dataflow starts from all blocks, including regions with no path to an exit.
-Fast and standard builds reject a CFG with no exit block when computing liveness.
+Fast and standard builds require an exit. A switch without a default exits on a miss.
 The forward array-init pass starts from the entry block. Both passes are monotone
 and run to a fixpoint, so the result is order-independent.
 """
@@ -44,6 +44,7 @@ from libcpp.vector cimport vector
 
 from sonolus.backend._opt.ir cimport (
     BlockInfo,
+    EDGE_COND_NONE,
     Edge,
     FLAG_SIDE_EFFECT,
     FLAG_STMT_ROOT,
@@ -282,7 +283,24 @@ cdef class Liveness:
 # The analysis.
 # --------------------------------------------------------------------------
 
+cdef void check_exit(Func func) except *:
+    # With no default edge the callback exits on a switch miss.
+    cdef int32_t b, e, start
+    for b in range(func.n_blocks):
+        start = func.blocks[b].edge_start
+        for e in range(start, start + func.blocks[b].edge_count):
+            if func.edges[e].cond_kind == EDGE_COND_NONE:
+                break
+        else:
+            return
+    if func.n_blocks:
+        raise ValueError("Never terminates, since no path reaches an exit; make sure every loop can be exited")
+
+
 cdef Liveness compute_liveness(Func func, bint materialize_live_in=True, bint preserve_stores=False):
+    # Minimal accepts exit-free CFGs even when bump allocation runs out of space.
+    if not preserve_stores:
+        check_exit(func)
     cdef Liveness L = Liveness()
     L.func = func
     L.preserve_stores = preserve_stores
@@ -309,15 +327,6 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True, bint pr
     L.live_out = BitRows(nb, nw)
     L.target_live.resize(ni)
     L.is_array_init.resize(ni)
-
-    # Minimal accepts exit-free CFGs even when bump allocation runs out of space.
-    cdef bint has_exit = False
-    for b in range(nb):
-        if blocks[b].edge_count == 0:
-            has_exit = True
-            break
-    if not preserve_stores and nb > 0 and not has_exit:
-        raise ValueError("Never terminates, since no path reaches an exit; make sure every loop can be exited")
 
     # Array writes usually touch few words of the temp bitset. Compact the
     # forward pass by word so its result can mask live sets directly.
