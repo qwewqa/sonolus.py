@@ -840,7 +840,7 @@ cdef class _PendingPhi:
 
 
 cdef class _SSABuilder:
-    cdef Func src
+    cdef Func src, dst
     cdef int32_t nb
     cdef int32_t entry
     cdef Dominators dom
@@ -857,17 +857,12 @@ cdef class _SSABuilder:
     cdef list block_values  # per block: list of non-phi values (creation order)
     cdef list block_test    # per block: value or -1
     cdef int32_t undef_val
-    # loose SSA place table
-    cdef list sp_kind
-    cdef list sp_flags
-    cdef list sp_block_ref
-    cdef list sp_index_val
-    cdef list sp_offset
-    cdef dict sp_intern
+    cdef dict place_ids
 
     def __cinit__(self, Func src):
         self.cur_def = NULL
         self.src = src
+        self.dst = Func()
         self.nb = src.n_blocks
         self.entry = src.entry_block
         self.phi_users = {}
@@ -882,12 +877,7 @@ cdef class _SSABuilder:
         self.block_values = [[] for _ in range(self.nb)]
         self.block_test = [-1] * self.nb
         self.undef_val = -1
-        self.sp_kind = []
-        self.sp_flags = []
-        self.sp_block_ref = []
-        self.sp_index_val = []
-        self.sp_offset = []
-        self.sp_intern = {}
+        self.place_ids = {}
         # Predecessors are in edge order, hence sorted by source RPO.
         # Seal after the last predecessor fills, visiting tied successors
         # by block id. Parallel edges share a seal but keep distinct phi slots.
@@ -1024,16 +1014,11 @@ cdef class _SSABuilder:
         if iv >= 0:
             iv = self._translate(iv, block)
         key = (kind, flags, br, iv, off)
-        cached = self.sp_intern.get(key)
+        cached = self.place_ids.get(key)
         if cached is not None:
             return <int32_t>cached
-        cdef int32_t spid = len(self.sp_kind)
-        self.sp_kind.append(kind)
-        self.sp_flags.append(flags)
-        self.sp_block_ref.append(br)
-        self.sp_index_val.append(iv)
-        self.sp_offset.append(off)
-        self.sp_intern[key] = spid
+        cdef int32_t spid = self.dst._add_place(kind, flags, br, iv, off)
+        self.place_ids[key] = spid
         return spid
 
     cdef int32_t _translate(self, int32_t src_vid, int32_t block):
@@ -1308,7 +1293,7 @@ cdef class _SSABuilder:
 
     cdef Func _compact(self):
         cdef Func src = self.src
-        cdef Func dst = Func()
+        cdef Func dst = self.dst
         cdef int32_t nb = self.nb
         cdef int32_t b, v, ni, k, o
 
@@ -1356,19 +1341,15 @@ cdef class _SSABuilder:
                 total_args += self.vals[v].nargs
         cdef int32_t total_instrs = next_idx
 
-        # Places (remap dynamic block_ref / index_val loose vids to new indices).
-        cdef int32_t npl = len(self.sp_kind)
-        cdef int32_t spid, kind
-        cdef int32_t br, iv
-        for spid in range(npl):
-            kind = <int32_t>self.sp_kind[spid]
-            br = <int32_t>self.sp_block_ref[spid]
-            iv = <int32_t>self.sp_index_val[spid]
-            if kind == PLACE_DYNAMIC_BLOCK:
-                br = mapped_index(newidx, self._resolve(br))
-            if iv >= 0:
-                iv = mapped_index(newidx, self._resolve(iv))
-            dst._add_place(<uint8_t>kind, <uint8_t>self.sp_flags[spid], br, iv, <int32_t>self.sp_offset[spid])
+        # Places already have their final ids. Translate the value ids in their addresses.
+        cdef int32_t pid
+        cdef PlaceInfo* place
+        for pid in range(dst.n_places):
+            place = &dst.places[pid]
+            if place.kind == PLACE_DYNAMIC_BLOCK:
+                place.block_ref = mapped_index(newidx, self._resolve(place.block_ref))
+            if place.index_val >= 0:
+                place.index_val = mapped_index(newidx, self._resolve(place.index_val))
 
         dst._copy_pools(src, True)
 
