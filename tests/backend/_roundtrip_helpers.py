@@ -84,8 +84,8 @@ def assert_idempotent(cfg: BasicBlock, mode=None, callback=None) -> BasicBlock:
 def assert_faithful(cfg: BasicBlock, mode=None, callback=None) -> BasicBlock:
     """Round-trip preserves the CFG modulo deterministic temp renumbering.
 
-    Use assert_idempotent instead for inputs that require splitting an
-    arithmetic run at an evaluation boundary or the arena operand limit.
+    Use assert_idempotent when import splits an arithmetic chain to
+    preserve a constant prefix or the order of evaluation on failure.
     """
     rt = roundtrip(cfg, mode, callback)
     assert canon_text(rt) == canon_text(cfg)
