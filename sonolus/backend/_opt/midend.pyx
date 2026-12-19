@@ -1553,13 +1553,15 @@ cdef inline void _record_use(ValueUses& use, int32_t block, int32_t position) no
     use.count += 1
 
 
-cdef void collect_uses(Func src, vector[ValueUses]& uses) except *:
+cdef void collect_uses(Func src, vector[ValueUses]& uses, bint include_roots=False) except *:
     cdef int32_t i, b, k, v, pid, pos
     cdef Instr* ins
     uses.clear()
     uses.resize(src.n_instrs)
     for i in range(src.n_instrs):
         ins = &src.instrs[i]
+        if include_roots and ins.flags & FLAG_STMT_ROOT:
+            _record_use(uses[i], ins.block, i)
         b = -1 if ins.op == OPX_PHI else ins.block
         for k in range(ins.nargs):
             _record_use(uses[src.args[ins.arg_start + k]], b, i)
@@ -2912,23 +2914,25 @@ def _collapse_trivial_phis(Func f):
 
 
 cdef bint _complement_comparisons(Func f):
-    cdef list uses = None
-    cdef int32_t i, inner, op, left, right, start
+    cdef vector[ValueUses] uses
+    cdef int32_t i, inner, op, left, right, start, last_effect = -1
     cdef bint changed = False
     for i in range(f.n_instrs):
+        if i > 0 and f.instrs[i - 1].flags & FLAG_SIDE_EFFECT:
+            last_effect = i - 1
         if f.instrs[i].op != OP_Not or f.instrs[i].nargs != 1:
             continue
         inner = <int32_t>f.args[f.instrs[i].arg_start]
         op = f.instrs[inner].op
         if (op != OP_Equal and op != OP_NotEqual) or f.instrs[inner].nargs != 2:
             continue
-        if f.instrs[inner].block != f.instrs[i].block or not _no_effect_between(f, inner, i):
+        if f.instrs[inner].block != f.instrs[i].block or inner < last_effect:
             continue
         left = <int32_t>f.args[f.instrs[inner].arg_start]
         right = <int32_t>f.args[f.instrs[inner].arg_start + 1]
-        if uses is None:
-            uses = _value_uses(f)
-        if <int32_t>uses[inner] > 1:
+        if uses.empty():
+            collect_uses(f, uses, include_roots=True)
+        if uses[inner].count > 1:
             continue
         start = f._alloc_args(2)
         f.args[start] = left
@@ -2936,9 +2940,9 @@ cdef bint _complement_comparisons(Func f):
         f.instrs[i].arg_start = start
         f.instrs[i].op = OP_NotEqual if op == OP_Equal else OP_Equal
         f.instrs[i].nargs = 2
-        uses[inner] = <int32_t>uses[inner] - 1
-        uses[left] = <int32_t>uses[left] + 1
-        uses[right] = <int32_t>uses[right] + 1
+        uses[inner].count -= 1
+        uses[left].count += 1
+        uses[right].count += 1
         changed = True
     return changed
 
@@ -2988,31 +2992,6 @@ def _run_gvn_inplace(Func f):
 # test expression is reaped). Pure edge relabel on the arena; no instrs move.
 # --------------------------------------------------------------------------
 
-cdef list _value_uses(Func f):
-    cdef list uses = [0] * f.n_instrs
-    cdef int32_t i, k, v, op, pid, b
-    for i in range(f.n_instrs):
-        if f.instrs[i].flags & FLAG_STMT_ROOT:
-            uses[i] = <int32_t>uses[i] + 1
-        for k in range(f.instrs[i].nargs):
-            v = <int32_t>f.args[f.instrs[i].arg_start + k]
-            uses[v] = <int32_t>uses[v] + 1
-        op = f.instrs[i].op
-        if op == OPX_GET or op == OPX_SET:
-            pid = f.instrs[i].aux
-            if f.places[pid].kind == PLACE_DYNAMIC_BLOCK:
-                v = f.places[pid].block_ref
-                uses[v] = <int32_t>uses[v] + 1
-            v = f.places[pid].index_val
-            if v >= 0:
-                uses[v] = <int32_t>uses[v] + 1
-    for b in range(f.n_blocks):
-        v = f.blocks[b].test_val
-        if v >= 0:
-            uses[v] = <int32_t>uses[v] + 1
-    return uses
-
-
 def _canon_branch_not(Func f):
     """Normalize zero/nonzero tests on two-way ``{VALUE 0, NONE}`` blocks.
 
@@ -3027,8 +3006,8 @@ def _canon_branch_not(Func f):
     cdef Edge* edges = f.edges
     cdef int32_t b, e, estart, ecount, tv, original_tv, val_e, none_e, count, op, a0, a1, next_tv
     cdef bint changed = False
-    cdef list uses = None
-    cdef list peeled_not
+    cdef vector[ValueUses] uses
+    cdef int32_t first_unchecked
     for b in range(nb):
         ecount = f.blocks[b].edge_count
         if ecount != 2:
@@ -3048,11 +3027,10 @@ def _canon_branch_not(Func f):
             continue
         count = 0
         original_tv = tv
-        peeled_not = []
+        first_unchecked = tv
         while True:
             op = f.instrs[tv].op
             if op == OP_Not and f.instrs[tv].nargs == 1:
-                peeled_not.append(tv)
                 tv = <int32_t>f.args[f.instrs[tv].arg_start]
                 count += 1
             elif (op == OP_Equal or op == OP_NotEqual) and f.instrs[tv].nargs == 2:
@@ -3064,11 +3042,14 @@ def _canon_branch_not(Func f):
                     next_tv = a0
                 else:
                     break
-                if uses is None:
-                    uses = _value_uses(f)
-                if <int32_t>uses[tv] > 1 or any(<int32_t>uses[v] > 1 for v in peeled_not):
+                if uses.empty():
+                    collect_uses(f, uses, include_roots=True)
+                # Check only the Not operands peeled since the previous comparison.
+                while first_unchecked != tv and uses[first_unchecked].count <= 1:
+                    first_unchecked = <int32_t>f.args[f.instrs[first_unchecked].arg_start]
+                if first_unchecked != tv or uses[tv].count > 1:
                     break
-                tv = next_tv
+                first_unchecked = tv = next_tv
                 if op == OP_Equal:
                     count += 1
             else:
@@ -4250,9 +4231,8 @@ cdef Func rewrite_switch(Func func):
 # --------------------------------------------------------------------------
 # Op-level Pointed/Shifted read-modify-write fusion.
 # Runs on SSA AFTER GVN (so identical address args share value ids) and BEFORE
-# DCE (which reaps the orphaned GetPointed/BinOp). The frontend never emits
-# Pointed/Shifted ops, so this currently never fires -- it is guarded by a
-# cheap pre-scan so the common (no-such-op) case allocates nothing.
+# DCE (which reaps the orphaned GetPointed/BinOp). The frontend doesn't emit
+# these stores, so defer collecting uses until the first candidate.
 # --------------------------------------------------------------------------
 
 cdef inline int32_t _fused_ptr_op(uint16_t binop, bint shifted) noexcept nogil:
@@ -4293,73 +4273,34 @@ cdef inline bint _is_one(Func f, int32_t vid) noexcept nogil:
     return f.instrs[vid].op == <uint16_t>OPX_CONST and f.consts[f.instrs[vid].aux] == 1.0
 
 
-cdef bint _no_effect_between(Func f, int32_t lo, int32_t hi) noexcept nogil:
-    # No FLAG_SIDE_EFFECT instr strictly between linear indices lo and hi (same
-    # block; pinned/effectful instrs keep program order, so the linear scan is the
-    # program-order scan -- mirrors treeify's pinned-read fold guard).
-    cdef int32_t j
-    for j in range(lo + 1, hi):
-        if f.instrs[j].flags & FLAG_SIDE_EFFECT:
-            return False
-    return True
-
-
 def _fuse_ptr_rmw(Func f):
-    cdef int32_t n = f.n_instrs
-    cdef int32_t i, op
-    cdef bint present = False
-    for i in range(n):
-        op = f.instrs[i].op
-        if (op == <uint16_t>OP_SetPointed or op == <uint16_t>OP_SetShifted) and (
-            f.instrs[i].flags & FLAG_STMT_ROOT
-        ):
-            present = True
-            break
-    if not present:
-        return False
-
-    cdef int32_t b, tv, astart, nargs, k, a, pid, ivv
-    uc = [0] * n
-    for i in range(n):
-        op = f.instrs[i].op
-        astart = f.instrs[i].arg_start
-        nargs = f.instrs[i].nargs
-        for k in range(nargs):
-            a = <int32_t>f.args[astart + k]
-            uc[a] = <int32_t>uc[a] + 1
-        if op == OPX_GET or op == OPX_SET:
-            pid = f.instrs[i].aux
-            if f.places[pid].kind == PLACE_DYNAMIC_BLOCK:
-                a = f.places[pid].block_ref
-                uc[a] = <int32_t>uc[a] + 1
-            ivv = f.places[pid].index_val
-            if ivv >= 0:
-                uc[ivv] = <int32_t>uc[ivv] + 1
-    for b in range(f.n_blocks):
-        tv = f.blocks[b].test_val
-        if tv >= 0:
-            uc[tv] = <int32_t>uc[tv] + 1
-
+    cdef int32_t i, op, last_effect = -1
+    cdef vector[ValueUses] uses
     cdef bint changed = False
-    for i in range(n):
+    for i in range(f.n_instrs):
+        if i > 0 and f.instrs[i - 1].flags & FLAG_SIDE_EFFECT:
+            last_effect = i - 1
         op = f.instrs[i].op
+        if op != OP_SetPointed and op != OP_SetShifted:
+            continue
         if not (f.instrs[i].flags & FLAG_STMT_ROOT):
             continue
-        if op == <uint16_t>OP_SetPointed:
-            if _try_fuse_ptr(f, i, uc, 3, <uint16_t>OP_GetPointed, False):
-                changed = True
-        elif op == <uint16_t>OP_SetShifted:
-            if _try_fuse_ptr(f, i, uc, 4, <uint16_t>OP_GetShifted, True):
-                changed = True
+        if uses.empty():
+            collect_uses(f, uses)
+        if _try_fuse_ptr(f, i, last_effect, uses):
+            changed = True
     return changed
 
 
-cdef bint _try_fuse_ptr(Func f, int32_t i, list uc, int32_t naddr, uint16_t get_op, bint shifted) except -1:
+cdef bint _try_fuse_ptr(Func f, int32_t i, int32_t last_effect, const vector[ValueUses]& uses) except -1:
+    cdef bint shifted = f.instrs[i].op == OP_SetShifted
+    cdef int32_t naddr = 4 if shifted else 3
+    cdef uint16_t get_op = OP_GetShifted if shifted else OP_GetPointed
     cdef int32_t astart = f.instrs[i].arg_start
     if f.instrs[i].nargs != naddr + 1:
         return False
     cdef int32_t vid = <int32_t>f.args[astart + naddr]  # value operand (the binop)
-    if <int32_t>uc[vid] != 1 or f.instrs[vid].nargs != 2:
+    if uses[vid].count != 1 or f.instrs[vid].nargs != 2:
         return False
     cdef uint16_t vop = f.instrs[vid].op
     cdef int32_t fused = _fused_ptr_op(vop, shifted)
@@ -4370,7 +4311,7 @@ cdef bint _try_fuse_ptr(Func f, int32_t i, list uc, int32_t naddr, uint16_t get_
     # args[0] of the binop must be a single-use Get{Pointed,Shifted} whose address
     # value-ids (GVN'd) equal the store's address value-ids. Single-use on ``g``
     # also guarantees ``w`` cannot reference it (evaluation-order guard for free).
-    if f.instrs[g].op != get_op or f.instrs[g].nargs != naddr or <int32_t>uc[g] != 1:
+    if f.instrs[g].op != get_op or f.instrs[g].nargs != naddr or uses[g].count != 1:
         return False
     cdef int32_t gstart = f.instrs[g].arg_start
     cdef int32_t k
@@ -4379,9 +4320,7 @@ cdef bint _try_fuse_ptr(Func f, int32_t i, list uc, int32_t naddr, uint16_t get_
             return False
     # The read must be immediately consumed: same block, no effect between it and
     # the store (pinned-read guard, mirroring treeify).
-    if f.instrs[g].block != f.instrs[i].block:
-        return False
-    if not _no_effect_between(f, g, i):
+    if f.instrs[g].block != f.instrs[i].block or g < last_effect:
         return False
     cdef int32_t inc_op, dec_op
     if not shifted:

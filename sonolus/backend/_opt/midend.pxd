@@ -53,7 +53,7 @@ cdef struct ValueUses:
     int32_t position
 
 
-cdef void collect_uses(Func src, vector[ValueUses]& uses) except *
+cdef void collect_uses(Func src, vector[ValueUses]& uses, bint include_roots=*) except *
 
 
 cdef bint _bake_const_index(Func src, int32_t* off, int32_t* iv) noexcept

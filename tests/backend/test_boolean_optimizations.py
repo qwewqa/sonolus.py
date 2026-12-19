@@ -304,9 +304,13 @@ def _branch_only(cfg, monkeypatch):
 
 
 @pytest.mark.parametrize("op", [Op.Equal, Op.NotEqual])
-def test_shared_not_keeps_its_comparison_when_branch_is_peeled(op, monkeypatch):
+@pytest.mark.parametrize("nested", [False, True])
+def test_shared_not_keeps_its_comparison_when_branch_is_peeled(op, nested, monkeypatch):
     predicate = BlockPlace(TempBlock("shared_not", 1), 0)
-    entry = _branch(IRGet(predicate))
+    test = IRGet(predicate)
+    if nested:
+        test = _not(IRPureInstr(Op.Equal, [test, IRConst(0)]))
+    entry = _branch(test)
     entry.statements = [
         IRSet(predicate, _not(IRPureInstr(op, [_read(), IRConst(0)]))),
         _log(IRGet(predicate)),
