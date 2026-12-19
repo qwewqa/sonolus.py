@@ -1,21 +1,13 @@
 # cython: language_level=3
-"""Optimizer driver: level dispatch and the per-callback pipeline.
+"""Run the optimizer for one callback at a time.
 
-Keeps the toolchain-proof helpers (``compiled`` / ``nogil_sum``) that
-``tests/backend/test_opt_toolchain.py`` exercises, and wires the optimization
-pipelines. The authoritative per-level pipeline description lives on ``_pipeline``.
+``compile_mode`` traces callbacks into Context graphs. The Python APIs
+``run_passes`` and ``optimize_and_finalize`` accept CFGs of BasicBlocks.
+``_pipeline`` imports either graph into a native arena and describes
+which passes run at each optimization level.
 
-The thin Python shim ``sonolus/backend/optimize/__init__.py`` (``run_passes`` /
-``optimize_and_finalize`` / ``cfg_to_engine_node``) calls the ``*_cfg`` entry
-points below with a level *name*; ``compile_mode`` traces callbacks into Context
-graphs and marshals those directly into the native arena.
-``allocate=False`` (visualize_cfg) stops after ``lower_from_ssa`` (or after
-``cfg_cleanup`` at minimal), leaving temp places unallocated.
-
-This module also populates the phase registry consulted by ``ir.debug_run``,
-registering the pipeline phases (``cfg_cleanup``, ``ssa``, ``unssa``, ``ifconv``,
-``lower``, ``dominators``) and the allocators (``bump``, ``packing``, ``try_bump``,
-``minimal``). For example, ``debug_run(cfg, phases=["cfg_cleanup", "minimal"])`` runs the -O0 pipeline.
+For individual passes, see the ``register_phase`` calls here and in ``midend.pyx``.
+For example, ``ir.debug_run(cfg, phases=["cfg_cleanup", "minimal"])`` runs the -O0 pipeline.
 """
 
 from libc.stdint cimport int32_t
