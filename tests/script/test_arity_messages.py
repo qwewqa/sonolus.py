@@ -17,6 +17,7 @@ from sonolus.script.archetype import PlayArchetype, entity_memory, imported
 from sonolus.script.array import Array
 from sonolus.script.internal.context import ModeContextState, ProjectContextState, RuntimeChecks
 from sonolus.script.internal.error import CompilationError
+from sonolus.script.internal.meta_fn import meta_fn
 from sonolus.script.internal.native import native_function
 from sonolus.script.record import Record
 from tests.script.conftest import run_and_validate, run_compiled
@@ -135,6 +136,33 @@ def test_a_keyword_a_record_method_does_accept_still_binds():
         return Point(1.0, 2.0).scaled(factor=3.0)
 
     assert run_and_validate(fn) == 9.0
+
+
+def test_duplicate_expanded_keyword_names_the_bound_method():
+    def fn():
+        kwargs = {"factor": 3.0}
+        return Point(1.0, 2.0).scaled(factor=2.0, **kwargs)
+
+    with pytest.raises(
+        CompilationError, match=re.escape("Point.scaled() got multiple values for keyword argument 'factor'")
+    ):
+        run_compiled(fn)
+
+
+def test_bound_method_initializer_runs_before_argument_evaluation(monkeypatch):
+    events = []
+    monkeypatch.setattr(Point.scaled, "_init_", lambda: events.append("method"), raising=False)
+
+    @meta_fn
+    def argument():
+        events.append("argument")
+        return 2.0
+
+    def fn():
+        return Point(1.0, 2.0).scaled(argument())
+
+    assert run_compiled(fn, runtime_checks=RuntimeChecks.NONE) == 6
+    assert events == ["method", "argument"]
 
 
 def test_a_keyword_a_user_function_does_accept_still_binds():

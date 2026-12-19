@@ -15,6 +15,19 @@ _SET_TYPES = frozenset((set, frozenset))
 _CONSTANT_TYPING_ORIGINS = frozenset((Literal, Annotated, UnionType, Final, tuple, type))
 
 
+def validate_callee(value: Any) -> Value | MethodType:
+    # An immediately called bound method needs no ConstantValue class of its own.
+    # Resolve builtin replacements and initialization hooks before tracing the arguments.
+    if (
+        type(value) is MethodType
+        and type(value.__func__) is FunctionType
+        and id(value) not in BUILTIN_IMPLS
+        and not hasattr(value, "_init_")
+    ):
+        return value
+    return validate_value(value)
+
+
 def validate_value[T](value: T) -> Value | T:
     if isinstance(value, Value):
         return value
