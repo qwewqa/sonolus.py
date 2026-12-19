@@ -13,8 +13,7 @@ Three sibling shapes cover the walkers the straight single-use chain misses:
 * deep runtime-constant if-conversion arm: used to price as cost 1 regardless of
   depth and emit an unbounded FLAG_MUST_FOLD tree past the cap (pre-fix: STANDARD
   crash) -- now ``_IfConv``'s depth-bounded walks reject the conversion;
-* ``if_convert`` alone: its ``_is_rtc``/``_arm_cost`` recursion itself used to
-  overflow before any conversion decision.
+* ``if_convert`` alone used to overflow while measuring constant arms.
 
 The cap keeps the deepest emitted tree ~_MAX_FOLD_DEPTH deep -- still past
 CPython's default recursion limit and the ~1 MB Windows main-thread C stack, so
@@ -314,7 +313,6 @@ def test_if_conversion_counts_the_depth_of_a_shared_constant_prefix(direct_case)
 
 
 def test_if_convert_walks_alone_are_depth_bounded():
-    # if_convert's own _is_rtc/_arm_cost recursion used to overflow the C stack at
-    # arm depth ~8000 even before any conversion decision; probe it above that.
+    # Measuring constant arms used to overflow the C stack around depth 8000.
     _cfg, conversions = lower.run_ifconv_counted(_build_rtc_arm_diamond(9000), Mode.PLAY, "updateSequential")
     assert conversions == 0

@@ -1369,13 +1369,14 @@ cdef class Func:
     # -- python-callable API ----------------------------------------------
 
     def verify(self):
-        """Check arena invariants and raise AssertionError on violation.
+        """Check arena invariants, raising AssertionError or ValueError on violation.
 
         Used by debug_run and tests. Python's -O skips these assertions.
         Both forms check structure, with separate rules for SSA dominance
         and non-SSA use within a block.
         """
         cdef int32_t i, b, k, a, astart, nargs, istart, icount, estart, ecount, pid, tv, iv, pi
+        cdef int32_t next_edge = 0
         cdef bint ssa = self.is_ssa
         cdef uint16_t op
         cdef uint8_t kind
@@ -1461,6 +1462,10 @@ cdef class Func:
             estart = self.blocks[b].edge_start
             ecount = self.blocks[b].edge_count
             assert ecount >= 0 and 0 <= estart <= self.n_edges - ecount, f"block {b}: edge slice out of range"
+            # SSA sealing relies on incoming edges being ordered by predecessor.
+            if ecount:
+                assert estart == next_edge, f"block {b}: edges out of source order"
+                next_edge += ecount
             # Edge-shape contract (ir.pxd): the terminator is emitted from a
             # {cond: dst} dict (emit.pyx) keyed the SAME way here -- int(cond) for a
             # cond_is_int case, else the float cond, with None for the default edge.
@@ -1494,6 +1499,7 @@ cdef class Func:
                 assert istart <= pi <= istart + icount - self.blocks[b].phi_count, f"block {b}: invalid phi slice"
                 for i in range(pi, pi + self.blocks[b].phi_count):
                     assert self.instrs[i].op == OPX_PHI, f"block {b}: phi slice not all OPX_PHI"
+        assert next_edge == self.n_edges, "edges outside block slices"
         for pid in range(self.n_places):
             kind = self.places[pid].kind
             if kind == PLACE_TEMP_SCALAR or kind == PLACE_TEMP_ARRAY or kind == PLACE_TEMP_SIZE0:

@@ -567,9 +567,13 @@ def test_loop_header_phi_uses_select_on_back_edge():
         return entry
 
     assert _count_conversions(build) == 1
-    node = cfg_to_engine_node(lower.run_ifconv_full(build()))
-    assert _interp(node, {_IN: [1]}).log == [0, 1, 2, 3]
-    assert _interp(node, {_IN: [0]}).log == [0, 2, 4, 6]
+    for cfg in (
+        lower.run_ifconv_full(build()),
+        ir.debug_run(build(), phases=["ssa", "ifconv", "dce", "unssa", "minimal"]),
+    ):
+        node = cfg_to_engine_node(cfg)
+        assert _interp(node, {_IN: [1]}).log == [0, 1, 2, 3]
+        assert _interp(node, {_IN: [0]}).log == [0, 2, 4, 6]
 
 
 # ---------------------------------------------------------------------------
@@ -721,7 +725,8 @@ def test_random_programs_match_reference(program):
         return build_cfg(program)
 
     ref = _interp(cfg_to_engine_node(run_passes(build(), MINIMAL_PASSES, OptimizerConfig())))
-    conv = _interp(cfg_to_engine_node(lower.run_ifconv_full(build())))
+    phases = ["cfg_cleanup", "ssa", "midend_standard", "ifconv", "lower", "packing"]
+    conv = _interp(cfg_to_engine_node(ir.debug_run(build(), phases=phases)))
     assert _observe(ref) == _observe(conv)
 
 
