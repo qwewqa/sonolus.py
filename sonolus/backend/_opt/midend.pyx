@@ -4565,8 +4565,18 @@ cdef list _licm_operands(Func f, int32_t v):
     return res
 
 
+cdef inline int32_t _licm_block(Func f, dict placed, int32_t v) except -1:
+    # A split preheader dominates exactly the old blocks its header
+    # dominates. A reused predecessor also dominates itself, but its only
+    # edge goes to the child, so it cannot be an ancestor latch or exit.
+    pos = placed.get(v)
+    if pos is None:
+        return f.instrs[v].block
+    return <int32_t>pos[0]
+
+
 cdef bint _licm_speculatable(
-    Func f, Dominators D, LoopForest F, int32_t L, int32_t v, dict inv, list exits, dict memo
+    Func f, Dominators D, LoopForest F, int32_t L, int32_t v, dict inv, list exits, dict memo, dict placed
 ) except -1:
     # True iff v and every in-loop invariant value the hoist closure would take with
     # it may run unconditionally in the preheader: each faulting op among them
@@ -4579,7 +4589,7 @@ cdef bint _licm_speculatable(
     cdef int32_t a, b, u
     cdef bint r = True
     if _licm_can_fault(f, v):
-        b = f.instrs[v].block
+        b = _licm_block(f, placed, v)
         r = len(exits) > 0
         for u in exits:
             if not D.dominates(b, u):
@@ -4591,7 +4601,7 @@ cdef bint _licm_speculatable(
                 continue
             if not <bint>inv.get(a, False):
                 continue
-            if not _licm_speculatable(f, D, F, L, a, inv, exits, memo):
+            if not _licm_speculatable(f, D, F, L, a, inv, exits, memo, placed):
                 r = False
                 break
     memo[v] = r
@@ -4654,32 +4664,23 @@ def _phi_opmap_src(Func f, int32_t vid, list incoming):
     return opmap
 
 
-def _licm_plan_loop(Func f, Dominators D, LoopForest F, int32_t L):
+cdef tuple _licm_plan_loop(Func f, Dominators D, LoopForest F, int32_t L, dict placed):
     cdef int32_t header = F.header[L]
     cdef int32_t entry = f.entry_block
-    cdef int32_t nb = f.n_blocks
-    cdef int32_t e, u, vid, b, a
+    cdef int32_t e, u, vid, b, a, location
     cdef int32_t w, bit, base, istart, icount
     cdef int64_t body_off
     cdef uint64_t word
     if header == entry:
         return None
 
-    # latches: tails of back edges into the header.
+    # Collect latches from incoming edges and exits during the body walk.
     latches = []
-    for e in range(f.n_edges):
-        if f.edges[e].dst == header and D.dominates(header, f.edges[e].src):
-            latches.append(f.edges[e].src)
-    if not latches:
-        return None
-
-    # exiting blocks: loop blocks with an edge leaving the loop; see
-    # _licm_speculatable and the placement-gate note above.
-    exit_set = set()
-    for e in range(f.n_edges):
-        if F.in_loop(L, f.edges[e].src) and not F.in_loop(L, f.edges[e].dst):
-            exit_set.add(f.edges[e].src)
-    exits = sorted(exit_set)
+    for e in range(D.pred_head[header], D.pred_head[header + 1]):
+        u = D.pred_src[e]
+        if D.dominates(header, u):
+            latches.append(u)
+    exits = []
 
     # invariant set: single forward pass over loop-body values (operands of a
     # non-phi value have strictly smaller ids, so one pass suffices; phis are
@@ -4698,6 +4699,10 @@ def _licm_plan_loop(Func f, Dominators D, LoopForest F, int32_t L):
             if not ((word >> bit) & <uint64_t>1):
                 continue
             b = base + bit
+            for e in range(f.blocks[b].edge_start, f.blocks[b].edge_start + f.blocks[b].edge_count):
+                if not F.in_loop(L, f.edges[e].dst):
+                    exits.append(b)
+                    break
             istart = f.blocks[b].instr_start
             icount = f.blocks[b].instr_count
             for vid in range(istart, istart + icount):
@@ -4724,14 +4729,15 @@ def _licm_plan_loop(Func f, Dominators D, LoopForest F, int32_t L):
                     continue
                 if not _licm_hoist_kind(f, vid):
                     continue
+                location = _licm_block(f, placed, vid)
                 guaranteed = True
                 for u in latches:
-                    if not D.dominates(b, u):
+                    if not D.dominates(location, u):
                         guaranteed = False
                         break
                 if not guaranteed:
                     continue
-                if not _licm_speculatable(f, D, F, L, vid, inv, exits, memo_spec):
+                if not _licm_speculatable(f, D, F, L, vid, inv, exits, memo_spec, placed):
                     continue
                 if _licm_eff_cost(f, vid, memo_cost, memo_rtc) < 4:
                     continue
@@ -4759,15 +4765,12 @@ def _licm_plan_loop(Func f, Dominators D, LoopForest F, int32_t L):
     return (L, header, H)
 
 
-def _licm_plan_topology(Func f, LoopForest F, tuple plan):
-    cdef int32_t L = <int32_t>plan[0]
-    cdef int32_t header = <int32_t>plan[1]
+cdef tuple _licm_plan_topology(Func f, LoopForest F, int32_t L, list incoming):
+    cdef int32_t header = F.header[L]
     cdef int32_t e, pred, reuse_pre = -1
     entry_edges = []
     back_edges = []
-    for e in range(f.n_edges):
-        if f.edges[e].dst != header:
-            continue
+    for e in <list>incoming[header]:
         if F.in_loop(L, f.edges[e].src):
             back_edges.append(e)
         else:
@@ -4779,57 +4782,13 @@ def _licm_plan_topology(Func f, LoopForest F, tuple plan):
     return (entry_edges, back_edges, reuse_pre)
 
 
-def _licm_plans_compatible(Func f, LoopForest F, tuple a, tuple b):
-    cdef int32_t La = <int32_t>a[0]
-    cdef int32_t Lb = <int32_t>b[0]
-    cdef int32_t ba, bb, v, operand
-    Ha = <set>a[2]
-    Hb = <set>b[2]
-    # Hoisting from a nested loop can make an enclosing loop profitable, moving it ahead of
-    # another plan on the next iteration. Restrict batches to top-level loops to preserve
-    # that selection order.
-    if F.parent[La] >= 0 or F.parent[Lb] >= 0:
-        return False
-    # Reject nesting and overlapping natural loops.
-    for ba in range(f.n_blocks):
-        if F.in_loop(La, ba) and F.in_loop(Lb, ba):
-            return False
-    ta = _licm_plan_topology(f, F, a)
-    tb = _licm_plan_topology(f, F, b)
-    apre = <int32_t>ta[2]
-    bpre = <int32_t>tb[2]
-    if apre >= 0 and bpre >= 0 and apre == bpre:
-        return False
-    if (apre >= 0 and F.in_loop(Lb, apre)) or (bpre >= 0 and F.in_loop(La, bpre)):
-        return False
-    # A moved value must not feed the other plan's moved closure.
-    for v in Ha:
-        for operand in _licm_operands(f, <int32_t>v):
-            if operand in Hb:
-                return False
-    for v in Hb:
-        for operand in _licm_operands(f, <int32_t>v):
-            if operand in Ha:
-                return False
-    # Entry sources touched by one rewrite must stay outside the other loop.
-    for e_obj in <list>ta[0]:
-        ba = f.edges[<int32_t>e_obj].src
-        if F.in_loop(Lb, ba) or ba == <int32_t>b[1]:
-            return False
-    for e_obj in <list>tb[0]:
-        bb = f.edges[<int32_t>e_obj].src
-        if F.in_loop(La, bb) or bb == <int32_t>a[1]:
-            return False
-    return True
-
-
-def _licm_apply_batch(Func f, LoopForest F, list plans):
+cdef Func _licm_apply_batch(Func f, LoopForest F, list loops, dict placed):
     cdef int32_t nb = f.n_blocks
-    cdef int32_t b, vid, istart, icount, es, ec, e, header
+    cdef int32_t b, vid, istart, icount, es, ec, e, header, L
     cdef list incoming = _incoming_by_block(f)
-    all_hoists = set()
-    for plan in plans:
-        all_hoists.update(<set>plan[2])
+    hoists = {}
+    for vid in sorted(placed, key=placed.__getitem__):
+        hoists.setdefault(placed[vid][0], []).append(("i", vid, None))
 
     pblocks = []
     for b in range(nb):
@@ -4837,7 +4796,7 @@ def _licm_apply_batch(Func f, LoopForest F, list plans):
         istart = f.blocks[b].instr_start
         icount = f.blocks[b].instr_count
         for vid in range(istart, istart + icount):
-            if vid in all_hoists:
+            if vid in placed:
                 continue
             if f.instrs[vid].op == OPX_PHI:
                 items.append(("i", vid, _phi_opmap_src(f, vid, incoming)))
@@ -4851,18 +4810,17 @@ def _licm_apply_batch(Func f, LoopForest F, list plans):
             edges.append([f.edges[e].dst, f.edges[e].cond_kind, f.edges[e].cond, f.edges[e].cond_is_int, e])
         pblocks.append({"items": items, "test": test, "edges": edges})
 
-    # Apply independent edits in the same descending-header order used for
-    # sequential selection. Original edge keys remain valid throughout.
-    for plan in plans:
-        header = <int32_t>plan[1]
-        H = <set>plan[2]
-        topology = _licm_plan_topology(f, F, plan)
+    # Each split redirects only original entry edges of its own header.
+    # Keep the preheader and its phis even if an ancestor took every value.
+    for L in loops:
+        header = F.header[L]
+        topology = _licm_plan_topology(f, F, L, incoming)
         entry_edges = <list>topology[0]
         back_edges = <list>topology[1]
         reuse_pre = <int32_t>topology[2]
         if not entry_edges:
-            continue
-        hoist_items = [("i", v, None) for v in sorted(H)]
+            raise AssertionError("non-entry loop header has no entry edge")
+        hoist_items = hoists.get(header, [])
         if reuse_pre >= 0:
             (<dict>pblocks[reuse_pre])["items"].extend(hoist_items)
             continue
@@ -4912,37 +4870,40 @@ def _licm_pass_once(Func f, int32_t max_plans=2147483647, batch_count=None):
     cdef int32_t L
     if nl == 0:
         return None
-    # inner-first: process loops by header block id descending (an inner header's
-    # RPO id is always greater than its enclosing header's).
-    order = sorted(range(nl), key=lambda li: F.header[li], reverse=True)
-    plans = []
-    for L in order:
-        plan = _licm_plan_loop(f, D, F, <int32_t>L)
+    # Loop ids follow ascending header RPO. In descending order, earlier
+    # plans are disjoint or strictly inside the loop under consideration.
+    # A child's preheader stays in all its ancestors. It changes no original
+    # operand's membership, latch or exit, and new phis are never invariant.
+    # Thus only placement (dominance and instruction order) needs updating.
+    cdef int32_t header, v, j
+    cdef bint restart = False
+    loops = []
+    placed = {}  # value -> (header, 0, rank), before (original block, 1, value)
+    for L in range(nl - 1, -1, -1):
+        plan = _licm_plan_loop(f, D, F, L, placed)
         if plan is None:
             continue
-        topology = _licm_plan_topology(f, F, <tuple>plan)
-        if not <list>topology[0]:
-            continue
-        compatible = True
-        for accepted in plans:
-            if not _licm_plans_compatible(f, F, <tuple>accepted, <tuple>plan):
-                compatible = False
-                break
-        if not compatible:
-            # Preserve sequential selection: an incompatible profitable plan
-            # would be selected immediately after the accepted prefix rebuilds.
-            # Never batch a later plan across it.
+        loops.append(L)
+        header = F.header[L]
+        # A preheader follows any existing predecessor values and immediately
+        # precedes the header. Preserve this order on a second move outward.
+        items = sorted(plan[2], key=lambda x: placed.get(x, (f.instrs[<int32_t>x].block, 1, x)))
+        for j, v in enumerate(items):
+            placed[v] = (header, 0, j)
+            # A faulting operand moved out of a descendant no longer needs
+            # to dominate its exits. Revisit that loop before its ancestors
+            # can take a newly speculatable consumer.
+            if F.innermost[f.instrs[v].block] != L and _licm_can_fault(f, v):
+                restart = True
+        if restart or len(loops) >= max_plans:
             break
-        plans.append(plan)
-        if len(plans) >= max_plans:
-            break
-    if not plans:
+    if not loops:
         if batch_count is not None:
             batch_count[0] = 0
         return None
     if batch_count is not None:
-        batch_count[0] = len(plans)
-    return _licm_apply_batch(f, F, plans)
+        batch_count[0] = len(loops)
+    return _licm_apply_batch(f, F, loops, placed)
 
 
 def _run_licm(Func f):
