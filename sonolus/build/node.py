@@ -1,10 +1,7 @@
 from typing import TypedDict
 
-from sonolus.backend.node import EngineNode, FunctionNode
+from sonolus.backend.node import EngineNode
 from sonolus.backend.ops import Op
-
-# Cache emitted names because Op.value routes every access through the enum descriptor.
-_OP_VALUE = {op: op.value for op in Op}
 
 
 class ValueOutputNode(TypedDict):
@@ -18,27 +15,16 @@ class FunctionOutputNode(TypedDict):
 
 class OutputNodeGenerator:
     nodes: list[ValueOutputNode | FunctionOutputNode]
-    indexes: dict[EngineNode, int]
+    indexes: dict[int | float | tuple[Op | int, ...], int]
 
     def __init__(self):
         self.nodes = []
         self.indexes = {}
 
-    def add(self, node: EngineNode):
-        existing = self.indexes.get(node)
-        if existing is not None:
-            return existing
+    def add(self, node: EngineNode) -> int:
+        from sonolus.backend._opt.emit import add_output_node
 
-        if type(node) is FunctionNode:
-            arg_indexes = [self.add(arg) for arg in node.args]
-            index = len(self.nodes)
-            self.nodes.append({"func": _OP_VALUE[node.func], "args": arg_indexes})
-            self.indexes[node] = index
-            return index
-        index = len(self.nodes)
-        self.nodes.append({"value": node})
-        self.indexes[node] = index
-        return index
+        return add_output_node(node, self.nodes, self.indexes)
 
     def get(self):
         return self.nodes
