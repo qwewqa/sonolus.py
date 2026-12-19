@@ -9,9 +9,11 @@ documented struct/gzip formulas, never by calling the function under test a seco
 import gzip
 import json
 import struct
+import weakref
 
 import pytest
 
+from sonolus.backend.mode import Mode
 from sonolus.build import engine as engine_module
 from sonolus.build.engine import (
     build_buckets,
@@ -302,6 +304,32 @@ def test_build_tutorial_mode_wrapper_keys_uses_instruction_not_buckets(monkeypat
     )
 
     assert result.keys() == {"compiled", "skin", "effect", "particle", "instruction"}
+
+
+def test_package_engine_releases_each_node_table_and_keeps_rom_order(monkeypatch):
+    class Nodes(list):  # ruff: ignore[subclass-builtin] - needs both weak references and native JSON array encoding
+        pass
+
+    tables = []
+    modes = []
+
+    def compile_mode(*, mode, project_state, **kwargs):
+        assert all(ref() is None for ref in tables)
+        modes.append(mode)
+        address = project_state.rom[len(modes),].index
+        nodes = Nodes([{"value": address}])
+        tables.append(weakref.ref(nodes))
+        return {"nodes": nodes}
+
+    monkeypatch.setattr(engine_module, "compile_mode", compile_mode)
+    package = package_engine(EngineData())
+
+    assert modes == [Mode.PLAY, Mode.WATCH, Mode.PREVIEW, Mode.TUTORIAL]
+    rom = gzip.decompress(package.rom)
+    for i, mode in enumerate(modes, start=1):
+        data = unpackage_data(getattr(package, f"{mode.name.lower()}_data"))
+        address = data["nodes"][0]["value"]
+        assert struct.unpack_from("<f", rom, 4 * address) == (i,)
 
 
 def test_packaged_tutorial_payload_has_no_archetypes_section():

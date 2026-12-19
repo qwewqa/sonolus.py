@@ -75,62 +75,69 @@ def package_engine(
     preview_mode = engine.preview if config.build_preview else empty_preview_mode()
     tutorial_mode = engine.tutorial if config.build_tutorial else empty_tutorial_mode()
 
-    # Modes are built sequentially. The frontend tracing of every callback -- across
-    # all four modes -- runs in one fixed order, which keeps the engine-wide,
-    # first-touch-ordered shared state deterministic (project_state.rom and
-    # const/debug-string maps are shared across modes).
-    play_data = build_play_mode(
-        archetypes=play_mode.archetypes,
-        entity_memory_length=play_mode.entity_memory_length,
-        entity_data_length=play_mode.entity_data_length,
-        entity_shared_memory_length=play_mode.entity_shared_memory_length,
-        skin=play_mode.skin,
-        effects=play_mode.effects,
-        particles=play_mode.particles,
-        buckets=play_mode.buckets,
-        project_state=project_state,
-        config=config,
+    # Trace modes in order because the first use of a ROM value, constant or debug
+    # string assigns its index across the entire engine. Compress each completed
+    # mode so its node table can be released before building the next one.
+    play_data = package_data(
+        build_play_mode(
+            archetypes=play_mode.archetypes,
+            entity_memory_length=play_mode.entity_memory_length,
+            entity_data_length=play_mode.entity_data_length,
+            entity_shared_memory_length=play_mode.entity_shared_memory_length,
+            skin=play_mode.skin,
+            effects=play_mode.effects,
+            particles=play_mode.particles,
+            buckets=play_mode.buckets,
+            project_state=project_state,
+            config=config,
+        )
     )
-    watch_data = build_watch_mode(
-        archetypes=watch_mode.archetypes,
-        entity_memory_length=watch_mode.entity_memory_length,
-        entity_data_length=watch_mode.entity_data_length,
-        entity_shared_memory_length=watch_mode.entity_shared_memory_length,
-        skin=watch_mode.skin,
-        effects=watch_mode.effects,
-        particles=watch_mode.particles,
-        buckets=watch_mode.buckets,
-        project_state=project_state,
-        update_spawn=watch_mode.update_spawn,
-        config=config,
+    watch_data = package_data(
+        build_watch_mode(
+            archetypes=watch_mode.archetypes,
+            entity_memory_length=watch_mode.entity_memory_length,
+            entity_data_length=watch_mode.entity_data_length,
+            entity_shared_memory_length=watch_mode.entity_shared_memory_length,
+            skin=watch_mode.skin,
+            effects=watch_mode.effects,
+            particles=watch_mode.particles,
+            buckets=watch_mode.buckets,
+            project_state=project_state,
+            update_spawn=watch_mode.update_spawn,
+            config=config,
+        )
     )
-    preview_data = build_preview_mode(
-        archetypes=preview_mode.archetypes,
-        entity_data_length=preview_mode.entity_data_length,
-        entity_shared_memory_length=preview_mode.entity_shared_memory_length,
-        skin=preview_mode.skin,
-        project_state=project_state,
-        config=config,
+    preview_data = package_data(
+        build_preview_mode(
+            archetypes=preview_mode.archetypes,
+            entity_data_length=preview_mode.entity_data_length,
+            entity_shared_memory_length=preview_mode.entity_shared_memory_length,
+            skin=preview_mode.skin,
+            project_state=project_state,
+            config=config,
+        )
     )
-    tutorial_data = build_tutorial_mode(
-        skin=tutorial_mode.skin,
-        effects=tutorial_mode.effects,
-        particles=tutorial_mode.particles,
-        instructions=tutorial_mode.instructions,
-        instruction_icons=tutorial_mode.instruction_icons,
-        preprocess=tutorial_mode.preprocess,
-        navigate=tutorial_mode.navigate,
-        update=tutorial_mode.update,
-        project_state=project_state,
-        config=config,
+    tutorial_data = package_data(
+        build_tutorial_mode(
+            skin=tutorial_mode.skin,
+            effects=tutorial_mode.effects,
+            particles=tutorial_mode.particles,
+            instructions=tutorial_mode.instructions,
+            instruction_icons=tutorial_mode.instruction_icons,
+            preprocess=tutorial_mode.preprocess,
+            navigate=tutorial_mode.navigate,
+            update=tutorial_mode.update,
+            project_state=project_state,
+            config=config,
+        )
     )
 
     return PackagedEngine(
         configuration=package_data(configuration),
-        play_data=package_data(play_data),
-        watch_data=package_data(watch_data),
-        preview_data=package_data(preview_data),
-        tutorial_data=package_data(tutorial_data),
+        play_data=play_data,
+        watch_data=watch_data,
+        preview_data=preview_data,
+        tutorial_data=tutorial_data,
         rom=package_rom(project_state.rom),
     )
 
