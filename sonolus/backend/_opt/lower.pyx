@@ -270,17 +270,86 @@ cdef bint _bump_fits(Func func):
 
 
 # --------------------------------------------------------------------------
-# Interference-based first-fit packing.
+# Interference and first-fit packing.
 # --------------------------------------------------------------------------
+
+cdef void _build_interference(Func func, Liveness L, uint64_t* mask, uint64_t* adj, bint coalesce) except *:
+    """Add a clique for each store's live-out set, restricted to the temps in mask."""
+    cdef int32_t nw = L.n_words
+    cdef vector[uint64_t] current = vector[uint64_t](nw)
+    cdef vector[uint64_t] previous = vector[uint64_t](nw, 0)
+    cdef vector[int32_t] active, changed
+    cdef int32_t i, t, w, rs, pid, target
+    cdef size_t j, k
+    cdef uint64_t* live
+    cdef uint64_t* row
+    cdef uint64_t word
+    active.reserve(nw)
+    changed.reserve(nw)
+    for i in range(func.n_instrs):
+        if func.instrs[i].op != OPX_SET:
+            continue
+        rs = L.root_slot[i]
+        if rs < 0:
+            continue
+        live = &L.root_live[<int64_t>rs * nw]
+        for w in range(nw):
+            current[w] = live[w] & mask[w]
+
+        if coalesce:
+            pid = func.instrs[i].aux
+            target = func.places[pid].block_ref
+            if (func.places[pid].kind == PLACE_TEMP_SCALAR and bs_get(mask, target)
+                    and not bs_get(current.data(), target)):
+                # Coalescing can turn a dead write into a live clobber, e.g.
+                # when loop phis share an UNDEF source. The target conflicts
+                # with live temps and with parallel-copy siblings live at
+                # block exit, even if their writes come later. Only the
+                # target needs the extra edges to those later definitions.
+                bs_set(current.data(), target)
+                row = &adj[target * nw]
+                live = &L.live_out[<int64_t>func.instrs[i].block * nw]
+                for w in range(nw):
+                    word = live[w] & mask[w]
+                    row[w] |= word
+                    while word:
+                        t = (w << 6) + _sonolus_ctz64(word)
+                        word &= word - 1
+                        bs_set(&adj[t * nw], target)
+
+        # Every pair in the previous clique already interferes, even
+        # across a block boundary. Only edges incident to a new member
+        # can be missing. Skip empty words in both sets.
+        active.clear()
+        changed.clear()
+        for w in range(nw):
+            if current[w]:
+                active.push_back(w)
+                if current[w] & ~previous[w]:
+                    changed.push_back(w)
+        if changed.empty():
+            continue
+        for j in range(active.size()):
+            w = active[j]
+            word = current[w]
+            while word:
+                t = (w << 6) + _sonolus_ctz64(word)
+                word &= word - 1
+                row = &adj[t * nw]
+                if bs_get(previous.data(), t):
+                    for k in range(changed.size()):
+                        row[changed[k]] |= current[changed[k]]
+                else:
+                    for k in range(active.size()):
+                        row[active[k]] |= current[active[k]]
+        previous.swap(current)
+
 
 cdef void _pack(Func func, Liveness L, int32_t* temp_offset, bint prefer_copy=False) except *:
     cdef int32_t n_temps = func.n_temps
     cdef int32_t nw = L.n_words
-    cdef int32_t ni = func.n_instrs
-    cdef Instr* instrs = func.instrs
-    cdef int32_t i, t, u, w, rs, size, offset, us, ue
+    cdef int32_t t, u, w, size, offset, us, ue
     cdef int32_t k, p, hi, run, ndeg
-    cdef uint64_t* rl
     cdef uint64_t* rowp
     cdef uint64_t word
 
@@ -297,40 +366,20 @@ cdef void _pack(Func func, Liveness L, int32_t* temp_offset, bint prefer_copy=Fa
     cdef uint64_t* nonzero = <uint64_t*>calloc(<size_t>(nw if nw > 0 else 1), sizeof(uint64_t))
     cdef uint64_t* adj = <uint64_t*>calloc(
         (<size_t>n_temps * <size_t>nw) if nw > 0 else 1, sizeof(uint64_t))
-    cdef uint64_t* work = <uint64_t*>calloc(<size_t>(nw if nw > 0 else 1), sizeof(uint64_t))
     # Scratch for the first-fit slot sweep: an occupancy byte-map over the temp
     # block plus a placed-neighbor interval buffer (at most n_temps neighbors).
     cdef uint8_t* cover = <uint8_t*>calloc(<size_t>TEMP_SIZE, sizeof(uint8_t))
     cdef int32_t* nb_us = <int32_t*>malloc(<size_t>n_temps * sizeof(int32_t))
     cdef int32_t* nb_ue = <int32_t*>malloc(<size_t>n_temps * sizeof(int32_t))
-    if nonzero == NULL or adj == NULL or work == NULL or cover == NULL or nb_us == NULL or nb_ue == NULL:
-        free(nonzero); free(adj); free(work); free(cover); free(nb_us); free(nb_ue)
+    if nonzero == NULL or adj == NULL or cover == NULL or nb_us == NULL or nb_ue == NULL:
+        free(nonzero); free(adj); free(cover); free(nb_us); free(nb_ue)
         raise MemoryError()
     try:
         for t in range(n_temps):
             if func.temps[t].size > 0:
                 bs_set(nonzero, t)
 
-        # Build interference: for each OPX_SET statement, all size>0 temps in its
-        # live-out set mutually interfere (def-point interference graph).
-        for i in range(ni):
-            if instrs[i].op != OPX_SET:
-                continue
-            rs = L.root_slot[i]
-            if rs < 0:
-                continue
-            rl = &L.root_live[<int64_t>rs * nw]
-            for w in range(nw):
-                work[w] = rl[w] & nonzero[w]
-            # Statement live sets are often sparse, so visit only their set bits.
-            for w in range(nw):
-                word = work[w]
-                while word != 0:
-                    t = (w << 6) + _sonolus_ctz64(word)
-                    word &= word - 1
-                    rowp = &adj[t * nw]
-                    for k in range(nw):
-                        rowp[k] |= work[k]
+        _build_interference(func, L, nonzero, adj, False)
 
         order = sorted(
             (t for t in range(n_temps) if func.temps[t].size > 0),
@@ -389,7 +438,6 @@ cdef void _pack(Func func, Liveness L, int32_t* temp_offset, bint prefer_copy=Fa
     finally:
         free(nonzero)
         free(adj)
-        free(work)
         free(cover)
         free(nb_us)
         free(nb_ue)
@@ -2695,135 +2743,61 @@ cdef void _coalesce(Func func) except *:
     if <int64_t>n_temps * <int64_t>nw > _INTERF_MATRIX_CAP:
         raise ValueError("Temporary interference graph too large")
 
-    cdef uint64_t* scalar_mask = <uint64_t*>calloc(<size_t>(nw if nw > 0 else 1), sizeof(uint64_t))
-    cdef uint64_t* adj = <uint64_t*>calloc(
-        (<size_t>n_temps * <size_t>nw) if nw > 0 else 1, sizeof(uint64_t))
-    cdef uint64_t* work = <uint64_t*>calloc(<size_t>(nw if nw > 0 else 1), sizeof(uint64_t))
-    if scalar_mask == NULL or adj == NULL or work == NULL:
-        free(scalar_mask); free(adj); free(work)
+    cdef int32_t i, t, s, rs, pid, vid, spid
+    cdef vector[uint64_t] endpoints = vector[uint64_t](nw, 0)
+    cdef uint64_t* adj
+
+    # Copy pairs: SET(scalar t) = GET(scalar s), with t live-out.
+    copy_pairs = set()
+    for i in range(ni):
+        if instrs[i].op != OPX_SET or not (instrs[i].flags & FLAG_STMT_ROOT):
+            continue
+        pid = instrs[i].aux
+        if places[pid].kind != PLACE_TEMP_SCALAR:
+            continue
+        t = places[pid].block_ref
+        vid = <int32_t>args[instrs[i].arg_start]
+        if instrs[vid].op != OPX_GET:
+            continue
+        spid = instrs[vid].aux
+        if places[spid].kind != PLACE_TEMP_SCALAR:
+            continue
+        s = places[spid].block_ref
+        if s == t:
+            continue
+        rs = L.root_slot[i]
+        if not bs_get(&L.root_live[<int64_t>rs * nw], t):
+            continue
+        bs_set(endpoints.data(), t)
+        bs_set(endpoints.data(), s)
+        copy_pairs.add((t, s) if t < s else (s, t))
+
+    if not copy_pairs:
+        return
+
+    adj = <uint64_t*>calloc(<size_t>n_temps * nw, sizeof(uint64_t))
+    if adj == NULL:
         raise MemoryError()
-
-    cdef int32_t i, t, w, kk, rs, pid, vid, spid, s, dsc, dead_target
-    cdef uint64_t* rl
-    cdef uint64_t* blo
-    cdef uint64_t* rowp
-    cdef uint64_t word
-
     try:
-        for t in range(n_temps):
-            if func.temps[t].size == 1:
-                bs_set(scalar_mask, t)
-
-        # Interference: at each OPX_SET's live-out, all scalar temps mutually
-        # interfere (the standard def-point interference graph). Extended to
-        # close a coalescing-safety hole around DEAD scalar stores.
-        #
-        # A store ``X <- v`` whose target X is not itself live-out (X's value is
-        # never read -- e.g. a dead loop-carried temp) records no interference
-        # for X under the plain live-out rule, so X looks non-interfering with
-        # everything. Coalescing may then merge X into a live temp via a copy
-        # ``X <- Y`` (or ``Y <- X``); that revives X's "dead" store as a live
-        # clobber of the shared slot. This is the shared-UNDEF hazard: two loop
-        # phis both fed by the single UNDEF slot get a chained copy from the
-        # parallel-copy sequentializer, and if one phi is a dead loop-carried
-        # temp the missing interference edge let coalescing fuse two independent
-        # variables into one slot.
-        #
-        # Fix: a dead-store target X interferes with every temp whose value must
-        # survive X's block -- root_live(X) (temps live across the store) plus
-        # the block's live-out (parallel-copy siblings that are only momentarily
-        # "dead" between sequentialized writes and would otherwise escape the
-        # per-statement live-out). Adding edges is always allocation-safe; it
-        # only blocks the unsound merge. Live stores are unaffected (X is already
-        # in root_live). Dead stores themselves are removed later by
-        # _dead_store_elim, so this never wastes a live slot.
-        for i in range(ni):
-            if instrs[i].op != OPX_SET:
-                continue
-            if not (instrs[i].flags & FLAG_STMT_ROOT):
-                continue
-            rs = L.root_slot[i]
-            if rs < 0:
-                continue
-            rl = &L.root_live[<int64_t>rs * nw]
-            for w in range(nw):
-                work[w] = rl[w] & scalar_mask[w]
-            pid = instrs[i].aux
-            dead_target = -1
-            if places[pid].kind == PLACE_TEMP_SCALAR:
-                dsc = places[pid].block_ref
-                if not bs_get(work, dsc):
-                    dead_target = dsc
-                bs_set(work, dsc)
-            # Statement live sets are often sparse, so visit only their set bits.
-            for w in range(nw):
-                word = work[w]
-                while word != 0:
-                    t = (w << 6) + _sonolus_ctz64(word)
-                    word &= word - 1
-                    rowp = &adj[t * nw]
-                    for kk in range(nw):
-                        rowp[kk] |= work[kk]
-
-            if dead_target >= 0:
-                # Block-live-out includes later definitions. Only the dead target
-                # needs additional interference with those future values.
-                blo = &L.live_out[<int64_t>instrs[i].block * nw]
-                rowp = &adj[dead_target * nw]
-                for w in range(nw):
-                    word = blo[w] & scalar_mask[w]
-                    rowp[w] |= word
-                    while word != 0:
-                        t = (w << 6) + _sonolus_ctz64(word)
-                        word &= word - 1
-                        bs_set(&adj[t * nw], dead_target)
-
-        # Copy pairs: SET(scalar t) = GET(scalar s), with t live-out.
-        copy_pairs = set()
-        for i in range(ni):
-            if instrs[i].op != OPX_SET or not (instrs[i].flags & FLAG_STMT_ROOT):
-                continue
-            pid = instrs[i].aux
-            if places[pid].kind != PLACE_TEMP_SCALAR:
-                continue
-            t = places[pid].block_ref
-            vid = <int32_t>args[instrs[i].arg_start]
-            if instrs[vid].op != OPX_GET:
-                continue
-            spid = instrs[vid].aux
-            if places[spid].kind != PLACE_TEMP_SCALAR:
-                continue
-            s = places[spid].block_ref
-            if s == t:
-                continue
-            rs = L.root_slot[i]
-            if not bs_get(&L.root_live[<int64_t>rs * nw], t):
-                continue
-            copy_pairs.add((t, s) if t < s else (s, t))
-
-        if not copy_pairs:
-            return
-
+        _build_interference(func, L, endpoints.data(), adj, True)
         _merge_copies(func, copy_pairs, adj, nw)
-
-        # Delete self-copies exposed by coalescing (SET(t) = GET(t)).
-        for i in range(ni):
-            if instrs[i].op != OPX_SET or not (instrs[i].flags & FLAG_STMT_ROOT):
-                continue
-            pid = instrs[i].aux
-            if places[pid].kind != PLACE_TEMP_SCALAR:
-                continue
-            vid = <int32_t>args[instrs[i].arg_start]
-            if instrs[vid].op != OPX_GET:
-                continue
-            spid = instrs[vid].aux
-            if (places[spid].kind == PLACE_TEMP_SCALAR
-                    and places[spid].block_ref == places[pid].block_ref):
-                instrs[i].flags &= <uint8_t>(~FLAG_STMT_ROOT)
     finally:
-        free(scalar_mask)
         free(adj)
-        free(work)
+
+    # Delete self-copies exposed by coalescing (SET(t) = GET(t)).
+    for i in range(ni):
+        if instrs[i].op != OPX_SET or not (instrs[i].flags & FLAG_STMT_ROOT):
+            continue
+        pid = instrs[i].aux
+        if places[pid].kind != PLACE_TEMP_SCALAR:
+            continue
+        vid = <int32_t>args[instrs[i].arg_start]
+        if instrs[vid].op != OPX_GET:
+            continue
+        spid = instrs[vid].aux
+        if (places[spid].kind == PLACE_TEMP_SCALAR
+                and places[spid].block_ref == places[pid].block_ref):
+            instrs[i].flags &= <uint8_t>(~FLAG_STMT_ROOT)
 
 
 # --------------------------------------------------------------------------
