@@ -320,6 +320,30 @@ def test_runtime_constant_arm_huge_but_effective_cost_1():
 # ---------------------------------------------------------------------------
 
 
+def test_entry_with_one_back_edge_is_not_an_arm():
+    def build():
+        entry = BasicBlock(statements=[IRSet(_sc("r"), IRConst(7))])
+        join = BasicBlock(
+            statements=[IRInstr(Op.DebugLog, [_rd("r")]), IRSet(BlockPlace(_OUT0, 0), _rd("r"))],
+            test=_in(0),
+        )
+        head = BasicBlock(
+            statements=[IRSet(_sc("r"), IRConst(8)), IRSet(BlockPlace(_IN, 0), IRConst(0))],
+            test=_in(1),
+        )
+        entry.connect_to(join, None)
+        join.connect_to(head, None)
+        join.connect_to(BasicBlock(), 0)
+        head.connect_to(join, 0)
+        head.connect_to(entry, None)
+        return entry
+
+    assert _count_conversions(build) == 0
+    node = cfg_to_engine_node(lower.run_ifconv_full(build()))
+    assert _interp(node, {_IN: [1, 0]}).log == [7, 8]
+    assert _interp(node, {_IN: [1, 1]}).log == [7, 7]
+
+
 def test_arm_with_memory_read_does_not_convert():
     # A writable-block read in the arm is an OPX_GET -> illegal (would speculate a load).
     assert _count_conversions(lambda: _two_use_join(_in(5), IRConst(0))) == 0

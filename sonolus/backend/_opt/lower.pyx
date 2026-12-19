@@ -3153,7 +3153,8 @@ cdef class _IfConv:
         # ``s`` is a valid arm block of head ``p`` reached via the single edge e_ps.
         cdef Func src = self.src
         cdef int32_t i, op, istart, icount
-        if s == p:
+        # Entry also has an implicit incoming edge from outside the callback.
+        if s == p or s == src.entry_block:
             return False
         inc = <list>self.incoming[s]
         if len(inc) != 1 or <int32_t>inc[0] != e_ps:
