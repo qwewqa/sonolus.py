@@ -70,8 +70,8 @@ pytest's assertion rewriting does not reshape the AST the visitor is meant to se
 
 `tests/regressions/test_project.py` compiles every callback of every `pydori` archetype in every mode, at the fast
 and standard levels, in dev and non-dev, and compares the CFG text and the emitted node tree against files in
-`tests/regressions/data/` through `compare_with_reference`. That is around 1500 files. Minimal is excluded because
-some callbacks run out of temporary memory there.
+`tests/regressions/data/` through `compare_with_reference`. That is around 1500 files. The full build smoke test
+also covers minimal, which has no per-callback goldens.
 
 `compare_with_reference` asserts when the file exists and **writes it when it does not**. So the regeneration
 recipe is:

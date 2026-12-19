@@ -9,7 +9,7 @@ Two layers live here:
   See ``_Lower`` below for the full contract.
 * ``allocate_func`` -- rewrites every temp place (size-1 scalar, size>1
   array, size-0 placeholder) to a ``BlockPlace(10000, ...)`` real-block place,
-  with three strategies:
+  using the selected strategy.
 
   * ``bump``     -- no liveness; sequential assignment in temp-id order.
   * ``packing``  -- first-fit packing in ``(-size, temp id)`` order using
@@ -19,6 +19,8 @@ Two layers live here:
                     Includes dead-store elimination.
   * ``try_bump`` -- bump if it fits the 4096-slot cap, else first-fit packing
                     and dead-store elimination, without copy preferences.
+  * ``minimal`` also tries bump first. When packing is needed, it keeps
+    all stores and skips copy preferences.
 
 Dead-store elimination: a store is dead iff its temp target is not live-out, or
 it is a self-copy; a dead store with a side-effecting value is replaced by the
@@ -365,7 +367,13 @@ cdef void _build_interference(Func func, Liveness L, uint64_t* mask, BitRows adj
                             t = (w << 6) + _sonolus_ctz64(word)
                             word &= word - 1
                             add_bit(adj, t, target)
-            elif current.count > TEMP_SIZE // 64:
+            elif L.preserve_stores:
+                # Even a dead store writes its slot. Keep it disjoint from all
+                # values that survive the write, including partially read arrays.
+                pid = func.instrs[i].aux
+                if func.places[pid].kind in (PLACE_TEMP_SCALAR, PLACE_TEMP_ARRAY):
+                    live_add(current, func.places[pid].block_ref)
+            if not coalesce and current.count > TEMP_SIZE // 64:
                 _check_clique_size(current)
 
             if _add_clique(adj, current, previous, changed):
@@ -870,18 +878,12 @@ cdef void allocate_func(Func func, int32_t strategy) except *:
         temp_offset[t] = -2  # unallocated sentinel
     cdef Liveness L
     try:
-        if strategy == ALLOC_BUMP:
+        if strategy == ALLOC_BUMP or (strategy in (ALLOC_TRY_BUMP, ALLOC_MINIMAL) and _bump_fits(func)):
             _bump(func, temp_offset)
-        elif strategy == ALLOC_PACKING:
-            L = compute_liveness(func, False)
-            _pack(func, L, temp_offset, True)
-            _dead_store_elim(func, L)
-        elif strategy == ALLOC_TRY_BUMP:
-            if _bump_fits(func):
-                _bump(func, temp_offset)
-            else:
-                L = compute_liveness(func, False)
-                _pack(func, L, temp_offset)
+        elif strategy in (ALLOC_PACKING, ALLOC_TRY_BUMP, ALLOC_MINIMAL):
+            L = compute_liveness(func, False, strategy == ALLOC_MINIMAL)
+            _pack(func, L, temp_offset, strategy == ALLOC_PACKING)
+            if strategy != ALLOC_MINIMAL:
                 _dead_store_elim(func, L)
         else:
             raise ValueError(f"Unknown allocation strategy code {strategy}")
@@ -1729,7 +1731,9 @@ cdef int32_t _strategy_code(object strategy) except -1:
         return ALLOC_PACKING
     if strategy == "try_bump":
         return ALLOC_TRY_BUMP
-    raise ValueError(f"Unknown allocation strategy {strategy!r} (expected 'bump', 'packing', or 'try_bump')")
+    if strategy == "minimal":
+        return ALLOC_MINIMAL
+    raise ValueError(f"Unknown allocation strategy {strategy!r} (expected 'bump', 'packing', 'try_bump', or 'minimal')")
 
 
 # --------------------------------------------------------------------------
@@ -1761,7 +1765,7 @@ def allocate_arena(entry, mode=None, callback=None, strategy="packing"):
 def run_allocate(entry, mode=None, callback=None, strategy="packing"):
     """Marshal, allocate temps, and export back to a Python ``BasicBlock`` CFG.
 
-    ``strategy`` is one of ``"bump"``, ``"packing"`` (default), ``"try_bump"``.
+    ``strategy`` is one of ``"bump"``, ``"packing"`` (default), ``"try_bump"``, or ``"minimal"``.
     """
     return to_basic_blocks(allocate_arena(entry, mode, callback, strategy))
 
@@ -3654,8 +3658,7 @@ def run_lower(entry, mode=None, callback=None, strategy="packing", midend=False)
     allocate -> export.
 
     The ``midend`` flag optionally runs one SCCP/GVN/DCE mid-end round before
-    lowering (skipped when False -- lowering does not depend on it). ``strategy``
-    is the allocator ("packing"/"bump"/"try_bump").
+    lowering (skipped when False). ``strategy`` selects the allocator as in ``run_allocate``.
     """
     cdef Func func = cfg_cleanup(<Func>marshal_in(entry, mode, callback), False)
     cdef Func ssa = build_ssa(func)

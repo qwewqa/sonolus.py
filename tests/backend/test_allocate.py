@@ -1,9 +1,9 @@
 """Temp-memory allocation tests for the arena optimizer core.
 
-Covers the three strategies (``bump`` / ``packing`` / ``try_bump``), the
+Covers ``bump``, ``packing``, ``try_bump``, and ``minimal`` allocation, the
 true-first-fit gap packer, array contiguity, size-0 sentinels, the 4096-slot
-cap, determinism, dead-store elimination, a semantic differential across the
-three strategies (emit + ``Interpreter``) on hand-built interpretable CFGs, and
+cap, determinism, dead-store elimination, a semantic differential across
+the strategies (emit + ``Interpreter``) on hand-built interpretable CFGs, and
 a pydori corpus check that packing ``verify()``s green and stays within the cap.
 """
 
@@ -15,11 +15,12 @@ from sonolus.backend._opt import ir, lower  # ruff: ignore[import-private-name]
 from sonolus.backend.interpret import Interpreter
 from sonolus.backend.ir import IRConst, IRGet, IRInstr, IRPureInstr, IRSet
 from sonolus.backend.ops import Op
-from sonolus.backend.optimize import cfg_to_engine_node
+from sonolus.backend.optimize import MINIMAL_PASSES, cfg_to_engine_node, run_passes
 from sonolus.backend.optimize.flow import BasicBlock, cfg_to_text, traverse_cfg_reverse_postorder
 from sonolus.backend.place import BlockPlace, TempBlock
 
 TEMP_BLOCK = 10000
+STRATEGIES = ("bump", "packing", "try_bump", "minimal")
 
 
 def _sc(name):
@@ -152,6 +153,81 @@ def test_packing_rejects_too_many_simultaneously_live_scalars():
     )
     with pytest.raises(ValueError, match="Temporary memory limit exceeded"):
         lower.run_allocate(entry, strategy="packing")
+    with pytest.raises(ValueError, match="Temporary memory limit exceeded"):
+        run_passes(entry, MINIMAL_PASSES)
+
+
+def test_minimal_reuses_slots_without_dropping_stores_or_nested_effects():
+    # The final write needs the whole block after the earlier values have died.
+    x, y, dead = _sc("x"), _sc("y"), _sc("dead")
+    entry = BasicBlock(
+        statements=[
+            IRSet(x, IRConst(42)),
+            IRSet(y, IRConst(73)),
+            IRSet(dead, IRConst(99)),
+            IRSet(x, IRGet(x)),
+            IRSet(dead, IRPureInstr(Op.Add, [IRConst(1), IRInstr(Op.DebugLog, [IRGet(y)])])),
+            IRInstr(Op.DebugLog, [IRGet(x)]),
+            IRSet(TempBlock("last", 4096)[4095], IRConst(1)),
+        ]
+    )
+    with pytest.raises(ValueError, match="Temporary memory limit exceeded"):
+        lower.run_allocate(entry, strategy="bump")
+    cfg = run_passes(entry, MINIMAL_PASSES)
+    assert stmt_count(cfg) == len(entry.statements)
+    assert slot_count(cfg) == 4096
+    assert _interpret(cfg)[1] == [73, 42]
+    assert cfg_to_text(ir.debug_run(entry, phases=["cfg_cleanup", "minimal"])) == cfg_to_text(cfg)
+    assert cfg_to_text(lower.run_allocate(entry, strategy="minimal")) == cfg_to_text(cfg)
+
+
+def test_minimal_packing_protects_unwritten_array_elements():
+    # Writing b[0] must not let b[1] inherit the dead a[1].
+    a, b = TempBlock("a", 2), TempBlock("b", 2)
+    entry = BasicBlock(
+        statements=[
+            IRSet(a[1], IRConst(9)),
+            IRInstr(Op.DebugLog, [IRGet(a[1])]),
+            IRSet(b[0], IRConst(7)),
+            IRInstr(Op.DebugLog, [IRGet(b[1])]),
+            IRSet(TempBlock("last", 4096)[0], IRConst(1)),
+        ]
+    )
+    cfg = run_passes(entry, MINIMAL_PASSES)
+    assert _interpret(cfg)[1] == [9, -1]
+
+
+def test_minimal_packing_protects_an_unwritten_scalar_across_a_join():
+    x = _sc("x")
+    entry = BasicBlock(test=IRGet(BlockPlace(500, 0, 0)))
+    left = BasicBlock(statements=[IRSet(x, IRConst(3))])
+    right = BasicBlock(statements=[IRSet(_sc("dead"), IRConst(4))])
+    join = BasicBlock(
+        statements=[
+            IRInstr(Op.DebugLog, [IRGet(x)]),
+            IRSet(TempBlock("last", 4096)[0], IRConst(1)),
+        ]
+    )
+    entry.connect_to(left, 0)
+    entry.connect_to(right, None)
+    left.connect_to(join, None)
+    right.connect_to(join, None)
+
+    cfg = run_passes(entry, MINIMAL_PASSES)
+    assert _interpret(cfg, {500: [0]})[1] == [3]
+    assert _interpret(cfg, {500: [1]})[1] == [-1]
+
+
+def test_minimal_packing_accepts_a_callback_without_an_exit():
+    loop = BasicBlock(
+        statements=[
+            IRSet(TempBlock("first", 4096)[0], IRConst(1)),
+            IRSet(_sc("other"), IRConst(2)),
+        ]
+    )
+    loop.connect_to(loop, None)
+    cfg = run_passes(loop, MINIMAL_PASSES)
+    assert stmt_count(cfg) == 2
 
 
 def test_conditional_infinite_loop_store_survives():
@@ -270,7 +346,7 @@ def test_size0_temp_sentinel_offset():
         IRSet(BlockPlace(e, 0, 0), IRConst(0)),
         IRSet(BlockPlace(600, 0, 0), IRGet(BlockPlace(e, 0, 0))),
     ]
-    for strat in ("bump", "packing", "try_bump"):
+    for strat in STRATEGIES:
         cfg = lower.run_allocate(b0, strategy=strat)
         text = cfg_to_text(cfg)
         assert "10000[-1]" in text, f"{strat}: {text}"
@@ -291,7 +367,7 @@ def test_overflow_raises():
         ]
         return b0
 
-    for strat in ("bump", "packing", "try_bump"):
+    for strat in STRATEGIES:
         with pytest.raises(ValueError, match="Temporary memory limit exceeded"):
             lower.run_allocate(make(), strategy=strat)
 
@@ -309,7 +385,7 @@ def test_allocate_allows_exact_full_temp_block():
         ]
         return b0
 
-    for strat in ("bump", "packing", "try_bump"):
+    for strat in STRATEGIES:
         lower.run_allocate(make(4096), strategy=strat)  # exact fit -> must not raise
         with pytest.raises(ValueError, match="Temporary memory limit exceeded"):
             lower.run_allocate(make(4097), strategy=strat)
@@ -404,7 +480,7 @@ def test_determinism_byte_identical():
         ex.statements = [IRSet(BlockPlace(800, 0, 0), IRGet(BlockPlace(arr, 0, 0)))]
         return b0
 
-    for strat in ("bump", "packing", "try_bump"):
+    for strat in STRATEGIES:
         t1 = cfg_to_text(lower.run_allocate(make(), strategy=strat))
         t2 = cfg_to_text(lower.run_allocate(make(), strategy=strat))
         assert t1 == t2
@@ -475,7 +551,7 @@ def test_verify_green_after_allocation():
         IRSet(_sc("s"), IRGet(BlockPlace(arr, IRGet(_sc("k")), 1))),
         IRSet(BlockPlace(500, 0, 0), IRGet(_sc("s"))),
     ]
-    for strat in ("bump", "packing", "try_bump"):
+    for strat in STRATEGIES:
         func = lower.allocate_arena(b0, strategy=strat)
         assert func.verify()
 
@@ -496,12 +572,9 @@ def _interpret(cfg, seed=None):
 
 
 def _assert_semantic_match(make_cfg, seed=None, mode=None, callback=None):
-    # All three allocation strategies must be observably equivalent (result, log,
+    # All allocation strategies must be observably equivalent (result, log,
     # and non-scratch memory); packing is the reference.
-    results = {
-        strat: _interpret(lower.run_allocate(make_cfg(), mode, callback, strat), seed)
-        for strat in ("packing", "bump", "try_bump")
-    }
+    results = {strat: _interpret(lower.run_allocate(make_cfg(), mode, callback, strat), seed) for strat in STRATEGIES}
     ref = results["packing"]
     for strat, res in results.items():
         assert res == ref, f"strategy {strat}: {res} != packing {ref}"

@@ -14,8 +14,8 @@ graphs and marshals those directly into the native arena.
 
 This module also populates the phase registry consulted by ``ir.debug_run``,
 registering the pipeline phases (``cfg_cleanup``, ``ssa``, ``unssa``, ``ifconv``,
-``lower``, ``dominators``) and the three allocators (``bump``, ``packing``,
-``try_bump``) so ``debug_run(cfg, phases=["cfg_cleanup"])`` runs a single named phase.
+``lower``, ``dominators``) and the allocators (``bump``, ``packing``, ``try_bump``,
+``minimal``). For example, ``debug_run(cfg, phases=["cfg_cleanup", "minimal"])`` runs the -O0 pipeline.
 """
 
 from sonolus.backend._opt.ir cimport Func
@@ -23,6 +23,7 @@ from sonolus.backend._opt.midend cimport build_ssa, cfg_cleanup, midend_round, m
 from sonolus.backend._opt.analysis cimport compute_dominators
 from sonolus.backend._opt.lower cimport (
     ALLOC_BUMP,
+    ALLOC_MINIMAL,
     ALLOC_PACKING,
     ALLOC_TRY_BUMP,
     allocate_func,
@@ -106,7 +107,7 @@ cdef Func _pipeline(object entry, int level, object mode, object callback, bint 
 
     Single authoritative description of what each level runs:
 
-        minimal  (-O0): cfg_cleanup -> bump allocation (mid-end bypassed).
+        minimal  (-O0): cfg_cleanup -> bump allocation or store-preserving packing.
         fast     (-O1): cfg_cleanup -> build_ssa
                         -> midend_round(allow_repeat=False) -> lower_from_ssa
                         -> try-bump allocation -> fuse_rmw -> fuse_copy -> fuse_store_results. No LICM /
@@ -155,10 +156,10 @@ cdef Func _pipeline(object entry, int level, object mode, object callback, bint 
     if level == LEVEL_MINIMAL:
         if allocate:
             if prof: t0 = _prof.now_ns()
-            allocate_func(func, ALLOC_BUMP)
+            allocate_func(func, ALLOC_MINIMAL)
             if prof: _prof.record("allocate", _prof.now_ns() - t0)
             if _TRACE:
-                _trace_dump(func, "allocate(bump)")
+                _trace_dump(func, "allocate(minimal)")
         return func
 
     if prof: t0 = _prof.now_ns()
@@ -440,6 +441,11 @@ def _phase_try_bump(func):
     return func
 
 
+def _phase_minimal(func):
+    allocate_func(<Func>func, ALLOC_MINIMAL)
+    return func
+
+
 def _phase_copy(func):
     fuse_copy(<Func>func)
     return func
@@ -461,3 +467,4 @@ register_phase("dominators", _phase_dominators)
 register_phase("bump", _phase_bump)
 register_phase("packing", _phase_packing)
 register_phase("try_bump", _phase_try_bump)
+register_phase("minimal", _phase_minimal)
