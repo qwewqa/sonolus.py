@@ -1507,23 +1507,64 @@ def _seq_parallel_copies(list copies, make_fresh):
     return result
 
 
+cdef void plan_phi_copies(
+    Func src, Func dst, vector[int32_t]& edge_pos, vector[int32_t]& copy_edge,
+) except *:
+    # copy_edge[b] identifies the incoming edge whose phi copies run in
+    # output block b. A block without a test can take the copies at its
+    # end if all edges lead to the same other block. Parallel edges from
+    # one predecessor always carry the same phi operands.
+    cdef int32_t b, d, start, stop, e
+    cdef vector[int32_t] counts
+    index_incoming_edges(src, counts, edge_pos)
+    copy_edge.resize(src.n_blocks, -1)
+    for b in range(src.n_blocks):
+        if src.blocks[b].edge_count == 0:
+            continue
+        start = src.blocks[b].edge_start
+        stop = start + src.blocks[b].edge_count
+        d = src.edges[start].dst
+        if d != b and src.blocks[b].test_val < 0:
+            for e in range(start + 1, stop):
+                if src.edges[e].dst != d:
+                    break
+            else:
+                if src.blocks[d].phi_count:
+                    copy_edge[b] = start
+                continue
+        # Copies must run after the test, even with just one successor.
+        # A loop test can read a phi that the back edge is about to update.
+        for e in range(start, stop):
+            if src.blocks[src.edges[e].dst].phi_count:
+                copy_edge.push_back(e)
+
+    cdef int64_t n = <int64_t>copy_edge.size()
+    dst._allocate_graph(n, src.n_edges + (n - src.n_blocks))
+    dst.entry_block = src.entry_block
+    dst.n_edges = src.n_edges
+    if src.n_edges:
+        memcpy(dst.edges, src.edges, <size_t>src.n_edges * sizeof(Edge))
+    for b in range(src.n_blocks):
+        dst.blocks[b].edge_start = src.blocks[b].edge_start
+        dst.blocks[b].edge_count = src.blocks[b].edge_count
+    for b in range(src.n_blocks, dst.n_blocks):
+        e = copy_edge[b]
+        dst.edges[e].dst = b
+        dst.blocks[b].edge_start = dst.n_edges
+        dst.blocks[b].edge_count = 1
+        dst._push_edge(b, src.edges[e].dst, None)
+
+
 cdef class _UnSSA:
     cdef Func src
     cdef Func dst
-    cdef int32_t nb
-    cdef int32_t n_out
     # use analysis (per SSA value id)
     cdef list use_count
     cdef list inline_ok
     cdef list materialize
     cdef list drop
     cdef list value_temp        # per value -> dst temp id (-1 if none)
-    # topology
-    cdef list incoming          # per block -> edge ids (ascending == contract)
-    cdef list edge_pos          # per edge -> its index in incoming[dst]
-    cdef list distinct_succ     # per block -> sorted distinct successor blocks
-    cdef list edge_split        # per edge -> split block id (-1 if not split)
-    cdef list split_edge        # per split block -> its source edge id
+    cdef vector[int32_t] edge_pos
     # temps / places
     cdef dict array_temp_map
     cdef dict scalar_place
@@ -1534,7 +1575,6 @@ cdef class _UnSSA:
     def __cinit__(self, Func src):
         self.src = src
         self.dst = Func()
-        self.nb = src.n_blocks
         self.array_temp_map = {}
         self.scalar_place = {}
         self.undef_temp = -1
@@ -1546,19 +1586,6 @@ cdef class _UnSSA:
         self.materialize = [False] * ni
         self.drop = [False] * ni
         self.value_temp = [-1] * ni
-        cdef int32_t e, b
-        self.incoming = [[] for _ in range(self.nb)]
-        self.edge_pos = [0] * src.n_edges
-        for e in range(src.n_edges):
-            lst = <list>self.incoming[src.edges[e].dst]
-            self.edge_pos[e] = len(lst)
-            lst.append(e)
-        cdef list ss = [set() for _ in range(self.nb)]
-        for e in range(src.n_edges):
-            (<set>ss[src.edges[e].src]).add(src.edges[e].dst)
-        self.distinct_succ = [sorted(s) for s in ss]
-        self.edge_split = [-1] * src.n_edges
-        self.split_edge = []
 
     # -- use analysis ------------------------------------------------------
 
@@ -1576,7 +1603,7 @@ cdef class _UnSSA:
 
     def _analyze(self):
         cdef Func src = self.src
-        cdef int32_t i, b, op, k, astart, nargs, e
+        cdef int32_t i, b, op, k, astart, nargs
         for i in range(src.n_instrs):
             op = src.instrs[i].op
             b = src.instrs[i].block
@@ -1584,8 +1611,7 @@ cdef class _UnSSA:
                 # operand uses live at the predecessor exit (per incoming edge).
                 astart = src.instrs[i].arg_start
                 for k in range(src.instrs[i].nargs):
-                    e = <int32_t>(<list>self.incoming[b])[k]
-                    self._record_use(<int32_t>src.args[astart + k], src.edges[e].src, True)
+                    self._record_use(<int32_t>src.args[astart + k], -1, True)
                 continue
             if op == OPX_UNDEF or op == OPX_CONST:
                 continue
@@ -1710,13 +1736,12 @@ cdef class _UnSSA:
     def _emit_copies(self, int32_t edge, int32_t block):
         cdef Func src = self.src
         cdef int32_t d = src.edges[edge].dst
-        cdef int32_t k = <int32_t>self.edge_pos[edge]
         cdef int32_t pstart = src.blocks[d].phi_start
         cdef int32_t pcount = src.blocks[d].phi_count
         cdef int32_t pi, operand, opnd_op, dtemp
         cdef list copies = []
         for pi in range(pstart, pstart + pcount):
-            operand = <int32_t>src.args[src.instrs[pi].arg_start + k]
+            operand = phi_operand(src, pi, edge, self.edge_pos)
             opnd_op = src.instrs[operand].op
             if opnd_op == OPX_CONST:
                 skey = ("c", src.instrs[operand].aux, <int32_t>src.instrs[operand].flags)
@@ -1741,10 +1766,9 @@ cdef class _UnSSA:
 
     # -- driver ------------------------------------------------------------
 
-    def _plan(self):
-        # Assign temps to phis + materialized values; plan critical-edge splits.
+    def _plan_temps(self):
         cdef Func src = self.src
-        cdef int32_t i, op, b, e, d
+        cdef int32_t i, op
         for i in range(src.n_instrs):
             op = src.instrs[i].op
             if op == OPX_PHI:
@@ -1755,42 +1779,20 @@ cdef class _UnSSA:
                 continue
             elif <bint>self.materialize[i]:
                 self.value_temp[i] = self._new_temp(1)
-        # Splits: an edge into a phi-block gets its own split block for the phi
-        # copies when the source has >1 distinct successor, is a self-edge, or
-        # carries a live test. The live-test arm is load-bearing: copies at a
-        # tested block's end would run before the test's GET, so a test reading
-        # (or resolving to) a successor phi would observe the next iteration's
-        # value. A pure self-loop's test is control-dead, so splitting it is only
-        # a normalization keeping verify() and lowering uniform.
-        self.n_out = self.nb
-        for b in range(src.n_blocks):
-            for e in range(src.blocks[b].edge_start, src.blocks[b].edge_start + src.blocks[b].edge_count):
-                d = src.edges[e].dst
-                if src.blocks[d].phi_count > 0 and (len(<list>self.distinct_succ[b]) > 1 or d == b or src.blocks[b].test_val >= 0):
-                    self.edge_split[e] = self.n_out
-                    self.split_edge.append(e)
-                    self.n_out += 1
 
     def build(self):
         cdef Func src = self.src
         cdef Func dst = self.dst
         self._analyze()
-        self._plan()
+        self._plan_temps()
 
         dst._copy_pools(src, False)
         dst.is_ssa = False
 
-        cdef int32_t n_out = self.n_out
-        dst.blocks = <BlockInfo*>malloc(<size_t>(n_out if n_out > 0 else 1) * sizeof(BlockInfo))
-        if dst.blocks == NULL:
-            raise MemoryError()
-        dst.n_blocks = n_out
-        dst.cap_blocks = n_out
-        dst.entry_block = src.entry_block
-
-        cdef int32_t b, i, op, istart, tv, di, e
-        # Original blocks: value materializations / roots, then phi copies, then test.
-        for b in range(self.nb):
+        cdef vector[int32_t] copy_edge
+        plan_phi_copies(src, dst, self.edge_pos, copy_edge)
+        cdef int32_t b, i, op, istart, tv, val, pid
+        for b in range(src.n_blocks):
             istart = dst.n_instrs
             dst.blocks[b].instr_start = istart
             dst.blocks[b].phi_start = 0
@@ -1818,15 +1820,8 @@ cdef class _UnSSA:
                     val = self._emit_tree(i, b)
                     dst._emit(OPX_SET, FLAG_SIDE_EFFECT | FLAG_PINNED | FLAG_STMT_ROOT, b,
                               self._scalar_place_of(<int32_t>self.value_temp[i]), [val])
-            # phi copies at the end of b for a single-successor phi target;
-            # self-edges and edges out of tested blocks are split (see _plan),
-            # so their copies go on the split block, past b's test.
-            if len(<list>self.distinct_succ[b]) == 1:
-                di = <int32_t>(<list>self.distinct_succ[b])[0]
-                if di != b and src.blocks[di].phi_count > 0 and src.blocks[b].test_val < 0:
-                    # representative edge b -> di (parallel edges carry equal operands).
-                    e = self._first_edge(b, di)
-                    self._emit_copies(e, b)
+            if copy_edge[b] >= 0:
+                self._emit_copies(copy_edge[b], b)
             tv = src.blocks[b].test_val
             if tv >= 0:
                 dst.blocks[b].test_val = self._emit_ref(tv, b)
@@ -1834,37 +1829,18 @@ cdef class _UnSSA:
                 dst.blocks[b].test_val = -1
             dst.blocks[b].instr_count = dst.n_instrs - istart
 
-        # Split blocks: just the phi copies for their edge, then jump to dst.
-        for si in range(len(self.split_edge)):
-            b = self.nb + si
-            e = <int32_t>self.split_edge[si]
-            istart = dst.n_instrs
-            dst.blocks[b].instr_start = istart
+        # Split blocks run the copies for their edge before jumping to the destination.
+        for b in range(src.n_blocks, dst.n_blocks):
+            dst.blocks[b].instr_start = dst.n_instrs
             dst.blocks[b].phi_start = 0
             dst.blocks[b].phi_count = 0
-            self._emit_copies(e, b)
+            self._emit_copies(copy_edge[b], b)
             dst.blocks[b].test_val = -1
-            dst.blocks[b].instr_count = dst.n_instrs - istart
+            dst.blocks[b].instr_count = dst.n_instrs - dst.blocks[b].instr_start
 
-        # Edges (contiguous per output block).
-        for b in range(self.nb):
-            dst.blocks[b].edge_start = dst.n_edges
-            for e in range(src.blocks[b].edge_start, src.blocks[b].edge_start + src.blocks[b].edge_count):
-                if <int32_t>self.edge_split[e] >= 0:
-                    dst._push_edge(b, <int32_t>self.edge_split[e], self._edge_cond(e))
-                else:
-                    dst._push_edge(b, src.edges[e].dst, self._edge_cond(e))
-            dst.blocks[b].edge_count = dst.n_edges - dst.blocks[b].edge_start
-        for si in range(len(self.split_edge)):
-            b = self.nb + si
-            e = <int32_t>self.split_edge[si]
-            dst.blocks[b].edge_start = dst.n_edges
-            dst._push_edge(b, src.edges[e].dst, None)
-            dst.blocks[b].edge_count = dst.n_edges - dst.blocks[b].edge_start
-
-        # A split can dominate its destination, which must come later in
-        # RPO for a subsequent SSA pass. Reorder without running cleanup.
-        if self.split_edge:
+        # A split can dominate its destination. Restore RPO before a
+        # subsequent SSA pass without running any cleanup rewrites.
+        if dst.n_blocks != src.n_blocks:
             return _Cleaner(dst, True).rebuild()
         return dst
 
@@ -1876,20 +1852,6 @@ cdef class _UnSSA:
         cdef list args = [self._emit_ref(<int32_t>src.args[astart + k], block) for k in range(nargs)]
         cdef int32_t r = self.dst._emit(src.instrs[v].op, src.instrs[v].flags, block, -1, args)
         self.dst.instrs[r].flags = <uint8_t>(self.dst.instrs[r].flags | FLAG_STMT_ROOT)
-
-    def _first_edge(self, int32_t b, int32_t d):
-        cdef int32_t e
-        for e in range(self.src.blocks[b].edge_start, self.src.blocks[b].edge_start + self.src.blocks[b].edge_count):
-            if self.src.edges[e].dst == d:
-                return e
-        return -1
-
-    def _edge_cond(self, int32_t e):
-        if self.src.edges[e].cond_kind == EDGE_COND_NONE:
-            return None
-        if self.src.edges[e].cond_is_int:
-            return int(self.src.edges[e].cond)
-        return float(self.src.edges[e].cond)
 
 
 cdef Func out_of_ssa(Func func):

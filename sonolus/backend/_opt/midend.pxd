@@ -30,6 +30,9 @@ cdef void remap_undef(Func dst, Func src, const vector[int32_t]& newidx) except 
 cdef Func cfg_cleanup(Func func, bint phi_safe)
 cdef Func build_ssa(Func func)
 cdef Func out_of_ssa(Func func)
+cdef void plan_phi_copies(
+    Func src, Func dst, vector[int32_t]& edge_pos, vector[int32_t]& copy_edge,
+) except *
 
 # Mid-end core round: SCCP -> simplify/GVN ->
 # DCE over the SSA arena, repeated once more when ``allow_repeat`` and anything
