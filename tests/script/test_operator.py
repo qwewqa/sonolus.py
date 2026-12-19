@@ -1010,6 +1010,23 @@ def test_strict_subclass_inherited_comparison_has_priority():
     assert run_and_validate(fn)
 
 
+def test_successful_comparison_does_not_bind_the_fallback():
+    class Base(Num):
+        __slots__ = ()
+        __lt__ = property()
+
+        def __gt__(self, other):
+            return True
+
+    class Derived(Base):
+        __slots__ = ()
+
+    def fn():
+        return Base(1) > Base(2) and Base(1) < Derived(2)
+
+    assert run_and_validate(fn)
+
+
 def test_strict_subclass_reflected_binop_has_priority_after_inplace_fallback():
     def fn():
         value = PriorityBase(1)
@@ -1183,6 +1200,19 @@ def test_membership_truth_converts_contains_result():
 def test_membership_truth_converts_constant_contains_result():
     def fn():
         return 1 in ConstantContains() and 0 not in ConstantContains()
+
+    assert run_and_validate(fn)
+
+
+def test_membership_with_contains_does_not_look_up_iter():
+    class Container(Record):
+        __iter__ = property()
+
+        def __contains__(self, value):
+            return value == 1
+
+    def fn():
+        return 1 in Container() and 2 not in Container()
 
     assert run_and_validate(fn)
 
