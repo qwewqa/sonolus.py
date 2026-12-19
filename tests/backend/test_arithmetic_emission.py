@@ -141,9 +141,11 @@ def test_nary_input_and_left_nested_input_emit_identically(level, op):
     ("op", "expected"),
     [(Op.Add, 3), (Op.Subtract, -3), (Op.Multiply, 0), (Op.Divide, 0), (Op.Power, 0), (Op.Mod, 0), (Op.Rem, 0)],
 )
-def test_empty_left_fold_is_not_absorbed_into_its_parent(op, expected):
+@pytest.mark.parametrize("level", _LEVELS)
+def test_empty_left_fold_is_not_absorbed_into_its_parent(op, expected, level):
     expression = IRPureInstr(op, [IRPureInstr(op, []), IRConst(3)])
-    node = cfg_to_engine_node(_log_cfg(expression))
+    node, _ = _both_paths(_log_cfg(expression), level)
+    assert node == cfg_to_engine_node(_log_cfg(expression))
     assert _find(node, Op.DebugLog)[0].args[0] == FunctionNode(op, (FunctionNode(op, ()), 3))
     interpreter = Interpreter()
     interpreter.run(node)
