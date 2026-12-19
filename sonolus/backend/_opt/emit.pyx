@@ -29,8 +29,8 @@ interned by a structural key built from integer identities:
   ``SwitchWithDefault`` case labels), while a canonical integral value like a
   demoted const is always the same ``int`` object.
 
-Interned objects are pinned in a list so their ``id()`` stays stable and unique
-for the emitter's lifetime.
+The intern tables hold a strong reference to each object for the emitter's
+lifetime, so its ``id()`` cannot be reused.
 
 Consing is applied to **all** ops, pure and impure (``Random``, ``Get`` reads,
 ``Set``/``Draw``/... stores), not just pure ones. This is correct because:
@@ -110,10 +110,9 @@ cdef class _Emitter:
     cdef dict _fn_table     # (id(op), id(child)...) -> FunctionNode
     cdef dict _int_leaves   # python int value -> that int object (interned)
     cdef dict _float_leaves # python float value -> that float object (interned)
-    cdef dict _val_cache    # arena value id -> EngineNode (memo, tolerates shared vids)
+    cdef list _val_cache    # arena value id -> EngineNode (memo, tolerates shared vids)
     cdef dict _rtc_memo     # arena value id -> runtime-constant classification
     cdef dict _flatten_rtc_memo
-    cdef list _pin          # keeps interned objects alive so their id() is stable
     cdef list _block_map    # old block id -> emitted index (elided -> exit index)
     cdef int32_t _exit_index  # index of the trailing halt sentinel (# emitted blocks)
 
@@ -122,10 +121,9 @@ cdef class _Emitter:
         self._fn_table = {}
         self._int_leaves = {}
         self._float_leaves = {}
-        self._val_cache = {}
+        self._val_cache = [None] * func.n_instrs
         self._rtc_memo = {}
         self._flatten_rtc_memo = {}
-        self._pin = []
         self._block_map = None
         self._exit_index = func.n_blocks
 
@@ -135,7 +133,6 @@ cdef class _Emitter:
         obj = self._int_leaves.get(v)
         if obj is None:
             self._int_leaves[v] = v
-            self._pin.append(v)
             return v
         return obj
 
@@ -143,7 +140,6 @@ cdef class _Emitter:
         obj = self._float_leaves.get(v)
         if obj is None:
             self._float_leaves[v] = v
-            self._pin.append(v)
             return v
         return obj
 
@@ -157,7 +153,6 @@ cdef class _Emitter:
         if node is None:
             node = FunctionNode(op_member, tuple(children))
             self._fn_table[key] = node
-            self._pin.append(node)
         return node
 
     # -- numeric constant emission ----------------------------------------
@@ -200,7 +195,7 @@ cdef class _Emitter:
     # -- value trees -------------------------------------------------------
 
     cdef object _emit_value(self, int32_t vid):
-        cached = self._val_cache.get(vid)
+        cached = self._val_cache[vid]
         if cached is not None:
             return cached
         cdef uint16_t op = self.func.instrs[vid].op
