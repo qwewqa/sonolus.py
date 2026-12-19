@@ -2731,8 +2731,18 @@ cdef bint _is_positive_zero(Func f, int32_t v):
     return _is_c(f, v, 0.0) and not signbit(f.consts[f.instrs[v].aux])
 
 
+cdef inline bint _reuse_value(
+    int32_t i, object key, dict avail, vector[int32_t]& subst,
+) except -1:
+    cdef int32_t prev = avail.setdefault(key, i)
+    if prev != i:
+        subst[i] = prev
+        return True
+    return False
+
+
 cdef bint _gvn_instr(
-    Func f, int32_t i, dict avail, list undo, vector[int32_t]& subst, const vector[uint8_t]& is_bool,
+    Func f, int32_t i, dict avail, vector[int32_t]& subst, const vector[uint8_t]& is_bool,
 ) except -1:
     cdef bint changed = False
     cdef int32_t op = f.instrs[i].op
@@ -2742,14 +2752,7 @@ cdef bint _gvn_instr(
     if op == OPX_UNDEF or op == OPX_SET or op == OPX_PHI:
         return False
     if op == OPX_CONST:
-        key = ("c", f.instrs[i].aux)
-        prev = avail.get(key)
-        if prev is not None:
-            subst[i] = <int32_t>prev
-            return True
-        undo.append(key)
-        avail[key] = i
-        return False
+        return _reuse_value(i, ("c", f.instrs[i].aux), avail, subst)
     if op == OPX_GET:
         pid = f.instrs[i].aux
         if f.places[pid].kind == PLACE_REAL_BLOCK and not (f.places[pid].flags & PLACE_WRITABLE):
@@ -2759,12 +2762,7 @@ cdef bint _gvn_instr(
             else:
                 ivr = -1
             key = ("g", f.places[pid].block_ref, ivr, f.places[pid].offset)
-            prev = avail.get(key)
-            if prev is not None:
-                subst[i] = <int32_t>prev
-                return True
-            undo.append(key)
-            avail[key] = i
+            return _reuse_value(i, key, avail, subst)
         return False
     if not (f.instrs[i].flags & FLAG_PURE):
         return False
@@ -2857,14 +2855,7 @@ cdef bint _gvn_instr(
     # persist resolved + canonical operands.
     for k in range(n):
         f.args[astart + k] = <uint32_t><int32_t>a[k]
-    key = ("o", op, tuple(a))
-    prev = avail.get(key)
-    if prev is not None:
-        subst[i] = <int32_t>prev
-        return True
-    undo.append(key)
-    avail[key] = i
-    return changed
+    return _reuse_value(i, ("o", op, tuple(a)), avail, subst) or changed
 
 
 cdef void _apply_subst(Func f, const vector[int32_t]& subst) except *:
@@ -2952,33 +2943,26 @@ def _run_gvn_inplace(Func f):
     cdef Dominators D = compute_dominators(f)
     cdef vector[uint8_t] is_bool = _compute_bool(f)
     cdef vector[int32_t] subst = vector[int32_t](f.n_instrs, -1)
-    avail = {}
+    cdef dict avail = {}
     cdef bint changed = False
-    cdef int32_t entry = f.entry_block
-    cdef int32_t b, i, istart, icount, ci, ch_start, ch_end
-    work = [("enter", entry)]
-    while work:
-        frame = work.pop()
-        if frame[0] == "exit":
-            # Unwind this dominator scope: GVN inserts a key only when it was absent,
-            # so every undo entry is a fresh insertion -- unwinding always deletes it.
-            for key in <list>frame[1]:
-                del avail[key]
-            continue
-        b = <int32_t>frame[1]
-        undo = []
-        istart = f.blocks[b].instr_start
-        icount = f.blocks[b].instr_count
-        for i in range(istart, istart + icount):
-            if f.instrs[i].op == OPX_PHI:
-                continue
-            if _gvn_instr(f, i, avail, undo, subst, is_bool):
+    cdef int32_t b, i, k, mark
+    cdef vector[pair[int32_t, int32_t]] work
+    if f.n_blocks:
+        work.push_back(pair[int32_t, int32_t](f.entry_block, 0))
+    while not work.empty():
+        b = work.back().first
+        mark = work.back().second
+        work.pop_back()
+        # In depth-first order the parent's entries are still a prefix.
+        # setdefault never moves a hit, so popitem unwinds just the descendants.
+        while len(avail) > mark:
+            avail.popitem()
+        for i in range(f.blocks[b].instr_start, f.blocks[b].instr_start + f.blocks[b].instr_count):
+            if _gvn_instr(f, i, avail, subst, is_bool):
                 changed = True
-        work.append(("exit", undo))
-        ch_start = D.child_head[b]
-        ch_end = D.child_head[b + 1]
-        for ci in range(ch_end - 1, ch_start - 1, -1):
-            work.append(("enter", D.child_list[ci]))
+        for k in range(D.child_head[b + 1] - 1, D.child_head[b] - 1, -1):
+            work.push_back(pair[int32_t, int32_t](D.child_list[k], len(avail)))
+    avail.clear()
     if changed:
         _apply_subst(f, subst)
     # Later CSE can add users to an earlier comparison, so decide whether to
