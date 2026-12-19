@@ -30,6 +30,7 @@ cdef void remap_undef(Func dst, Func src, const vector[int32_t]& newidx) except 
 cdef Func cfg_cleanup(Func func, bint phi_safe)
 cdef Func build_ssa(Func func)
 cdef Func out_of_ssa(Func func)
+cdef int32_t _MAX_FOLD_DEPTH
 cdef void plan_phi_copies(
     Func src, Func dst, vector[int32_t]& edge_pos, vector[int32_t]& copy_edge,
 ) except *
