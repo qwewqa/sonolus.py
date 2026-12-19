@@ -333,6 +333,34 @@ def test_sparse_array_writes_keep_their_temp_ids_across_words():
     ]
 
 
+def test_array_filter_uses_write_order_across_word_boundary():
+    # The first temp is the 65th written array. Its read in the last
+    # block reaches the middle block, which has only written the other 64.
+    last = TempBlock("last", 2)
+    never = TempBlock("never", 2)
+    others = [TempBlock(f"a{i}", 2) for i in range(64)]
+    entry, middle, end = BasicBlock(), BasicBlock(), BasicBlock()
+    entry.statements = [IRInstr(Op.DebugLog, [IRGet(_elem(last, 0))])]
+    entry.connect_to(middle, None)
+    for i, arr in enumerate(others):
+        middle.statements.append(IRSet(_scalar(f"s{i}"), IRConst(i)))
+        middle.statements.append(IRSet(_elem(arr, 0), IRGet(_scalar(f"s{i}"))))
+    middle.connect_to(end, None)
+    end.statements = [
+        IRInstr(Op.DebugLog, [IRGet(_elem(last, 0))]),
+        IRSet(_elem(last, 0), IRConst(1)),
+        IRSet(_elem(others[0], 1), IRConst(2)),
+        *(IRInstr(Op.DebugLog, [IRGet(_elem(arr, 0))]) for arr in [*others, last, never]),
+    ]
+
+    d = analysis.liveness_debug(entry)
+    names = {arr.name for arr in others}
+    assert d["array_defs_out"] == {0: set(), 1: names, 2: names | {"last"}}
+    assert list(d["is_array_init"].values()) == [True] * 65 + [False]
+    assert d["live_out"][1] == names | {"last", "never"}
+    assert d["live_in"][1] == {"never"}
+
+
 def test_back_edge_changes_first_write_even_when_block_output_is_unchanged():
     arr = TempBlock("a", 2)
     entry, loop, end = BasicBlock(), BasicBlock(), BasicBlock()

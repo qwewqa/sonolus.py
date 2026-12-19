@@ -148,6 +148,13 @@ cdef class LiveSet:
         self.index.resize(nw)
 
 
+cdef inline int32_t _array_target(Func f, int32_t i) noexcept nogil:
+    cdef Instr* ins = &f.instrs[i]
+    if ins.op == OPX_SET and (ins.flags & FLAG_STMT_ROOT) and f.places[ins.aux].kind == PLACE_TEMP_ARRAY:
+        return f.places[ins.aux].block_ref
+    return -1
+
+
 cdef class Liveness:
     def __cinit__(self):
         self.func = None
@@ -160,17 +167,23 @@ cdef class Liveness:
 
     cdef void live_at_end(self, int32_t b, LiveSet live) noexcept nogil:
         cdef int32_t w, test = self.func.blocks[b].test_val
-        cdef int32_t k, na = <int32_t>self.array_words.size()
+        cdef int32_t t
+        cdef uint64_t word, arrays
+        cdef uint64_t* defined = &self.array_defs_out[<int64_t>b * self.array_word_count]
         cdef size_t j
         clear_live(live)
         for j in range(self.live_out.active[b >> 6].size()):
             w = self.live_out.active[b >> 6][j]
-            put_word(live, w, word_at(self.live_out, b, w))
-        # Only written arrays have a first-write boundary. Never-written
-        # arrays must still interfere back to entry so they get their own slot.
-        for k in range(na):
-            w = self.array_words[k]
-            put_word(live, w, live.bits[w] & ~(self.array_written[w] & ~self.array_defs_out[<int64_t>b * na + k]))
+            word = word_at(self.live_out, b, w)
+            # Only a written array has a first-write boundary. Keep
+            # never-written arrays live through entry in their own slots.
+            arrays = word & self.array_written[w]
+            while arrays:
+                t = first_set_bit(w, arrays)
+                if not bs_get(defined, self.array_index[t]):
+                    word &= ~(<uint64_t>1 << (t & 63))
+                arrays &= arrays - 1
+            put_word(live, w, word)
         if test >= 0:
             _gen_value(self.func.instrs, self.func.args, self.func.places, live, test)
 
@@ -247,26 +260,22 @@ cdef class Liveness:
 
     def array_defs_out_names(self):
         cdef dict d = {}
-        cdef int32_t b, k, na = <int32_t>self.array_words.size()
-        cdef vector[uint64_t] row = vector[uint64_t](self.n_words, 0)
+        cdef int32_t b, t
+        cdef Func f = self.func
+        cdef uint64_t* row
         for b in range(self.n_blocks):
-            for k in range(na):
-                row[self.array_words[k]] = self.array_defs_out[<int64_t>b * na + k]
-            d[b] = self._bitset_names(row.data())
+            row = &self.array_defs_out[<int64_t>b * self.array_word_count]
+            d[b] = {f.names[f.temps[t].name_id] for t in range(f.n_temps)
+                    if bs_get(self.array_written.data(), t) and bs_get(row, self.array_index[t])}
         return d
 
     def is_array_init_map(self):
         """Map each array-target OPX_SET root instr index to its is_array_init bit."""
         cdef dict d = {}
         cdef Func f = self.func
-        cdef int32_t i, pid
+        cdef int32_t i
         for i in range(self.n_instrs):
-            if not (f.instrs[i].flags & FLAG_STMT_ROOT):
-                continue
-            if f.instrs[i].op != OPX_SET:
-                continue
-            pid = f.instrs[i].aux
-            if f.places[pid].kind == PLACE_TEMP_ARRAY:
+            if _array_target(f, i) >= 0:
                 d[i] = bool(self.is_array_init[i])
         return d
 
@@ -395,31 +404,28 @@ cdef class _BlockWorklist:
 
 cdef void _mark_array_writes(Liveness L, _BlockWorklist work, int32_t* pred_head, int32_t* pred_src) except *:
     cdef Func func = L.func
-    cdef Instr* instrs = func.instrs
-    cdef PlaceInfo* places = func.places
     cdef BlockInfo* blocks = func.blocks
     cdef Edge* edges = func.edges
-    cdef int32_t nw = L.n_words
     cdef int32_t i, b, t, e
 
-    # Array writes usually touch few words of the temp bitset. Compact the
-    # forward pass by word so its result can mask live sets directly.
-    cdef int32_t pid, w, na
-    cdef vector[int32_t] slot = vector[int32_t](nw)
-    L.array_written.resize(nw)
+    # Count only written arrays in the forward analysis. They can be
+    # far apart in temp id order, separated by thousands of scalars.
+    cdef int32_t na, n_arrays = 0
+    L.array_written.resize(L.n_words)
     # Minimal builds keep every read, including reads of unwritten elements.
     # A first write to one element cannot kill the rest of the array.
     if not L.preserve_stores:
         for i in range(func.n_instrs):
-            if instrs[i].op == OPX_SET and (instrs[i].flags & FLAG_STMT_ROOT):
-                pid = instrs[i].aux
-                if places[pid].kind == PLACE_TEMP_ARRAY:
-                    bs_set(L.array_written.data(), places[pid].block_ref)
-    for w in range(nw):
-        if L.array_written[w]:
-            slot[w] = <int32_t>L.array_words.size()
-            L.array_words.push_back(w)
-    na = <int32_t>L.array_words.size()
+            t = _array_target(func, i)
+            if t < 0 or bs_get(L.array_written.data(), t):
+                continue
+            if n_arrays == 0:
+                L.array_index.resize(func.n_temps)
+            bs_set(L.array_written.data(), t)
+            L.array_index[t] = n_arrays
+            n_arrays += 1
+    na = (<int64_t>n_arrays + 63) >> 6
+    L.array_word_count = na
     L.array_defs_out = _c64(<int64_t>func.n_blocks * na)
 
     if not na:
@@ -439,13 +445,11 @@ cdef void _mark_array_writes(Liveness L, _BlockWorklist work, int32_t* pred_head
             istart = blocks[b].instr_start
             icount = blocks[b].instr_count
             for i in range(istart, istart + icount):
-                if instrs[i].op == OPX_SET and (instrs[i].flags & FLAG_STMT_ROOT):
-                    pid = instrs[i].aux
-                    if places[pid].kind == PLACE_TEMP_ARRAY:
-                        t = places[pid].block_ref
-                        t = (slot[t >> 6] << 6) | (t & 63)
-                        L.is_array_init[i] = not bs_get(acc.data(), t)
-                        bs_set(acc.data(), t)
+                t = _array_target(func, i)
+                if t >= 0:
+                    t = L.array_index[t]
+                    L.is_array_init[i] = not bs_get(acc.data(), t)
+                    bs_set(acc.data(), t)
             if memcmp(acc.data(), row, <size_t>na * sizeof(uint64_t)):
                 memcpy(row, acc.data(), <size_t>na * sizeof(uint64_t))
                 for e in range(blocks[b].edge_start, blocks[b].edge_start + blocks[b].edge_count):
