@@ -32,13 +32,12 @@ Semantics:
 
 Backward dataflow starts from all blocks, including regions with no path to an exit.
 Fast and standard builds require an exit. A switch without a default exits on a miss.
-The forward array-init pass starts from the entry block. Both passes are monotone
-and run to a fixpoint, so the result is order-independent.
+Both passes seed every block and converge monotonically.
 """
 
 from libc.stdint cimport SIZE_MAX, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
 from libc.stdlib cimport calloc, free, malloc
-from libc.string cimport memcmp, memcpy
+from libc.string cimport memcmp, memcpy, memset
 from libcpp.algorithm cimport sort
 from libcpp.vector cimport vector
 
@@ -120,17 +119,10 @@ cdef inline uint64_t* _c64(int64_t count) except NULL:
     return p
 
 
-cdef inline bint _or_into(uint64_t* dst, const uint64_t* src, int32_t nw) noexcept nogil:
-    # dst |= src; return whether dst changed.
+cdef inline void _or_into(uint64_t* dst, const uint64_t* src, int32_t nw) noexcept nogil:
     cdef int32_t w
-    cdef uint64_t before
-    cdef bint changed = False
     for w in range(nw):
-        before = dst[w]
-        dst[w] = before | src[w]
-        if dst[w] != before:
-            changed = True
-    return changed
+        dst[w] |= src[w]
 
 
 # --------------------------------------------------------------------------
@@ -312,6 +304,154 @@ cdef void _index_predecessors(Func func, int32_t* head, int32_t* src) noexcept n
         src[head[b]] = func.edges[e].src
 
 
+cdef void _reverse_postorder(Func f, int32_t* order) except *:
+    # Out-of-SSA puts phi copy blocks at the end of the arena.
+    cdef int32_t n = f.n_blocks
+    cdef vector[int32_t] path = vector[int32_t](n)
+    cdef vector[int32_t] edge = vector[int32_t](n, -1)
+    cdef int32_t root, b, s, depth
+    for root in range(f.n_blocks):
+        if edge[root] >= 0:
+            continue
+        path[0] = root
+        edge[root] = 0
+        depth = 1
+        while depth:
+            b = path[depth - 1]
+            if edge[b] == f.blocks[b].edge_count:
+                depth -= 1
+                n -= 1
+                order[n] = b
+                continue
+            s = f.edges[f.blocks[b].edge_start + edge[b]].dst
+            edge[b] += 1
+            if edge[s] < 0:
+                path[depth] = s
+                edge[s] = 0
+                depth += 1
+
+
+cdef class _BlockWorklist:
+    # Sweep in graph order to let both arms of a branch reach the join
+    # before visiting it. Reverse direction on each sweep so a chain of
+    # backedges can propagate changes in one pass too.
+    cdef vector[int32_t] order, rank
+    cdef vector[uint8_t] pending
+    cdef int32_t pos, stop, step
+    cdef int32_t low, high
+
+    def __cinit__(self, Func func not None):
+        cdef int32_t n = func.n_blocks
+        self.order.resize(n)
+        self.rank.resize(n)
+        self.pending.resize(n)
+        _reverse_postorder(func, self.order.data())
+        cdef int32_t i
+        for i in range(n):
+            self.rank[self.order[i]] = i
+
+    cdef void reset(self, bint forward) noexcept nogil:
+        cdef int32_t n = <int32_t>self.order.size()
+        if n:
+            memset(self.pending.data(), 1, n)
+        self.pos = 0 if forward else n - 1
+        self.stop = n if forward else -1
+        self.step = 1 if forward else -1
+        self.low = n
+        self.high = 0
+
+    cdef void add(self, int32_t block) noexcept nogil:
+        cdef int32_t i = self.rank[block]
+        if self.pending[i]:
+            return
+        self.pending[i] = 1
+        # Extend this sweep if the block lies ahead. Only changes
+        # behind the cursor need another pass over part of the graph.
+        if self.step > 0 and i >= self.pos:
+            self.stop = max(self.stop, i + 1)
+        elif self.step < 0 and i <= self.pos:
+            self.stop = min(self.stop, i - 1)
+        else:
+            self.low = min(self.low, i)
+            self.high = max(self.high, i + 1)
+
+    cdef int32_t pop(self) noexcept nogil:
+        cdef int32_t i
+        while True:
+            while self.pos != self.stop:
+                i = self.pos
+                self.pos += self.step
+                if self.pending[i]:
+                    self.pending[i] = 0
+                    return self.order[i]
+            if self.low >= self.high:
+                return -1
+            self.step = -self.step
+            self.pos = self.low if self.step > 0 else self.high - 1
+            self.stop = self.high if self.step > 0 else self.low - 1
+            self.low = <int32_t>self.order.size()
+            self.high = 0
+
+
+cdef void _mark_array_writes(Liveness L, _BlockWorklist work, int32_t* pred_head, int32_t* pred_src) except *:
+    cdef Func func = L.func
+    cdef Instr* instrs = func.instrs
+    cdef PlaceInfo* places = func.places
+    cdef BlockInfo* blocks = func.blocks
+    cdef Edge* edges = func.edges
+    cdef int32_t nw = L.n_words
+    cdef int32_t i, b, t, e
+
+    # Array writes usually touch few words of the temp bitset. Compact the
+    # forward pass by word so its result can mask live sets directly.
+    cdef int32_t pid, w, na
+    cdef vector[int32_t] slot = vector[int32_t](nw)
+    L.array_written.resize(nw)
+    # Minimal builds keep every read, including reads of unwritten elements.
+    # A first write to one element cannot kill the rest of the array.
+    if not L.preserve_stores:
+        for i in range(func.n_instrs):
+            if instrs[i].op == OPX_SET and (instrs[i].flags & FLAG_STMT_ROOT):
+                pid = instrs[i].aux
+                if places[pid].kind == PLACE_TEMP_ARRAY:
+                    bs_set(L.array_written.data(), places[pid].block_ref)
+    for w in range(nw):
+        if L.array_written[w]:
+            slot[w] = <int32_t>L.array_words.size()
+            L.array_words.push_back(w)
+    na = <int32_t>L.array_words.size()
+    L.array_defs_out = _c64(<int64_t>func.n_blocks * na)
+
+    if not na:
+        return
+
+    cdef vector[uint64_t] acc = vector[uint64_t](na)
+    cdef int32_t istart, icount
+    cdef uint64_t* row
+
+    with nogil:
+        work.reset(True)
+        while (b := work.pop()) >= 0:
+            row = &L.array_defs_out[<int64_t>b * na]
+            memset(acc.data(), 0, <size_t>na * sizeof(uint64_t))
+            for e in range(pred_head[b], pred_head[b + 1]):
+                _or_into(acc.data(), &L.array_defs_out[<int64_t>pred_src[e] * na], na)
+            istart = blocks[b].instr_start
+            icount = blocks[b].instr_count
+            for i in range(istart, istart + icount):
+                if instrs[i].op == OPX_SET and (instrs[i].flags & FLAG_STMT_ROOT):
+                    pid = instrs[i].aux
+                    if places[pid].kind == PLACE_TEMP_ARRAY:
+                        t = places[pid].block_ref
+                        t = (slot[t >> 6] << 6) | (t & 63)
+                        L.is_array_init[i] = not bs_get(acc.data(), t)
+                        bs_set(acc.data(), t)
+            if memcmp(acc.data(), row, <size_t>na * sizeof(uint64_t)):
+                memcpy(row, acc.data(), <size_t>na * sizeof(uint64_t))
+                for e in range(blocks[b].edge_start, blocks[b].edge_start + blocks[b].edge_count):
+                    work.add(edges[e].dst)
+
+
 cdef Liveness compute_liveness(Func func, bint materialize_live_in=True, bint preserve_stores=False):
     # Minimal accepts exit-free CFGs even when bump allocation runs out of space.
     if not preserve_stores:
@@ -331,11 +471,9 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True, bint pr
     L.n_words = nw
 
     cdef Instr* instrs = func.instrs
-    cdef PlaceInfo* places = func.places
     cdef BlockInfo* blocks = func.blocks
-    cdef Edge* edges = func.edges
-
-    cdef int32_t i, b, t, e
+    cdef int32_t i, b, w, e, istart, icount, s, j
+    cdef bint changed
 
     if materialize_live_in:
         L.live_in = _c64(<int64_t>nb * nw)
@@ -343,101 +481,17 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True, bint pr
     L.target_live.resize(ni)
     L.is_array_init.resize(ni)
 
-    # Array writes usually touch few words of the temp bitset. Compact the
-    # forward pass by word so its result can mask live sets directly.
-    cdef int32_t pid, w, na
-    cdef vector[int32_t] slot = vector[int32_t](nw)
-    L.array_written.resize(nw)
-    # Minimal builds keep every read, including reads of unwritten elements.
-    # A first write to one element cannot kill the rest of the array.
-    if not preserve_stores:
-        for i in range(ni):
-            if instrs[i].op == OPX_SET and (instrs[i].flags & FLAG_STMT_ROOT):
-                pid = instrs[i].aux
-                if places[pid].kind == PLACE_TEMP_ARRAY:
-                    bs_set(L.array_written.data(), places[pid].block_ref)
-    for w in range(nw):
-        if L.array_written[w]:
-            slot[w] = <int32_t>L.array_words.size()
-            L.array_words.push_back(w)
-    na = <int32_t>L.array_words.size()
-    L.array_defs_out = _c64(<int64_t>nb * na)
-
-    # Scratch storage must survive both traversals and be released if a
-    # live-out tile allocation fails during backward propagation.
     cdef vector[int32_t] pred_head = vector[int32_t](<size_t>nb + 1)
     cdef vector[int32_t] pred_src = vector[int32_t](ne)
-    cdef vector[uint64_t] array_defs_in = vector[uint64_t](<size_t>nb * na)
-    cdef vector[uint64_t] acc = vector[uint64_t](na)
     cdef LiveSet live = LiveSet(nw)
-    cdef vector[uint8_t] visited = vector[uint8_t](nb)
-    cdef vector[uint8_t] inq = vector[uint8_t](nb)
-    cdef vector[int32_t] stack = vector[int32_t](nb)
+    cdef _BlockWorklist work = _BlockWorklist(func)
 
     _index_predecessors(func, pred_head.data(), pred_src.data())
-
-    cdef int32_t sp, istart, icount, s, j
-    cdef bint changed
-
+    _mark_array_writes(L, work, pred_head.data(), pred_src.data())
     with nogil:
-        # ---- forward array-init pass (from entry) ------------------------
-        sp = 0
-        if na > 0:
-            stack[sp] = func.entry_block
-            sp += 1
-            inq[func.entry_block] = 1
-        while sp > 0:
-            sp -= 1
-            b = stack[sp]
-            inq[b] = 0
-            memcpy(acc.data(), &array_defs_in[<int64_t>b * na], <size_t>na * sizeof(uint64_t))
-            istart = blocks[b].instr_start
-            icount = blocks[b].instr_count
-            for i in range(istart, istart + icount):
-                if not (instrs[i].flags & FLAG_STMT_ROOT):
-                    continue
-                if instrs[i].op == OPX_SET:
-                    pid = instrs[i].aux
-                    if places[pid].kind == PLACE_TEMP_ARRAY:
-                        t = places[pid].block_ref
-                        t = (slot[t >> 6] << 6) | (t & 63)
-                        L.is_array_init[i] = not bs_get(acc.data(), t)
-                        bs_set(acc.data(), t)
-            changed = (not visited[b]) or (memcmp(acc.data(), &L.array_defs_out[<int64_t>b * na],
-                                                  <size_t>na * sizeof(uint64_t)) != 0)
-            if changed:
-                visited[b] = 1
-                memcpy(&L.array_defs_out[<int64_t>b * na], acc.data(), <size_t>na * sizeof(uint64_t))
-                for e in range(blocks[b].edge_start, blocks[b].edge_start + blocks[b].edge_count):
-                    s = edges[e].dst
-                    _or_into(&array_defs_in[<int64_t>s * na], acc.data(), na)
-                    if not inq[s]:
-                        stack[sp] = s
-                        sp += 1
-                        inq[s] = 1
-
-        # ---- backward liveness pass (seeded from all blocks) -------------
-        # ``visited`` is reused as ``touched``: whether a block's live_out has been
-        # initialized by a successor yet (the first touch counts as a change).
-        # Seeding EVERY block -- not only exit-capable ones -- guarantees each is
-        # processed at least once, so uses inside an exit-unreachable region (e.g.
-        # the body of a conditional infinite loop `if c: while True: use(x)`, which
-        # no backward walk from an exit can reach) still propagate to predecessors.
-        # The dataflow has a unique fixpoint. An exit-reachable block that can reach
-        # an exit-unreachable region gains that region's uses in its live_out (so
-        # stores feeding them are not DSE'd), as do the exit-unreachable blocks
-        # themselves.
-        sp = 0
-        for b in range(nb):
-            stack[sp] = b
-            sp += 1
-            inq[b] = 1
-            visited[b] = 0
-        while sp > 0:
-            sp -= 1
-            b = stack[sp]
-            inq[b] = 0
-
+        # Include loops with no exit as well as blocks that can reach one.
+        work.reset(False)
+        while (b := work.pop()) >= 0:
             L.live_at_end(b, live)
             istart = blocks[b].instr_start
             icount = blocks[b].instr_count
@@ -445,9 +499,6 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True, bint pr
                 if instrs[i].flags & FLAG_STMT_ROOT:
                     L.target_live[i] = L.step_backward(i, live)
 
-            # live is now live_in[b]; always propagate to predecessors so a
-            # first-touch reaches them even when live_in is empty. Re-enqueue a
-            # predecessor when it is first touched or its live_out grew.
             if materialize_live_in:
                 memcpy(&L.live_in[<int64_t>b * nw], live.bits.data(), <size_t>nw * sizeof(uint64_t))
             for e in range(pred_head[b], pred_head[b + 1]):
@@ -457,12 +508,8 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True, bint pr
                     w = live.active[j]
                     if add_word(L.live_out, s, w, live.bits[w]):
                         changed = True
-                if (not visited[s]) or changed:
-                    visited[s] = 1
-                    if not inq[s]:
-                        stack[sp] = s
-                        sp += 1
-                        inq[s] = 1
+                if changed:
+                    work.add(s)
 
     return L
 
