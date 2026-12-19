@@ -1302,6 +1302,8 @@ cdef class Func:
     def _dom(self, int32_t a, int32_t b):
         # a dominates b (reflexive), via the idom chain populated on demand by
         # verify(); entry's idom is entry. Debug-only.
+        if not (0 <= a < self.n_blocks and 0 <= b < self.n_blocks):
+            raise IndexError("block id out of range")
         cdef int32_t r = b
         cdef int32_t nr
         while True:

@@ -481,7 +481,7 @@ def liveness_debug(entry, mode=None, callback=None):
 
 
 # --------------------------------------------------------------------------
-# Dominators: Cooper-Harvey-Kennedy iterative idom + dom-tree Euler tour.
+# Dominators: Cooper-Harvey-Kennedy iterative idom + dom-tree preorder.
 # --------------------------------------------------------------------------
 
 cdef class Dominators:
@@ -506,7 +506,7 @@ cdef class Dominators:
         free(self.child_list)
 
     cdef bint dominates(self, int32_t a, int32_t b) noexcept nogil:
-        # a dominates b iff a's Euler interval encloses b's (reflexive).
+        # a dominates b iff a's subtree interval encloses b's (reflexive).
         return self.tin[a] <= self.tin[b] and self.tout[b] <= self.tout[a]
 
     # --- python debug accessors ------------------------------------------
@@ -526,6 +526,8 @@ cdef class Dominators:
         return d
 
     def dominates_q(self, int a, int b):
+        if not (0 <= a < self.n_blocks and 0 <= b < self.n_blocks):
+            raise IndexError("block id out of range")
         return bool(self.dominates(<int32_t>a, <int32_t>b))
 
 
@@ -546,17 +548,21 @@ cdef Dominators compute_dominators(Func func):
     cdef int32_t nb = func.n_blocks
     cdef int32_t ne = func.n_edges
     D.n_blocks = nb
+    if nb == 0:
+        return D
+    if func.entry_block != 0:
+        raise ValueError("expected entry block first in reverse postorder")
 
     cdef Edge* edges = func.edges
     cdef int32_t i, b, e, s, p, new_idom, cur
 
-    D.idom = <int32_t*>malloc(<size_t>(nb if nb > 0 else 1) * sizeof(int32_t))
-    D.tin = <int32_t*>malloc(<size_t>(nb if nb > 0 else 1) * sizeof(int32_t))
-    D.tout = <int32_t*>malloc(<size_t>(nb if nb > 0 else 1) * sizeof(int32_t))
+    D.idom = <int32_t*>malloc(<size_t>nb * sizeof(int32_t))
+    D.tin = <int32_t*>malloc(<size_t>nb * sizeof(int32_t))
+    D.tout = <int32_t*>malloc(<size_t>nb * sizeof(int32_t))
     D.pred_head = <int32_t*>calloc(<size_t>nb + 1, sizeof(int32_t))
     D.pred_src = <int32_t*>malloc(<size_t>(ne if ne > 0 else 1) * sizeof(int32_t))
     D.child_head = <int32_t*>calloc(<size_t>nb + 1, sizeof(int32_t))
-    D.child_list = <int32_t*>malloc(<size_t>(nb if nb > 0 else 1) * sizeof(int32_t))
+    D.child_list = <int32_t*>malloc(<size_t>nb * sizeof(int32_t))
     if (D.idom == NULL or D.tin == NULL or D.tout == NULL or D.pred_head == NULL
             or D.pred_src == NULL or D.child_head == NULL or D.child_list == NULL):
         raise MemoryError()
@@ -594,7 +600,12 @@ cdef Dominators compute_dominators(Func func):
                     new_idom = p
                 else:
                     new_idom = _dom_intersect(D.idom, p, new_idom)
-            if new_idom != -1 and D.idom[b] != new_idom:
+            # On the first sweep each non-entry block must have an
+            # earlier predecessor. Otherwise idom links need not decrease
+            # and _dom_intersect cannot compare block ids.
+            if new_idom < 0:
+                raise ValueError(f"block {b} has no earlier predecessor in reverse postorder")
+            if D.idom[b] != new_idom:
                 D.idom[b] = new_idom
                 changed = True
 
@@ -604,14 +615,14 @@ cdef Dominators compute_dominators(Func func):
 
     # Dom-tree child CSR (each non-entry block is a child of its idom).
     for b in range(nb):
-        if b != entry and D.idom[b] != -1:
+        if b != entry:
             D.child_head[D.idom[b] + 1] += 1
     for b in range(nb):
         D.child_head[b + 1] += D.child_head[b]
     for b in range(nb):
         cursor[b] = D.child_head[b]
     for b in range(nb):
-        if b != entry and D.idom[b] != -1:
+        if b != entry:
             p = D.idom[b]
             D.child_list[cursor[p]] = b
             cursor[p] += 1
@@ -642,8 +653,6 @@ cdef Dominators compute_dominators(Func func):
 
 def _populate_dominators_for_verify(Func func):
     """Populate the ``BlockInfo.idom`` cache used only by ``Func.verify``."""
-    if func.n_blocks == 0:
-        return
     compute_dominators(func)
 
 
@@ -725,6 +734,8 @@ cdef class LoopForest:
         return out
 
     def crosses_loop_q(self, int def_block, int use_block):
+        if not (0 <= def_block < self.n_blocks and 0 <= use_block < self.n_blocks):
+            raise IndexError("block id out of range")
         return bool(self.crosses_loop(<int32_t>def_block, <int32_t>use_block))
 
 

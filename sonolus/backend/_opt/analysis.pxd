@@ -175,7 +175,7 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=*, bint prese
 # * ``idom[b]``          immediate dominator (idom[entry] == entry); also written
 #                        back into ``func.blocks[b].idom`` (the reserved field).
 # * dom-tree children    CSR (``child_head`` / ``child_list``).
-# * ``tin`` / ``tout``   Euler-tour in/out numbers over the dom tree, giving an
+# * ``tin`` / ``tout``   Half-open preorder interval of each subtree, giving an
 #                        O(1) ``dominates(a, b)`` query (a dom b iff a's interval
 #                        contains b's).
 # --------------------------------------------------------------------------
@@ -191,7 +191,7 @@ cdef class Dominators:
     cdef int32_t* child_head    # [nb+1]    dom-tree child CSR offsets
     cdef int32_t* child_list    # [nb]      dom-tree children (each non-entry once)
 
-    # a dominates b (reflexive: a dom a). O(1) via the Euler intervals.
+    # a dominates b (reflexive: a dom a). O(1) via subtree intervals.
     cdef bint dominates(self, int32_t a, int32_t b) noexcept nogil
 
 
