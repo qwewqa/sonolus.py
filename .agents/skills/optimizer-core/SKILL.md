@@ -38,7 +38,8 @@ Everything in the arena is index-addressed: a value *is* an instruction and its 
 From `driver.pyx`'s `_pipeline`, which is the authoritative description:
 
 - **minimal (-O0)**: `cfg_cleanup` -> bump allocation. If bump exceeds 4096 slots, first-fit packing reuses
-  temporary storage and keeps all stores. The mid-end is bypassed entirely.
+  temporary storage and keeps all stores. If packing fails, a retry shortens array lifetimes at complete
+  overwrites within a block. The mid-end is bypassed entirely.
 - **fast (-O1)**: `cfg_cleanup` -> `build_ssa` -> `midend_round(allow_repeat=False)` -> `lower_from_ssa` ->
   try-bump allocation -> `fuse_rmw` -> `fuse_copy` -> `fuse_store_results`. No LICM, `rewrite_switch`, or
   if-conversion: iteration speed over codegen quality.
