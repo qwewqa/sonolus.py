@@ -2910,7 +2910,8 @@ cdef class _SCCP:
 # --------------------------------------------------------------------------
 
 cdef int32_t _remap_place_c(
-    Func dst, Func src, int32_t old_pid, const vector[int32_t]& newidx, dict place_map, dict const_override
+    Func dst, Func src, int32_t old_pid, const vector[int32_t]& newidx, dict place_map, dict const_override,
+    bint bake_indices,
 ) except -1:
     cdef int32_t kind = src.places[old_pid].kind
     cdef int32_t flags = src.places[old_pid].flags
@@ -2918,7 +2919,7 @@ cdef int32_t _remap_place_c(
     cdef int32_t iv = src.places[old_pid].index_val
     cdef int32_t off = src.places[old_pid].offset
     cdef bint baked
-    if iv >= 0:
+    if bake_indices and iv >= 0:
         # Normalize a constant index into the offset here, where the rebuild interns the place, so
         # the passes that follow see the address marshal-in would have built from the same CFG:
         # GVN keys a load on (block, index, offset) and LICM speculates only a constant-address
@@ -2927,7 +2928,7 @@ cdef int32_t _remap_place_c(
         # kind and the offset semantics are kind-independent (ir.pxd): a real block, a pointer
         # target, and a temp all address ``value(index) + offset``. The index may be one this
         # rebuild is itself folding, so the override wins over what the source arena still says.
-        override = const_override.get(iv)
+        override = const_override.get(iv) if const_override else None
         if override is None:
             baked = _bake_const_index(src, &off, &iv)
         else:
@@ -2949,9 +2950,9 @@ cdef int32_t _remap_place_c(
     return pid
 
 
-cdef inline int32_t _copy_ssa_value(
+cdef int32_t copy_ssa_value(
     Func dst, Func src, int32_t ni, int32_t old, int32_t block, int32_t arg,
-    const vector[int32_t]& newidx, dict places, dict overrides,
+    const vector[int32_t]& newidx, dict places, dict overrides, bint bake_indices,
 ) except -1:
     # Ordinary values keep their flags, arity and payload. Only place ids and
     # value references change. Phis need the caller's incoming edge order.
@@ -2961,14 +2962,14 @@ cdef inline int32_t _copy_ssa_value(
     dst.instrs[ni].block = block
     dst.instrs[ni].arg_start = arg
     if ins.op == OPX_GET or ins.op == OPX_SET:
-        dst.instrs[ni].aux = _remap_place_c(dst, src, ins.aux, newidx, places, overrides)
+        dst.instrs[ni].aux = _remap_place_c(dst, src, ins.aux, newidx, places, overrides, bake_indices)
     for j in range(ins.nargs):
         value = <int32_t>src.args[ins.arg_start + j]
         dst.args[arg + j] = <uint32_t>mapped_index(newidx, value)
     return arg + ins.nargs
 
 
-cdef void _remap_undef(Func dst, Func src, const vector[int32_t]& newidx) except *:
+cdef void remap_undef(Func dst, Func src, const vector[int32_t]& newidx) except *:
     cdef int32_t v
     dst.undef_val = newidx[src.undef_val] if 0 <= src.undef_val < src.n_instrs else -1
     dst._ssa_undef = set()
@@ -3087,9 +3088,9 @@ cdef Func _build_compacted(Func src, list order, list keep_instr, dict const_ove
                 ins.aux = dst._intern_const(val)
                 ins.nargs = 0
             else:
-                arg = _copy_ssa_value(dst, src, ni, i, k, arg, newidx, places, const_override)
+                arg = copy_ssa_value(dst, src, ni, i, k, arg, newidx, places, const_override, True)
     dst.n_args = arg
-    _remap_undef(dst, src, newidx)
+    remap_undef(dst, src, newidx)
     return dst
 
 
@@ -3840,7 +3841,7 @@ def _run_dce(Func f):
     order = _dce_rpo(succ, f.entry_block)
     if not changed and len(order) == nb and False not in live:
         return (f, False)
-    newf = _build_compacted(f, order, live, {}, edges)
+    newf = _build_compacted(f, order, live, None, edges)
     return (newf, True)
 
 
@@ -3925,7 +3926,6 @@ cdef Func _emit_from_model(Func src, list pblocks, list order):
     cdef vector[vector[int32_t]] incoming
     cdef dict pre_phi = {}
     cdef dict places = {}
-    cdef dict overrides = {}
     cdef _PlanBlock plan
     cdef _PlanEdge spec
     cdef BlockInfo* block
@@ -4020,10 +4020,10 @@ cdef Func _emit_from_model(Func src, list pblocks, list order):
                     dst.args[arg] = <uint32_t>operand
                     arg += 1
             else:
-                arg = _copy_ssa_value(dst, src, ni, old, k, arg, newidx, places, overrides)
+                arg = copy_ssa_value(dst, src, ni, old, k, arg, newidx, places, None, True)
             ni += 1
     dst.n_args = arg
-    _remap_undef(dst, src, newidx)
+    remap_undef(dst, src, newidx)
     return dst
 
 
