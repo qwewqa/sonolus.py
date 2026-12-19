@@ -5,6 +5,8 @@ still decides where every assignment to that name writes. Rejecting only the one
 such a declaration change the meaning of live code with no diagnostic.
 """
 
+import traceback
+
 import pytest
 
 from sonolus.script.internal.error import CompilationError
@@ -32,8 +34,10 @@ def test_nonlocal_in_a_dead_branch_is_rejected():
             bump()
         return total
 
-    with pytest.raises(CompilationError, match="Nonlocal statements are not supported"):
+    with pytest.raises(CompilationError, match="Nonlocal statements are not supported") as caught:
         run_compiled(fn)
+    frames = traceback.extract_tb(caught.value.__traceback__)
+    assert any(frame.name == "bump" and frame.line == "nonlocal total" for frame in frames)
 
 
 def test_nonlocal_behind_a_constant_flag_is_rejected():
@@ -192,3 +196,22 @@ def test_a_dead_branch_without_a_declaration_still_compiles():
         return bump() + total
 
     assert run_and_validate(fn) == 3
+
+
+def test_declarations_in_unused_nested_scopes_do_not_belong_to_the_caller():
+    def fn():
+        total = 1
+
+        def unused():
+            nonlocal total
+            total += 2
+
+        if ENABLED:
+
+            class Inner:
+                global _module_global  # ruff: ignore[global-statement]
+                _module_global = 2
+
+        return total
+
+    assert run_and_validate(fn) == 1
