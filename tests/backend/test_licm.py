@@ -370,6 +370,19 @@ def test_zero_trip_loop_does_not_speculate_faulting_op():
     _assert_semantics(build, seed={RU.value: [3.0, 0.0, 0.0]})
 
 
+@pytest.mark.parametrize("op", [Op.HasEffectClip, Op.HasParticleEffect, Op.HasSkinSprite])
+@pytest.mark.parametrize(("resource_id", "hoisted"), [(None, False), (0.5, False), (1, True)])
+def test_loop_can_speculate_availability_only_for_known_integer_ids(op, resource_id, hoisted):
+    def build():
+        value = _ru(0) if resource_id is None else IRConst(resource_id)
+        # The sum can move even when the availability check alone is too cheap.
+        return _top_tested_loop(IRPureInstr(Op.Add, [IRPureInstr(op, [value]), _ru(2)]))
+
+    entry = _parse_sections(_text(build, _SSA_LICM))[0]
+    assert (op.value in entry) == hoisted
+    _assert_semantics(build, seed={RU.value: [0.5, 0.0, 3.0]})
+
+
 def test_zero_trip_loop_does_not_speculate_faulting_operand():
     # Same shape, but the divide is an OPERAND of a non-faulting root: the product is
     # what passes the latch test, and hoisting it would take the divide along. The
