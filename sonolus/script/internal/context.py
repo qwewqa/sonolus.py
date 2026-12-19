@@ -237,7 +237,7 @@ class Context:
     scope: Scope
     loop_variables: dict[str, ValueBinding]  # Initialized only on prepared loop headers.
     live: bool
-    loop_conflict_candidates: list[str] | None
+    loop_conflict_candidates: dict[str, None] | None
 
     def __init__(
         self,
@@ -437,12 +437,10 @@ class Context:
                 else:
                     incoming = self.scope.get_binding(name)
                     if type(incoming) is not ValueBinding or incoming.value is not target_value:
-                        # The body can still read the binding after this back edge.
-                        candidates = header.loop_conflict_candidates
-                        if candidates is None:
-                            header.loop_conflict_candidates = [name]
-                        else:
-                            candidates.append(name)
+                        # Check at loop exit, once per name in first-seen order.
+                        if header.loop_conflict_candidates is None:
+                            header.loop_conflict_candidates = {}
+                        header.loop_conflict_candidates[name] = None
 
     def check_loop_conflicts(self, exit_ctx: Context | None = None, break_ctxs: Sequence[Context] = ()):
         """Handle every loop variable a back edge re-bound, once the loop is closed.
@@ -462,10 +460,9 @@ class Context:
         exits = break_ctxs if exit_ctx is None else [exit_ctx, *break_ctxs]
         loop_variables = self.loop_variables
         for name in candidates:
-            loop_binding = loop_variables[name]
-            if _binding_was_read(loop_binding):
+            entry_binding_ids = _unread_binding_ids(loop_variables[name])
+            if entry_binding_ids is None:
                 raise RuntimeError(f"Variable '{name}' may have conflicting definitions between loop iterations")
-            entry_binding_ids = _binding_and_descendants(loop_binding)
             for exit_context in exits:
                 scope = exit_context.scope
                 if id(scope.get_binding(name)) in entry_binding_ids:
@@ -654,46 +651,24 @@ class ValueBinding:
     merged_into: list[ValueBinding] | None = None
 
 
-def _binding_was_read(binding: ValueBinding) -> bool:
-    if binding.read_count > 0:
-        return True
-    if not binding.merged_into:
-        return False
-    # Key the visited set by id: ValueBinding is an unhashable mutable dataclass, and every
-    # object reached here is kept alive by the stack and the edges themselves.
-    seen = {id(binding)}
-    stack = [*binding.merged_into]
+def _unread_binding_ids(binding: ValueBinding) -> set[int] | None:
+    """Return the binding and its descendants by identity, or None if any was read.
+
+    Merges and nested loop headers link bindings for the same value. These
+    links keep the bindings alive, so their IDs cannot be reused during the walk.
+    """
+    seen = set()
+    stack = [binding]
     while stack:
         current = stack.pop()
         if id(current) in seen:
             continue
+        if current.read_count:
+            return None
         seen.add(id(current))
-        if current.read_count > 0:
-            return True
         if current.merged_into:
             stack.extend(current.merged_into)
-    return False
-
-
-def _binding_and_descendants(binding: ValueBinding) -> set[int]:
-    """Collect the id of `binding` and of every binding a merge or a nested loop header derived from it.
-
-    Every binding along those edges holds this binding's value object, so a scope holding any of
-    them holds the value the loop was entered with. Keyed by id for the reason _binding_was_read is,
-    and safely: the edges keep everything reachable alive, so no id can be recycled under the set.
-    """
-    result = {id(binding)}
-    if not binding.merged_into:
-        return result
-    stack = [*binding.merged_into]
-    while stack:
-        current = stack.pop()
-        if id(current) in result:
-            continue
-        result.add(id(current))
-        if current.merged_into:
-            stack.extend(current.merged_into)
-    return result
+    return seen
 
 
 @dataclass(slots=True)
