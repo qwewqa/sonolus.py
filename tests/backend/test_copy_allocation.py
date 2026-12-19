@@ -72,6 +72,21 @@ def test_scalar_sources_follow_copy_order(order):
     assert result.blocks[B] == [11, 22, 33, 44]
 
 
+def test_copy_order_ignores_dead_stores_and_keeps_their_side_effects():
+    places = _scalars()
+    dead = TempBlock("dead")[0]
+    statements = [*_initialize(places), IRSet(dead, IRInstr(Op.DebugLog, [IRConst(7)]))]
+    for i, place in enumerate(places):
+        statements.append(IRSet(BlockPlace(B, i), IRGet(place)))
+        statements.append(IRSet(dead, IRConst(999)))
+
+    cfg = _opt(BasicBlock(statements=statements))
+    assert _copy_lengths(cfg) == [4]
+    result = _run(cfg)
+    assert result.log == [7]
+    assert result.blocks[B] == [11, 22, 33, 44]
+
+
 @pytest.mark.parametrize("count", [65, 129])
 def test_grouped_interference_crosses_bitset_word_boundaries(count):
     places = [TempBlock(f"t{i}")[0] for i in range(count)]
