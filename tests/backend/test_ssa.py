@@ -121,6 +121,22 @@ def test_dominators_loop_chain():
     assert not d["dominates"](2, 1)
 
 
+def test_dominator_queries_validate_block_ids():
+    empty = ir.Func()
+    analysis._populate_dominators_for_verify(empty)
+    for query in (empty._dom, analysis.Dominators().dominates_q):
+        with pytest.raises(IndexError):
+            query(0, 0)
+
+    entry = BasicBlock()
+    for query in (ir.marshal_in(entry)._dom, analysis.dominators_debug(entry)["dominates"]):
+        for invalid in (-1, 1):
+            with pytest.raises(IndexError):
+                query(invalid, 0)
+            with pytest.raises(IndexError):
+                query(0, invalid)
+
+
 # ---------------------------------------------------------------------------
 # SSA construction -- structural.
 # ---------------------------------------------------------------------------
@@ -583,13 +599,36 @@ def test_swap_phi_cycle_sequentialized():
 
 
 def test_ssa_after_splitting_both_incoming_loop_edges():
-    # Both entry and latch branch. The first unssa appends both split
-    # predecessors after the header, so block numbers no longer follow RPO.
+    # Both entry and latch branch. The split on the entry edge becomes
+    # the header's immediate dominator and must precede it in the arena.
     entry = _swap_loop()
     entry.test = IRConst(1)
     entry.connect_to(BasicBlock(), 0)
     lowered = ir.debug_run(entry, phases=["ssa", "unssa", "ssa", "unssa"])
     assert _interp(lowered).log == [2, 1]
+
+
+def test_ssa_after_splitting_the_only_surviving_phi_edge():
+    # The second test repeats a case. Removing it leaves one incoming
+    # edge, whose split block defines the constant used at the join.
+    x, result = _sc("x"), _sc("result")
+    source = BlockPlace(500, 0)
+    entry = BasicBlock(
+        statements=[IRSet(source, IRConst(1)), IRSet(x, IRGet(source)), IRSet(result, IRConst(7))],
+        test=IRPureInstr(Op.Equal, [IRGet(x), IRConst(1)]),
+    )
+    other = BasicBlock(
+        statements=[IRSet(result, IRConst(8))],
+        test=IRPureInstr(Op.Equal, [IRGet(x), IRConst(1)]),
+    )
+    join = BasicBlock(statements=[IRInstr(Op.DebugLog, [IRGet(result)])])
+    entry.connect_to(join, None)
+    entry.connect_to(other, 0)
+    other.connect_to(join, None)
+    other.connect_to(BasicBlock(), 0)
+
+    lowered = ir.debug_run(entry, phases=["ssa", "rewrite_switch", "unssa", "ssa", "unssa"])
+    assert _interp(lowered).log == [7]
 
 
 # ---------------------------------------------------------------------------

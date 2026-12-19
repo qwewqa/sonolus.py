@@ -1182,7 +1182,6 @@ cdef class _SSABuilder:
         # by block id. Parallel edges share a seal but keep distinct phi slots.
         self.dom = compute_dominators(src)
         cdef int32_t b, first, last, end, target = self.entry
-        cdef bint ordered = True
         for b in range(self.nb):
             first = self.dom.pred_head[b]
             end = self.dom.pred_head[b + 1]
@@ -1193,12 +1192,7 @@ cdef class _SSABuilder:
                 self.seal_after[last].push_back(b)
                 if last >= b:
                     target = b
-            # Debug pipelines can append split blocks out of RPO. Shortcut
-            # only while every block has an increasing path from entry,
-            # so a dominator cannot have a higher id than its descendants.
-            if b != self.entry and (first == end or self.dom.pred_src[first] >= b):
-                ordered = False
-            self.read_limit[b] = target if ordered else b
+            self.read_limit[b] = target
 
     def __dealloc__(self):
         kh_destroy_i64i32(self.cur_def)  # NULL-safe
@@ -1579,7 +1573,7 @@ cdef class _SSABuilder:
     cdef void _seal(self, int32_t block):
         self.sealed[block] = 1
         # All phis created while this block was open are incomplete.
-        # Filling them can create additional, already complete phis.
+        # Filling one can create complete phis in sealed predecessors.
         cdef list phis = self.block_phis[block]
         cdef int32_t i, phi
         for i in range(len(phis)):
@@ -2238,6 +2232,10 @@ cdef class _UnSSA:
             dst._push_edge(b, src.edges[e].dst, None)
             dst.blocks[b].edge_count = dst.n_edges - dst.blocks[b].edge_start
 
+        # A split can dominate its destination, which must come later in
+        # RPO for a subsequent SSA pass. Reorder without running cleanup.
+        if self.split_edge:
+            return _Cleaner(dst, True).rebuild()
         return dst
 
     def _emit_tree_root(self, int32_t v, int32_t block):
@@ -4197,7 +4195,7 @@ cdef tuple _licm_plan_loop(
     if header == entry:
         return None
 
-    # A dominator must enclose the Euler intervals of every target. Keep
+    # A dominator must enclose the preorder intervals of every target. Keep
     # their extrema so many latches or exits do not cost a scan per value.
     cdef int32_t latch_start = INT32_MAX, latch_end = -1
     cdef int32_t exit_start = INT32_MAX, exit_end = -1

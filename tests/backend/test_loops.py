@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from itertools import pairwise
 
+import pytest
+
 from sonolus.backend._opt import analysis  # ruff: ignore[import-private-name]
 from sonolus.backend.ir import IRGet
 from sonolus.backend.optimize.flow import BasicBlock
@@ -53,6 +55,17 @@ def _shared_header_two_latch() -> BasicBlock:
     a.connect_to(b, None)
     b.connect_to(h, None)  # latch 2
     return entry
+
+
+def test_loop_queries_validate_block_ids():
+    with pytest.raises(IndexError):
+        analysis.LoopForest().crosses_loop_q(0, 0)
+    crosses = analysis.loops_debug(BasicBlock())["crosses"]
+    for invalid in (-1, 1):
+        with pytest.raises(IndexError):
+            crosses(invalid, 0)
+        with pytest.raises(IndexError):
+            crosses(0, invalid)
 
 
 def test_nested_two_loops_forest():
