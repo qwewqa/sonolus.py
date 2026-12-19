@@ -332,8 +332,6 @@ cdef class Func:
         self._const_intern = kh_init_i64i32()
         if self._const_intern == NULL:
             raise MemoryError()
-        self._temp_intern = {}
-        self._place_intern = {}
         self.blocks_type = None
         self.callback = None
         self._block_enum_by_id = {}
@@ -569,6 +567,13 @@ cdef class Func:
         resolved_member = None
 
         if isinstance(block, TempBlock):
+            # Most references are to the base of a scalar. An exact zero
+            # index and offset need no folding or second temp lookup.
+            if (block.size == 1 and type(index) is int and index == 0
+                    and type(py_offset) is int and py_offset == 0):
+                cached = self._scalar_places.get(block.name)
+                if cached is not None:
+                    return <int32_t>cached
             block_ref = self._intern_temp(block)
             if block.size == 0:
                 kind = PLACE_TEMP_SIZE0
@@ -645,12 +650,19 @@ cdef class Func:
         ):
             flags |= PLACE_RUNTIME_CONST
 
-        key = (kind, block_ref, index_val, off, flags)
-        cached = self._place_intern.get(key)
+        # A folded scalar address must find the same place as a literal zero.
+        cdef dict places
+        if kind == PLACE_TEMP_SCALAR and index_val == -1 and off == 0:
+            places = self._scalar_places
+            key = block.name
+        else:
+            places = self._place_intern
+            key = (kind, block_ref, index_val, off, flags)
+        cached = places.get(key)
         if cached is not None:
             return <int32_t>cached
         cdef int32_t pid = self._add_place(kind, flags, block_ref, index_val, off)
-        self._place_intern[key] = pid
+        places[key] = pid
         return pid
 
     # -- statement / value expansion (marshal in) --------------------------
@@ -925,6 +937,9 @@ cdef class Func:
         return 0
 
     cdef void _init_marshal(self, object mode, object callback) except *:
+        self._scalar_places = {}
+        self._temp_intern = {}
+        self._place_intern = {}
         self.callback = callback
         if mode is not None:
             self.blocks_type = mode.blocks
@@ -932,6 +947,12 @@ cdef class Func:
         else:
             self.blocks_type = None
             self._block_map = {}
+
+    cdef void _finish_marshal(self):
+        self._scalar_places = None
+        self._temp_intern = None
+        self._place_intern = None
+        self._rtc_memo.clear()
 
     cdef int _marshal(self, object entry, object mode, object callback) except -1:
         self._init_marshal(mode, callback)
@@ -965,9 +986,7 @@ cdef class Func:
             for e in sorted(pyb.outgoing, key=_edge_sort_key):
                 self._push_edge(bid, <int32_t>block_id[e.dst], e.cond)
             self.blocks[bid].edge_count = self.n_edges - self.blocks[bid].edge_start
-        self._temp_intern.clear()
-        self._place_intern.clear()
-        self._rtc_memo.clear()
+        self._finish_marshal()
         return 0
 
     cdef int _marshal_context(self, object entry, object mode, object callback) except -1:
@@ -1000,9 +1019,7 @@ cdef class Func:
             for condition, target in _ordered_context_edges(context, _context_emit_sort_key):
                 self._push_edge(bid, <int32_t>context_id[target], condition)
             self.blocks[bid].edge_count = self.n_edges - self.blocks[bid].edge_start
-        self._temp_intern.clear()
-        self._place_intern.clear()
-        self._rtc_memo.clear()
+        self._finish_marshal()
         return 0
 
     # -- marshal out -------------------------------------------------------

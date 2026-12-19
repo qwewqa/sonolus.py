@@ -303,6 +303,7 @@ cdef class Func:
         # Boundary-only Python state (GIL held; never touched in nogil passes).
         list names
         int32_t _import_depth, _peak_depth
+        dict _scalar_places
         dict _temp_intern
         dict _place_intern
         object blocks_type
@@ -341,6 +342,7 @@ cdef class Func:
     cdef int _emit_stmt(self, object stmt, int32_t block_id) except -1
     cdef int _push_edge(self, int32_t src, int32_t dst, object cond) except -1
     cdef void _init_marshal(self, object mode, object callback) except *
+    cdef void _finish_marshal(self)
     cdef int _marshal(self, object entry, object mode, object callback) except -1
     cdef int _marshal_context(self, object entry, object mode, object callback) except -1
     cdef object _make_const(self, double d, bint is_int)
