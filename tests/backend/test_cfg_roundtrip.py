@@ -125,6 +125,31 @@ def test_pointer_deref_block_is_blockplace():
     assert "[i]" in cfg_to_text(b0)  # sanity of the source shape
 
 
+@pytest.mark.parametrize("folded_first", [False, True])
+def test_scalar_base_addresses_share_a_place_without_aliasing_other_sizes(folded_first):
+    addresses = [
+        _scalar("x"),
+        BlockPlace(TempBlock("x"), IRConst(0)),
+        BlockPlace(TempBlock("x"), 3, -3),
+    ]
+    if folded_first:
+        addresses.reverse()
+    addresses.extend([TempBlock("x", 2)[0], TempBlock("x", 0)[0]])
+    cfg = BasicBlock(statements=[IRSet(place, IRConst(1)) for place in addresses])
+    func = ir.marshal_in(cfg, None, None)
+    assert func.verify()
+    assert func.stats()["temps"] == 3
+    assert func.stats()["places"] == 3
+    exported = ir.to_basic_blocks(func)
+    assert [stmt.place.block.size for stmt in exported.statements] == [1, 1, 1, 2, 0]
+
+
+def test_interned_scalar_still_rejects_a_boolean_index():
+    cfg = BasicBlock(statements=[IRSet(_scalar("x"), IRConst(1)), IRSet(TempBlock("x")[False], IRConst(2))])
+    with pytest.raises(ValueError, match="Unsupported index: False"):
+        ir.marshal_in(cfg, None, None)
+
+
 def test_array_temps():
     b0 = BasicBlock()
     arr = TempBlock("a3", 8)
