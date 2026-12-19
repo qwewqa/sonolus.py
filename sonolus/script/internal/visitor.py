@@ -5,7 +5,6 @@ import functools
 import inspect
 import os
 import types
-from collections import ChainMap
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import nullcontext
 from inspect import ismethod
@@ -45,9 +44,12 @@ from sonolus.script.internal.context import (
     using_ctx,
 )
 from sonolus.script.internal.descriptor import SonolusDescriptor
+from sonolus.script.internal.dict_impl import DictImpl
 from sonolus.script.internal.error import CompilationError, caused_by_attribute_error
 from sonolus.script.internal.impl import bind_arguments, validate_callee, validate_value
 from sonolus.script.internal.meta_fn import meta_fn
+from sonolus.script.internal.range import Range
+from sonolus.script.internal.set_impl import SetImpl
 from sonolus.script.internal.transient import TransientValue
 from sonolus.script.internal.tuple_impl import TupleImpl, has_tuple_iter, tuple_iter
 from sonolus.script.internal.value import Value
@@ -169,9 +171,13 @@ def _ensure_excepthook() -> None:
 
 def generate_fn_impl(fn: Callable):
     _ensure_excepthook()
+    if isinstance(fn, ConstantValue) and fn._is_py_():
+        # A wrapped function can go straight to the FunctionType case.
+        # Other callables can themselves be wrapped.
+        fn = fn._as_py_()
+        if type(fn) is not FunctionType:
+            return generate_fn_impl(fn)
     match fn:
-        case ConstantValue() as value if value._is_py_():
-            return generate_fn_impl(value._as_py_())
         case MethodType() as method:
             return functools.partial(generate_fn_impl(method.__func__), method.__self__)
         case FunctionType() as function:
@@ -192,14 +198,18 @@ def generate_fn_impl(fn: Callable):
                 raise TypeError(f"'{_type_name(fn)}' object is not callable")
 
 
-def _compute_fn_info(fn: Callable) -> tuple[str, str, ChainMap]:
+# A closure, when present, precedes the function's globals and builtins.
+type _Namespaces = tuple[dict[str, Any], ...]
+
+
+def _compute_fn_info(fn: Callable) -> tuple[str, str, _Namespaces]:
     function_name = getattr(fn, "__name__", "<unnamed>")
     module = getattr(fn, "__module__", None)
     if module is not None:
         qualified_name = f"{module}.{getattr(fn, '__qualname__', function_name)}"
     else:
         qualified_name = f"<unknown>.{getattr(fn, '__qualname__', function_name)}"
-    return function_name, qualified_name, ChainMap(fn.__globals__, fn.__builtins__)
+    return function_name, qualified_name, (fn.__globals__, fn.__builtins__)
 
 
 # Only cache plain functions; bound methods are ephemeral and would leak cache entries.
@@ -262,7 +272,7 @@ def eval_fn(fn: Callable, /, *args, **kwargs):
         nonlocal_vars = {
             var: cell.cell_contents for var, cell in zip(code.co_freevars, closure, strict=True) if cell is not None
         }
-        global_vars = ChainMap(nonlocal_vars, *global_base.maps)
+        global_vars = (nonlocal_vars, *global_base)
     return Visitor(
         source_file,
         bound_args,
@@ -666,7 +676,7 @@ def mark_start(function_name: str) -> Callable[[], None]:
 
 class Visitor(ast.NodeVisitor):
     source_file: str
-    globals: dict[str, Any]
+    globals: _Namespaces
     bound_args: inspect.BoundArguments
     used_names: dict[str, int]
     return_ctxs: list[Context]  # Contexts at return statements, which will branch to the exit
@@ -693,7 +703,7 @@ class Visitor(ast.NodeVisitor):
         self,
         source_file: str,
         bound_args: inspect.BoundArguments,
-        global_vars: dict[str, Any],
+        global_vars: _Namespaces,
         parent: Visitor | None,
         function_name: str,
         qualified_name: str | None = None,
@@ -703,9 +713,7 @@ class Visitor(ast.NodeVisitor):
         self.source_file = source_file
         self.globals = global_vars
         self.nonlocal_names = parent.nonlocal_names if parent is not None else nonlocal_names
-        self.has_custom_namespaces = isinstance(global_vars, ChainMap) and any(
-            type(mapping) is not dict for mapping in global_vars.maps[-2:]
-        )
+        self.has_custom_namespaces = any(type(mapping) is not dict for mapping in global_vars[-2:])
         self.bound_args = bound_args
         self.used_names = {}
         self.return_ctxs = []
@@ -966,8 +974,6 @@ class Visitor(ast.NodeVisitor):
     def construct_genexpr(
         self, generators: Iterable[ast.comprehension], elt: ast.expr, initial_iterator: Value | None = None
     ):
-        from sonolus.script.internal.set_impl import SetImpl
-
         if not generators:
             if isinstance(elt, ast.Starred):
                 # Unpacking does not forward send/throw/close, which the subset's yield-from also does not support.
@@ -1304,8 +1310,6 @@ class Visitor(ast.NodeVisitor):
         self.handle_assign(node.target, value)
 
     def visit_For(self, node):
-        from sonolus.script.internal.set_impl import SetImpl
-
         iterable = self.visit(node.iter)
         if not ctx().live:
             return
@@ -1594,10 +1598,6 @@ class Visitor(ast.NodeVisitor):
             case ast.MatchMapping():
                 raise NotImplementedError("Match mappings are not supported")
             case ast.MatchClass(cls=cls, patterns=patterns, kwd_attrs=kwd_attrs, kwd_patterns=kwd_patterns):
-                from sonolus.script.internal.dict_impl import DictImpl
-                from sonolus.script.internal.range import Range
-                from sonolus.script.internal.set_impl import SetImpl
-
                 cls = self.visit(cls)
                 if not ctx().live:
                     return ctx().into_dead(), ctx(), []
@@ -1977,8 +1977,6 @@ class Visitor(ast.NodeVisitor):
         return ctx().scope.take_value(res_name)
 
     def visit_Dict(self, node):
-        from sonolus.script.internal.dict_impl import DictImpl
-
         results = []
         for k, v in zip(node.keys, node.values, strict=True):
             if not ctx().live:
@@ -1998,8 +1996,6 @@ class Visitor(ast.NodeVisitor):
         return DictImpl.from_items(results)
 
     def visit_Set(self, node):
-        from sonolus.script.internal.set_impl import SetImpl
-
         values = []
         for elt in node.elts:
             if isinstance(elt, ast.Starred):
@@ -2024,8 +2020,6 @@ class Visitor(ast.NodeVisitor):
         raise NotImplementedError("Dict comprehensions are not supported")
 
     def visit_GeneratorExp(self, node):
-        from sonolus.script.internal.set_impl import SetImpl
-
         if is_async_generator_expression(node):
             raise NotImplementedError("Async generator expressions are not supported")
         # Only the outermost iterable is evaluated in the enclosing scope, and eagerly, as in Python. Doing it
@@ -2075,8 +2069,6 @@ class Visitor(ast.NodeVisitor):
         return validate_value(None)  # send() is unsupported, so yield returns None
 
     def visit_YieldFrom(self, node):
-        from sonolus.script.internal.set_impl import SetImpl
-
         value = self.visit(node.value)
         if not ctx().live:
             return validate_value(None)
@@ -2241,8 +2233,6 @@ class Visitor(ast.NodeVisitor):
         return ctx().scope.take_value(result_name)
 
     def visit_Call(self, node):
-        from sonolus.script.internal.dict_impl import DictImpl
-
         if isinstance(node.func, ast.Attribute):
             fn = self.handle_getattr(node.func, self.visit(node.func.value), node.func.attr, as_callee=True)
         else:
@@ -2385,10 +2375,12 @@ class Visitor(ast.NodeVisitor):
         # A custom getter can mutate a binding, making the diagnostic retry conceal the first lookup's error.
         if self.has_custom_namespaces:
             raise NotImplementedError("Custom global or builtin namespace mappings are not supported")
-        if name in self.globals:
-            value = self.globals[name]
+        for namespace in self.globals:
+            if name not in namespace:
+                continue
+            value = namespace[name]
             if type(value) is _LAZY_IMPORT_TYPE and name not in self.nonlocal_names:
-                value = _lookup_lazy_global(name, *self.globals.maps[-2:])
+                value = _lookup_lazy_global(name, *self.globals[-2:])
             if value is ctx:
                 raise ValueError("Unexpected use of ctx in non meta-function")
             return validate_value(value)
