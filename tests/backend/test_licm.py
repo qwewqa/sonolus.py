@@ -383,6 +383,15 @@ def test_loop_can_speculate_availability_only_for_known_integer_ids(op, resource
     _assert_semantics(build, seed={RU.value: [0.5, 0.0, 3.0]})
 
 
+@pytest.mark.parametrize("op", [Op.Trunc, Op.Floor, Op.Ceil, Op.Round, Op.Sin, Op.Cos, Op.Tan])
+def test_hoisting_over_a_skipped_loop_tolerates_infinite_input(op):
+    def build():
+        return _top_tested_loop(IRPureInstr(op, [_ru(0)]))
+
+    assert op.value in _parse_sections(_text(build, _SSA_LICM))[0]
+    _assert_semantics(build, seed={RU.value: [math.inf, 0.0]})
+
+
 def test_zero_trip_loop_does_not_speculate_faulting_operand():
     # Same shape, but the divide is an OPERAND of a non-faulting root: the product is
     # what passes the latch test, and hoisting it would take the divide along. The

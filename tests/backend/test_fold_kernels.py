@@ -206,6 +206,13 @@ def test_rounding_preserves_nonfinite_inputs(op, x):
     check(op, [x])
 
 
+@pytest.mark.parametrize("x", [math.inf, -math.inf])
+@pytest.mark.parametrize("op", [Op.Sin, Op.Cos, Op.Tan])
+def test_trig_at_infinity_returns_nan(op, x):
+    assert math.isnan(kernels.fold(op, [x]))
+    check(op, [x])
+
+
 @pytest.mark.parametrize(
     ("op", "x"),
     [
@@ -399,7 +406,6 @@ def test_and_or_value_semantics():
         (Op.Log, [0.0]),  # -inf singularity -> ValueError
         (Op.Arcsin, [2.0]),
         (Op.Arccos, [-2.0]),
-        (Op.Sin, [math.inf]),
         (Op.Sinh, [1000.0]),  # overflow
         (Op.Unlerp, [1.0, 1.0, 0.5]),  # hi == lo
         (Op.UnlerpClamped, [1.0, 1.0, 0.5]),

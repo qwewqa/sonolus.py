@@ -64,6 +64,8 @@ The ones that surprise people, all verified against the oracle:
 - **`Mod`** is Python's `%`, taking the sign of the **divisor**, with a zero remainder becoming
   `copysign(0.0, b)`. `Rem` and `Mod` are both real ops and are not interchangeable.
 - **`Round`** breaks ties to even. `Round`, `Floor`, `Ceil` and `Trunc` preserve infinity.
+- **`Sin`, `Cos` and `Tan`** return NaN at infinity in the interpreter. This lets the optimizer hoist them
+  out of a loop that might never run. NaN results remain unsupported in scripts.
 - **`Sign`** is JS `Math.sign`: `0`, `-0`, and NaN map to themselves, everything else to `+/-1`.
 - **`Power`** is `float(base) ** float(exponent)`, deliberately going through the float machine rather than
   Python's exact integers. A negative base with a fractional exponent would be complex, so it does not fold.

@@ -3585,17 +3585,8 @@ cdef inline bint _licm_const_at(Func f, int32_t v, int32_t k, double* out) noexc
 
 
 cdef bint _licm_can_fault(Func f, int32_t v) noexcept nogil:
-    # True where the oracle's interpret.py handler for v raises, so evaluating v on a
-    # path the source never takes turns a working program into an oracle error. One
-    # deliberate narrowing: Trunc / Floor / Ceil / Round and Sin / Cos / Tan raise only
-    # on an infinite or NaN operand. The oracle can still produce inf/NaN silently
-    # (f64 overflow, inf - inf), so hoisting such a tree over a zero-trip loop is an
-    # accepted residual; listing these ops would sink whole invariant trees back into
-    # the loop to close it.
-    #
-    # Memory reads: the oracle's get() asserts the block id and the address are
-    # integers and the address is in [0, 65535], so only a static-block read at a
-    # compile-time-constant address in range is free to speculate.
+    # A zero-trip loop can skip a failing operation. For memory reads the
+    # interpreter requires an integer block id and an address in [0, 65535].
     cdef uint16_t op = f.instrs[v].op
     cdef int32_t n = f.instrs[v].nargs
     cdef int32_t pid
@@ -3619,11 +3610,7 @@ cdef bint _licm_can_fault(Func f, int32_t v) noexcept nogil:
     if op == OP_Remap or op == OP_RemapClamped:
         # Divides by from_max - from_min.
         return not (n == 5 and _licm_const_at(f, v, 0, &lo) and _licm_const_at(f, v, 1, &hi) and hi != lo)
-    return (
-        op == OP_Power                                             # 0 ** negative, negative ** fractional, overflow
-        or op == OP_Log or op == OP_Arcsin or op == OP_Arccos      # math_1 domain error
-        or op == OP_Sinh or op == OP_Cosh                          # math_1: overflow from a finite argument
-    )
+    return op in (OP_Power, OP_Log, OP_Arcsin, OP_Arccos, OP_Sinh, OP_Cosh)
 
 
 cdef list _licm_operands(Func f, int32_t v):
