@@ -1507,6 +1507,37 @@ def _seq_parallel_copies(list copies, make_fresh):
     return result
 
 
+cdef inline void _record_use(ValueUses& use, int32_t block, int32_t position) noexcept:
+    if use.count == 0 or block < 0:
+        use.block = block
+        use.position = position
+    use.count += 1
+
+
+cdef void collect_uses(Func src, vector[ValueUses]& uses) except *:
+    cdef int32_t i, b, k, v, pid, pos
+    cdef Instr* ins
+    uses.clear()
+    uses.resize(src.n_instrs)
+    for i in range(src.n_instrs):
+        ins = &src.instrs[i]
+        b = -1 if ins.op == OPX_PHI else ins.block
+        for k in range(ins.nargs):
+            _record_use(uses[src.args[ins.arg_start + k]], b, i)
+        if ins.op == OPX_GET or ins.op == OPX_SET:
+            pid = ins.aux
+            if src.places[pid].kind == PLACE_DYNAMIC_BLOCK:
+                _record_use(uses[src.places[pid].block_ref], b, i)
+            v = src.places[pid].index_val
+            if v >= 0:
+                _record_use(uses[v], b, i)
+    for b in range(src.n_blocks):
+        v = src.blocks[b].test_val
+        if v >= 0:
+            pos = src.blocks[b].instr_start + src.blocks[b].instr_count
+            _record_use(uses[v], b, pos)
+
+
 cdef void plan_phi_copies(
     Func src, Func dst, vector[int32_t]& edge_pos, vector[int32_t]& copy_edge,
 ) except *:
@@ -1559,8 +1590,7 @@ cdef class _UnSSA:
     cdef Func src
     cdef Func dst
     # use analysis (per SSA value id)
-    cdef list use_count
-    cdef list inline_ok
+    cdef vector[ValueUses] uses
     cdef list materialize
     cdef list drop
     cdef list value_temp        # per value -> dst temp id (-1 if none)
@@ -1581,49 +1611,16 @@ cdef class _UnSSA:
         self.undef_place = -1
         self.name_counter = 0
         cdef int32_t ni = src.n_instrs
-        self.use_count = [0] * ni
-        self.inline_ok = [True] * ni
         self.materialize = [False] * ni
         self.drop = [False] * ni
         self.value_temp = [-1] * ni
 
     # -- use analysis ------------------------------------------------------
 
-    def _record_use(self, int32_t v, int32_t ublock, bint is_phi):
-        self.use_count[v] = <int32_t>self.use_count[v] + 1
-        if is_phi or <int32_t>self.use_count[v] > 1 or ublock != <int32_t>self.src.instrs[v].block:
-            self.inline_ok[v] = False
-
-    def _gen_place_uses(self, int32_t pid, int32_t ublock):
-        cdef int32_t kind = self.src.places[pid].kind
-        if kind == PLACE_DYNAMIC_BLOCK:
-            self._record_use(self.src.places[pid].block_ref, ublock, False)
-        if self.src.places[pid].index_val >= 0:
-            self._record_use(self.src.places[pid].index_val, ublock, False)
-
     def _analyze(self):
         cdef Func src = self.src
-        cdef int32_t i, b, op, k, astart, nargs
-        for i in range(src.n_instrs):
-            op = src.instrs[i].op
-            b = src.instrs[i].block
-            if op == OPX_PHI:
-                # operand uses live at the predecessor exit (per incoming edge).
-                astart = src.instrs[i].arg_start
-                for k in range(src.instrs[i].nargs):
-                    self._record_use(<int32_t>src.args[astart + k], -1, True)
-                continue
-            if op == OPX_UNDEF or op == OPX_CONST:
-                continue
-            astart = src.instrs[i].arg_start
-            nargs = src.instrs[i].nargs
-            for k in range(nargs):
-                self._record_use(<int32_t>src.args[astart + k], b, False)
-            if op == OPX_GET or op == OPX_SET:
-                self._gen_place_uses(src.instrs[i].aux, b)
-        for b in range(src.n_blocks):
-            if src.blocks[b].test_val >= 0:
-                self._record_use(src.blocks[b].test_val, b, False)
+        cdef int32_t i, op
+        collect_uses(src, self.uses)
 
         # Materialization decision.
         cdef int32_t flags
@@ -1638,10 +1635,11 @@ cdef class _UnSSA:
             side = (flags & FLAG_SIDE_EFFECT) != 0
             pinned = (flags & FLAG_PINNED) != 0
             pure = (flags & FLAG_PURE) != 0
-            if <int32_t>self.use_count[i] == 0 and not side:
+            if self.uses[i].count == 0 and not side:
                 self.drop[i] = True
                 continue
-            inlinable = pure and (not pinned) and (not side) and <int32_t>self.use_count[i] == 1 and <bint>self.inline_ok[i]
+            inlinable = (pure and not pinned and not side and self.uses[i].count == 1
+                         and self.uses[i].block == src.instrs[i].block)
             self.materialize[i] = not inlinable
 
     # -- temps / places ----------------------------------------------------

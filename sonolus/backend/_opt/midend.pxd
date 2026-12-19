@@ -9,7 +9,7 @@ wrappers (marshal_in -> passes -> to_basic_blocks) live in ``midend.pyx`` for
 tests/debugging.
 """
 
-from libc.stdint cimport int32_t
+from libc.stdint cimport int32_t, int64_t
 from libcpp.vector cimport vector
 
 from sonolus.backend._opt.ir cimport Func
@@ -56,3 +56,14 @@ cdef Func gvn(Func func)
 cdef Func dce(Func func)
 cdef Func licm(Func func)
 cdef Func rewrite_switch(Func func)
+
+
+# Location is needed only for a single use. A phi use takes precedence
+# over ordinary uses, since lowering must materialize its nonconstant operands.
+cdef struct ValueUses:
+    int64_t count
+    int32_t block  # -1 if any use is in a phi
+    int32_t position
+
+
+cdef void collect_uses(Func src, vector[ValueUses]& uses) except *
