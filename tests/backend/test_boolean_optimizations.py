@@ -351,6 +351,27 @@ def test_zero_comparison_keeps_noncanonical_branch_cases(op, cases):
     assert any(block.phis for block in traverse_cfg_reverse_postorder(cfg))
 
 
+@pytest.mark.parametrize("negate_update", [False, True])
+def test_double_negation_needs_an_independent_boolean_proof_on_the_backedge(negate_update):
+    value = BlockPlace(TempBlock("v", 1), 0)
+    entry = BasicBlock(statements=[IRSet(value, IRConst(1))])
+    head = BasicBlock(statements=[_log(_not(_not(IRGet(value))))], test=_read())
+    yes = _not(IRGet(value)) if negate_update else IRGet(value)
+    no = IRPureInstr(Op.Equal, [_read(2), IRConst(0)])
+    back = BasicBlock(statements=[IRSet(value, IRPureInstr(Op.If, [_read(1), yes, no]))])
+    entry.connect_to(head)
+    head.connect_to(back)
+    head.connect_to(BasicBlock(), 0)
+    back.connect_to(head)
+
+    cfg = ir.debug_run(entry, phases=["ssa", "gvn", "dce"])
+    loop = next(iter(cfg.outgoing)).dst
+    (phi,) = loop.phis
+    logged = next(stmt.args[0] for stmt in loop.statements if isinstance(stmt, IRInstr) and stmt.op == Op.DebugLog)
+    # Not proves its own result boolean. Reading the phi again depends on the proof in progress.
+    assert (logged.place == phi) == negate_update
+
+
 @pytest.mark.parametrize("level", LEVELS)
 def test_undef_boolean_merge_is_normalized_instead_of_forwarded(level):
     value = BlockPlace(TempBlock("maybe_boolean", 1), 0)
