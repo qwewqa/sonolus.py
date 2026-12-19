@@ -33,8 +33,8 @@ The 4096-slot cap raises ``ValueError("Temporary memory limit exceeded")``.
 
 from libc.math cimport INFINITY, fabs, isfinite, nextafterf, signbit
 from libc.stdint cimport int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
-from libc.stdlib cimport calloc, free, malloc
-from libc.string cimport memcpy
+from libc.stdlib cimport free, malloc
+from libc.string cimport memcpy, memset
 from libcpp.algorithm cimport sort
 from libcpp.utility cimport pair
 from libcpp.unordered_set cimport unordered_set
@@ -383,91 +383,58 @@ cdef void _build_interference(Func func, Liveness L, uint64_t* mask, BitRows adj
 cdef void _pack(Func func, Liveness L, int32_t* temp_offset, bint prefer_copy=False) except *:
     cdef int32_t n_temps = func.n_temps
     cdef int32_t nw = L.n_words
-    cdef int32_t t, u, w, size, offset, us, ue
-    cdef int32_t k, p, hi, run, ndeg
+    cdef int32_t t, u, w, size, p, run, hi, start, end
     cdef size_t j
     cdef uint64_t word
-
     if n_temps == 0:
         return
 
-    # nonzero mask: temps with size > 0 (size-0 temps never interfere).
+    cdef vector[uint64_t] nonzero = vector[uint64_t](nw)
+    for t in range(n_temps):
+        if func.temps[t].size > TEMP_SIZE:
+            raise ValueError("Temporary memory limit exceeded")
+        if func.temps[t].size > 0:
+            bs_set(nonzero.data(), t)
     cdef BitRows adj = BitRows(n_temps, nw)
-    cdef uint64_t* nonzero = <uint64_t*>calloc(<size_t>(nw if nw > 0 else 1), sizeof(uint64_t))
-    # Scratch for the first-fit slot sweep: an occupancy byte-map over the temp
-    # block plus a placed-neighbor interval buffer (at most n_temps neighbors).
-    cdef uint8_t* cover = <uint8_t*>calloc(<size_t>TEMP_SIZE, sizeof(uint8_t))
-    cdef int32_t* nb_us = <int32_t*>malloc(<size_t>n_temps * sizeof(int32_t))
-    cdef int32_t* nb_ue = <int32_t*>malloc(<size_t>n_temps * sizeof(int32_t))
-    if nonzero == NULL or cover == NULL or nb_us == NULL or nb_ue == NULL:
-        free(nonzero); free(cover); free(nb_us); free(nb_ue)
-        raise MemoryError()
-    try:
-        for t in range(n_temps):
-            if func.temps[t].size > 0:
-                bs_set(nonzero, t)
+    _build_interference(func, L, nonzero.data(), adj, False)
 
-        _build_interference(func, L, nonzero, adj, False)
+    # Place larger temps first, retaining temp-id order for ties. The first
+    # free run fixes the emitted addresses, including those of scalar temps.
+    order = sorted(
+        (t for t in range(n_temps) if func.temps[t].size > 0),
+        key=lambda x: -func.temps[x].size,
+    )
+    cdef vector[uint8_t] cover = vector[uint8_t](TEMP_SIZE)
+    for t in order:
+        hi = 0
+        for j in range(adj.active[t >> 6].size()):
+            w = adj.active[t >> 6][j]
+            word = word_at(adj, t, w)
+            while word:
+                u = (w << 6) + _sonolus_ctz64(word)
+                word &= word - 1
+                start = temp_offset[u]
+                if start < 0:
+                    continue
+                end = start + func.temps[u].size
+                memset(cover.data() + start, 1, end - start)
+                hi = max(hi, end)
 
-        order = sorted(
-            (t for t in range(n_temps) if func.temps[t].size > 0),
-            key=lambda x: (-func.temps[x].size, x),
-        )
-
-        for t in order:
-            size = func.temps[t].size
-            # Collect the intervals of already-placed interfering temps by
-            # iterating only allocated columns of t's interference row, mark them in
-            # the occupancy map, and take the lowest contiguous free run of
-            # >= size slots. The result must be the lowest offset that overlaps
-            # no placed neighbor (first-fit): emitted temp addresses, and hence
-            # the packaged output, depend on it. O(nw + total placed-neighbor
-            # size + TEMP_SIZE) per temp (~O(deg + TEMP_SIZE) for scalar temps).
-            ndeg = 0
-            hi = 0
-            for j in range(adj.active[t >> 6].size()):
-                w = adj.active[t >> 6][j]
-                word = word_at(adj, t, w)
-                while word != 0:
-                    u = (w << 6) + _sonolus_ctz64(word)
-                    word &= word - 1
-                    if u == t:
-                        continue
-                    if temp_offset[u] < 0:
-                        continue
-                    us = temp_offset[u]
-                    ue = us + func.temps[u].size
-                    nb_us[ndeg] = us
-                    nb_ue[ndeg] = ue
-                    ndeg += 1
-                    for p in range(us, ue):
-                        cover[p] = 1
-                    if ue > hi:
-                        hi = ue
-            offset = -1
-            run = 0
-            for p in range(TEMP_SIZE):
-                if p < hi and cover[p]:
-                    run = 0
-                else:
-                    run += 1
-                    if run >= size:
-                        offset = p - size + 1
-                        break
-            # Clear the occupancy map for the next temp (only the touched slots).
-            for k in range(ndeg):
-                for p in range(nb_us[k], nb_ue[k]):
-                    cover[p] = 0
-            if offset < 0 or offset + size > TEMP_SIZE:
-                raise ValueError("Temporary memory limit exceeded")
-            temp_offset[t] = offset
-        if prefer_copy:
-            _prefer_copy_allocation(func, L, adj, temp_offset)
-    finally:
-        free(nonzero)
-        free(cover)
-        free(nb_us)
-        free(nb_ue)
+        size = func.temps[t].size
+        run = 0
+        for p in range(TEMP_SIZE):
+            if cover[p]:
+                run = 0
+            else:
+                run += 1
+                if run == size:
+                    temp_offset[t] = p + 1 - size
+                    break
+        else:
+            raise ValueError("Temporary memory limit exceeded")
+        memset(cover.data(), 0, hi)
+    if prefer_copy:
+        _prefer_copy_allocation(func, L, adj, temp_offset)
 
 
 # --------------------------------------------------------------------------
@@ -590,9 +557,8 @@ cdef bint _copy_allocation_candidate(Func func, BitRows adj,
     cdef vector[int32_t] next_temp = vector[int32_t](nt, -1)
     cdef vector[pair[int64_t, uint64_t]] weighted
     cdef vector[uint8_t] forbidden = vector[uint8_t](TEMP_SIZE, 0)
-    cdef vector[int32_t] touched
     cdef size_t j, stop
-    cdef int32_t t, a, b, ga, gb, root, span, relative, u, w, lo, hi, p, base
+    cdef int32_t t, a, b, ga, gb, root, span, relative, u, w, lo, hi, end, base
     cdef uint64_t word, key
     cdef bint changed = False
     # Cython translates allocation failures for resize, but not assign(count, value).
@@ -646,7 +612,7 @@ cdef bint _copy_allocation_candidate(Func func, BitRows adj,
         span = length[root]
         a = head[root]
         relative = 0
-        touched.clear()
+        end = 0
         while a >= 0:
             for j in range(adj.active[a >> 6].size()):
                 w = adj.active[a >> 6][j]
@@ -658,17 +624,15 @@ cdef bint _copy_allocation_candidate(Func func, BitRows adj,
                         continue
                     lo = max(0, offsets[u] - relative)
                     hi = min(TEMP_SIZE - span + 1, offsets[u] + func.temps[u].size - relative)
-                    for p in range(lo, hi):
-                        if not forbidden[p]:
-                            forbidden[p] = 1
-                            touched.push_back(p)
+                    if lo < hi:
+                        memset(forbidden.data() + lo, 1, hi - lo)
+                        end = max(end, hi)
             relative += 1
             a = next_temp[a]
         base = 0
         while base <= TEMP_SIZE - span and forbidden[base]:
             base += 1
-        for j in range(touched.size()):
-            forbidden[touched[j]] = 0
+        memset(forbidden.data(), 0, end)
         if base > TEMP_SIZE - span:
             return False
         a = head[root]
@@ -751,6 +715,8 @@ cdef void _prefer_copy_allocation(Func func, Liveness L, BitRows adj, int32_t* o
     cdef int64_t baseline_score, candidate_score
     cdef PlaceInfo place
     cdef bint scoring = False
+    if func.n_args == 0:
+        return  # No stores to fuse.
     # Only static scalar addresses may move. Their literal addresses have equal
     # cost at every offset; array bases and their shifted-address choices stay fixed.
     for p in range(func.n_places):
