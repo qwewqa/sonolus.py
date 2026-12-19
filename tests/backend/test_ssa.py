@@ -582,6 +582,16 @@ def test_swap_phi_cycle_sequentialized():
     assert orig.log == [2, 1]  # 3 swaps: a,b end as 2,1
 
 
+def test_ssa_after_splitting_both_incoming_loop_edges():
+    # Both entry and latch branch. The first unssa appends both split
+    # predecessors after the header, so block numbers no longer follow RPO.
+    entry = _swap_loop()
+    entry.test = IRConst(1)
+    entry.connect_to(BasicBlock(), 0)
+    lowered = ir.debug_run(entry, phases=["ssa", "unssa", "ssa", "unssa"])
+    assert _interp(lowered).log == [2, 1]
+
+
 # ---------------------------------------------------------------------------
 # SSA-form export inspection + determinism.
 # ---------------------------------------------------------------------------
@@ -704,3 +714,76 @@ def test_trivial_phi_resolves_through_target_eliminated_later():
     expected_log = [42] * 9 + [9]
     assert original.log == expected_log
     assert roundtrip.log == expected_log
+
+
+def test_deferred_loop_reads_preserve_phi_order_at_preceding_join():
+    # Do not look through the open header for x even though only y is
+    # loop-carried. Both join reads are deferred until the latch fills.
+    x, y = _sc("x"), _sc("y")
+    entry = BasicBlock(test=IRGet(BlockPlace(500, 0)))
+    left = BasicBlock(statements=[IRSet(x, IRConst(10)), IRSet(y, IRConst(2))])
+    right = BasicBlock(statements=[IRSet(x, IRConst(20)), IRSet(y, IRConst(3))])
+    join = BasicBlock()
+    header = BasicBlock(statements=[IRInstr(Op.DebugLog, [IRGet(p)]) for p in (y, x)], test=IRGet(y))
+    latch = BasicBlock(statements=[IRSet(y, IRPureInstr(Op.Subtract, [IRGet(y), IRConst(1)]))])
+    entry.connect_to(left, None)
+    entry.connect_to(right, 0)
+    left.connect_to(join, None)
+    right.connect_to(join, None)
+    join.connect_to(header, None)
+    header.connect_to(latch, None)
+    header.connect_to(BasicBlock(), 0)
+    latch.connect_to(header, None)
+
+    text = cfg_to_text(ir.debug_run(entry, phases=["ssa"]))
+    first, second, carried = [line.strip() for line in text.splitlines() if "phi(" in line]
+    assert first.startswith("y.")
+    assert second.startswith("x.")
+    assert carried.startswith("y.")
+
+
+def test_two_entry_cycle_keeps_independent_header_phis():
+    # A backwards edge need not be a natural-loop backedge. Neither
+    # header dominates the other and both see the definition from entry.
+    x = _sc("x")
+    entry = BasicBlock(statements=[IRSet(x, IRConst(7))], test=IRGet(BlockPlace(500, 0)))
+    left = BasicBlock(statements=[IRInstr(Op.DebugLog, [IRGet(x)])], test=IRGet(BlockPlace(500, 1)))
+    right = BasicBlock(statements=[IRInstr(Op.DebugLog, [IRGet(x)])], test=IRGet(BlockPlace(500, 2)))
+    end = BasicBlock()
+    entry.connect_to(left, None)
+    entry.connect_to(right, 0)
+    left.connect_to(right, None)
+    left.connect_to(end, 0)
+    right.connect_to(left, None)
+    right.connect_to(end, 0)
+
+    text = cfg_to_text(ir.debug_run(entry, phases=["ssa"]))
+    assert text.count("phi(0: 7,") == 2
+
+
+def test_trivial_phi_rechecks_its_own_replacement():
+    # Reading x after the loop creates a join phi whose operands both
+    # resolve to the header phi. The header now merges 7 with itself,
+    # so it too must disappear. Only the loop counter needs a phi.
+    x, i = _sc("x"), _sc("i")
+    entry = BasicBlock(statements=[IRSet(x, IRConst(7)), IRSet(i, IRConst(0))])
+    header = BasicBlock(test=IRGet(BlockPlace(500, 1)))
+    left = BasicBlock(test=IRGet(BlockPlace(500, 3)))
+    right = BasicBlock()
+    join = BasicBlock(
+        statements=[IRSet(i, IRPureInstr(Op.Add, [IRGet(i), IRConst(1)]))],
+        test=IRPureInstr(Op.Less, [IRGet(i), IRConst(3)]),
+    )
+    end = BasicBlock(statements=[IRInstr(Op.DebugLog, [IRGet(p)]) for p in (x, i)])
+    entry.connect_to(header, None)
+    header.connect_to(left, 0)
+    header.connect_to(right, None)
+    left.connect_to(join, 0)
+    left.connect_to(left, None)
+    right.connect_to(join, None)
+    join.connect_to(header, None)
+    join.connect_to(end, 0)
+
+    text = cfg_to_text(ir.debug_run(entry, phases=["ssa"]))
+    assert text.count("phi(") == 1
+    assert "DebugLog(7)" in text

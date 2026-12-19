@@ -61,6 +61,7 @@ from libc.stdint cimport int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t,
 from libc.stdlib cimport calloc, free, malloc, realloc
 from libc.string cimport memcpy
 from libc.math cimport floor, isfinite, isinf, isnan, signbit
+from libcpp.algorithm cimport lower_bound
 from libcpp.vector cimport vector
 
 from sonolus.backend._opt.ir cimport (
@@ -1139,6 +1140,17 @@ cdef inline uint64_t _ssa_def_key(int32_t temp, int32_t block) noexcept nogil:
     return (<uint64_t><uint32_t>temp << 32) | <uint64_t><uint32_t>block
 
 
+cdef inline int32_t _last_write_before(vector[int32_t]& writes, int32_t block) except -1:
+    # Deferred phi operands may be read well after this predecessor was filled.
+    cdef size_t i
+    if writes.empty():
+        return 0
+    if writes.back() < block:
+        return writes.back()
+    i = lower_bound(writes.begin(), writes.end(), block) - writes.begin()
+    return writes[i - 1] if i > 0 else 0
+
+
 cdef struct _LooseSSAValue:
     uint16_t op
     uint8_t flags
@@ -1153,22 +1165,21 @@ cdef class _SSABuilder:
     cdef Func src
     cdef int32_t nb
     cdef int32_t entry
+    cdef Dominators dom
+    cdef vector[int32_t] read_limit          # latest backward-edge target up to each block
+    cdef vector[vector[int32_t]] writes      # actual scalar definitions in RPO, excluding cached reads
+    cdef vector[vector[int32_t]] seal_after  # blocks whose final predecessor is this block
     # loose value store (index == loose value-id)
     cdef vector[_LooseSSAValue] vals
     cdef vector[int32_t] operands
-    cdef dict subst         # eliminated phi -> replacement value
     cdef set undef_widened  # values used out of dominance region via phi(UNDEF,v)=v
-    cdef dict phi_users     # value -> set of phi values referencing it
+    cdef dict phi_users     # phi -> users to revisit if it collapses
     cdef kh_i64i32_t* cur_def  # packed (temp, block) -> value; never iterated
-    cdef list sealed
-    cdef list incomplete    # per block: dict temp -> phi value
+    cdef vector[uint8_t] sealed
     cdef list block_phis    # per block: list of phi values (creation order)
     cdef list block_values  # per block: list of non-phi values (creation order)
     cdef list block_test    # per block: value or -1
     cdef int32_t undef_val
-    cdef list incoming      # per block: list of edge indices (ascending == contract)
-    cdef list succs_distinct
-    cdef list unfilled_preds
     # loose SSA place table
     cdef list sp_kind
     cdef list sp_flags
@@ -1182,14 +1193,15 @@ cdef class _SSABuilder:
         self.src = src
         self.nb = src.n_blocks
         self.entry = src.entry_block
-        self.subst = {}
         self.undef_widened = set()
         self.phi_users = {}
         self.cur_def = kh_init_i64i32()
         if self.cur_def == NULL:
             raise MemoryError()
-        self.sealed = [False] * self.nb
-        self.incomplete = [dict() for _ in range(self.nb)]
+        self.sealed.resize(self.nb)
+        self.seal_after.resize(self.nb)
+        self.read_limit.resize(self.nb)
+        self.writes.resize(src.n_temps)
         self.block_phis = [[] for _ in range(self.nb)]
         self.block_values = [[] for _ in range(self.nb)]
         self.block_test = [-1] * self.nb
@@ -1200,18 +1212,28 @@ cdef class _SSABuilder:
         self.sp_index_val = []
         self.sp_offset = []
         self.sp_intern = {}
-        # CFG topology from the source arena.
-        cdef int32_t e, b
-        self.incoming = [[] for _ in range(self.nb)]
-        for e in range(src.n_edges):
-            self.incoming[src.edges[e].dst].append(e)
-        cdef list succ_sets = [set() for _ in range(self.nb)]
-        cdef list pred_sets = [set() for _ in range(self.nb)]
-        for e in range(src.n_edges):
-            succ_sets[src.edges[e].src].add(src.edges[e].dst)
-            pred_sets[src.edges[e].dst].add(src.edges[e].src)
-        self.succs_distinct = [sorted(s) for s in succ_sets]
-        self.unfilled_preds = [len(pred_sets[b]) for b in range(self.nb)]
+        # Predecessors are in edge order, hence sorted by source RPO.
+        # Seal after the last predecessor fills, visiting tied successors
+        # by block id. Parallel edges share a seal but keep distinct phi slots.
+        self.dom = compute_dominators(src)
+        cdef int32_t b, first, last, end, target = self.entry
+        cdef bint ordered = True
+        for b in range(self.nb):
+            first = self.dom.pred_head[b]
+            end = self.dom.pred_head[b + 1]
+            if first == end:
+                self.sealed[b] = 1
+            else:
+                last = self.dom.pred_src[end - 1]
+                self.seal_after[last].push_back(b)
+                if last >= b:
+                    target = b
+            # Debug pipelines can append split blocks out of RPO. Shortcut
+            # only while every block has an increasing path from entry,
+            # so a dominator cannot have a higher id than its descendants.
+            if b != self.entry and (first == end or self.dom.pred_src[first] >= b):
+                ordered = False
+            self.read_limit[b] = target if ordered else b
 
     def __dealloc__(self):
         kh_destroy_i64i32(self.cur_def)  # NULL-safe
@@ -1372,9 +1394,9 @@ cdef class _SSABuilder:
     # -- Braun value numbering --------------------------------------------
 
     cdef int32_t _resolve(self, int32_t v):
-        # _try_remove_trivial sets subst[p] before vals[p].dead, so every dead value has a replacement.
+        # A dead phi uses its aux slot for the replacement instead of the source temp id.
         while v >= 0 and <size_t>v < self.vals.size() and self.vals[v].dead:
-            v = <int32_t>self.subst[v]
+            v = self.vals[v].aux
         return v
 
     cdef int32_t _lookup_variable(self, int32_t temp, int32_t block) noexcept nogil:
@@ -1394,17 +1416,16 @@ cdef class _SSABuilder:
         return self._append_descriptor(OPX_PHI, 0, block, temp, -1, 0, True)
 
     cdef object _begin_read(self, int32_t temp, int32_t block):
-        # Walk the single-pred chain + leaf cases of a variable read. Returns a
+        # Walk the predecessor chain and leaf cases of a variable read. Returns a
         # (value, frame) tuple: for a leaf, frame is None and value is the final
         # resolved read result (any single-pred chain already written); for a
         # multi-pred (sealed) block it creates the phi and returns value=-1 with a
-        # not-yet-filled frame ``[temp, phi, block, chain, preds, 0, []]`` whose
+        # not-yet-filled frame ``[temp, phi, block, chain, next_pred, []]`` whose
         # operand fill (and chain writes) _drain performs iteratively.
         cdef list chain = []
         cdef int32_t b = block
-        cdef int32_t val, phi
-        cdef list preds
-        cdef int32_t cb
+        cdef int32_t val, phi, limit, d
+        cdef int32_t start, end, cb
         while True:
             val = self._lookup_variable(temp, b)
             if val >= 0:
@@ -1412,18 +1433,35 @@ cdef class _SSABuilder:
                 break
             if not <bint>self.sealed[b]:
                 phi = self._new_phi(b, temp)
-                (<dict>self.incomplete[b])[temp] = phi
                 self._write_variable(temp, b, phi)
                 val = phi
                 break
-            preds = <list>self.incoming[b]
-            if len(preds) == 0:
+            # Above this limit, every predecessor path walks strictly
+            # backwards in RPO through sealed blocks with no writes to temp.
+            # If they must all reach the same dominator, read it directly.
+            # The omitted phis all reduce to that value, even when it is an
+            # incomplete loop phi. Let the normal read handle the boundary.
+            limit = max(self.read_limit[b], _last_write_before(self.writes[temp], b))
+            if limit < b:
+                if self.dom.dominates(limit, b):
+                    b = limit
+                    continue
+                d = self.dom.idom[b]
+                if limit <= d < b:
+                    # Cache intermediate steps when the limit itself does
+                    # not dominate b, so repeated reads share the walk.
+                    chain.append(b)
+                    b = d
+                    continue
+            start = self.dom.pred_head[b]
+            end = self.dom.pred_head[b + 1]
+            if start == end:
                 val = self._get_undef()
                 self._write_variable(temp, b, val)
                 break
-            if len(preds) == 1 and b != self.entry:
+            if end == start + 1 and b != self.entry:
                 chain.append(b)
-                b = self.src.edges[<int32_t>preds[0]].src
+                b = self.dom.pred_src[start]
                 continue
             # An entry block with incoming edges is a loop header, and its edges cover only the
             # paths that loop back in, never the one that fell in from outside -- so it is a
@@ -1432,7 +1470,7 @@ cdef class _SSABuilder:
             # leads back here.
             phi = self._new_phi(b, temp)
             self._write_variable(temp, b, phi)
-            return (-1, [temp, phi, b, chain, preds, 0, []])
+            return (-1, [temp, phi, b, chain, start, []])
         for cb in chain:
             self._write_variable(temp, cb, val)
         return (val, None)
@@ -1450,19 +1488,17 @@ cdef class _SSABuilder:
         # Fill an already-created (incomplete, sealed-block) phi's operands. Used by
         # _seal; a seal frame (chain is None) does not resolve-write the phi's block.
         cdef int32_t block = self.vals[phi].block
-        cdef list preds = <list>self.incoming[block]
-        self._drain([temp, phi, block, None, preds, 0, []])
+        self._drain([temp, phi, block, None, self.dom.pred_head[block], []])
 
     cdef int32_t _drain(self, list root):
         # Each frame owns an existing phi. Read predecessors in order, completing child frames
-        # before their parents. Once all operands are available, register phi_users before trivial-phi
-        # removal. Read frames (chain is not None) also write the resolved value to the phi's block
-        # and single-predecessor chain; seal frames leave those definitions unchanged.
+        # before their parents. Read frames (chain is not None) also write the resolved value to
+        # the phi's block and predecessor chain. Seal frames leave those definitions unchanged.
         cdef list stack = [root]
         cdef int32_t have_val = 0
         cdef int32_t child = 0
-        cdef list f, chain, preds, ops
-        cdef int32_t temp, phi, blk, pidx, e, p, cb, val, o, ro
+        cdef list f, chain, ops
+        cdef int32_t temp, phi, blk, pidx, end, p, cb, val, o, ro
         cdef object res
         cdef bint suspended
         while stack:
@@ -1471,16 +1507,15 @@ cdef class _SSABuilder:
             phi = <int32_t>f[1]
             blk = <int32_t>f[2]
             chain = f[3]
-            preds = <list>f[4]
-            pidx = <int32_t>f[5]
-            ops = <list>f[6]
+            pidx = <int32_t>f[4]
+            end = self.dom.pred_head[blk + 1]
+            ops = <list>f[5]
             if have_val:
                 ops.append(child)
                 have_val = 0
             suspended = False
-            while pidx < len(preds):
-                e = <int32_t>preds[pidx]
-                p = self.src.edges[e].src
+            while pidx < end:
+                p = self.dom.pred_src[pidx]
                 res = self._begin_read(temp, p)
                 if res[1] is None:
                     ops.append(<int32_t>res[0])
@@ -1488,27 +1523,27 @@ cdef class _SSABuilder:
                     continue
                 # child multi-pred read: suspend and resume at the next pred once it
                 # completes (its value is appended via have_val on resume).
-                f[5] = pidx + 1
+                f[4] = pidx + 1
                 stack.append(<list>res[1])
                 suspended = True
                 break
             if suspended:
                 continue
-            if blk == self.entry and len(<list>self.incoming[blk]) > 0:
+            if blk == self.entry and end > self.dom.pred_head[blk]:
                 # No edge carries the path that fell into the entry block from outside, and on
                 # it the temp is unwritten: give that path its UNDEF operand FIRST, where the
                 # pre-header edge _compact prepends will look for it. A phi left holding only
                 # the back edge's operand collapses, taking the entry path's value with it.
                 ops.insert(0, self._get_undef())
             self._set_phi_args(phi, ops)
-            for o in ops:
-                ro = self._resolve(o)
-                s = self.phi_users.get(ro)
-                if s is None:
-                    s = set()
-                    self.phi_users[ro] = s
-                s.add(phi)
             self._try_remove_trivial(phi)
+            if not self.vals[phi].dead:
+                # Only a surviving phi can be revisited, and only a phi
+                # operand can later acquire a different representative.
+                for o in ops:
+                    ro = self._resolve(o)
+                    if ro != phi and self.vals[ro].op == OPX_PHI:
+                        self.phi_users.setdefault(ro, set()).add(phi)
             if chain is not None:
                 val = self._resolve(phi)
                 self._write_variable(temp, blk, val)
@@ -1563,29 +1598,28 @@ cdef class _SSABuilder:
             if same == -1:
                 # phi refers only to itself (unreachable) -> UNDEF.
                 same = self._get_undef()
-            self.subst[p] = same
+            self.vals[p].aux = same
             self.vals[p].dead = 1
-            users = self.phi_users.get(p)
+            users = self.phi_users.pop(p, None)
             if users:
-                su = self.phi_users.get(same)
-                if su is None:
-                    su = set()
-                    self.phi_users[same] = su
                 for u in users:
-                    if u == p:
+                    if self.vals[u].dead:
                         continue
-                    su.add(u)
-                    if (not self.vals[u].dead) and self.vals[u].op == OPX_PHI:
-                        worklist.append(u)
+                    # The replacement can itself be a user. Recheck it
+                    # now that one of its operands has become a self-edge.
+                    if u != same and self.vals[same].op == OPX_PHI:
+                        self.phi_users.setdefault(same, set()).add(u)
+                    worklist.append(u)
 
     cdef void _seal(self, int32_t block):
-        self.sealed[block] = True
-        cdef dict inc = <dict>self.incomplete[block]
-        cdef list items = list(inc.items())
-        inc.clear()
-        cdef int32_t temp, phi
-        for temp, phi in items:
-            self._fill_phi(temp, phi)
+        self.sealed[block] = 1
+        # All phis created while this block was open are incomplete.
+        # Filling them can create additional, already complete phis.
+        cdef list phis = self.block_phis[block]
+        cdef int32_t i, phi
+        for i in range(len(phis)):
+            phi = phis[i]
+            self._fill_phi(self.vals[phi].aux, phi)
 
     # -- fill a block: process its source statement roots + test ----------
 
@@ -1605,6 +1639,8 @@ cdef class _SSABuilder:
                     v = self._translate(rhs, block)
                     temp = self.src.places[pid].block_ref
                     self._write_variable(temp, block, v)
+                    if self.writes[temp].empty() or self.writes[temp].back() != block:
+                        self.writes[temp].push_back(block)
                 else:
                     if kind == PLACE_DYNAMIC_BLOCK or self.src.places[pid].index_val >= 0:
                         spid = self._translate_place(pid, block)
@@ -1625,16 +1661,12 @@ cdef class _SSABuilder:
     cdef void _run(self):
         # The Braun read path is explicit-stack iteration (_begin_read/_drain), so
         # deep CFGs cannot overflow the C stack.
-        cdef int32_t b, s
-        for b in range(self.nb):
-            if <int32_t>self.unfilled_preds[b] == 0:
-                self._seal(b)
+        cdef int32_t b
+        cdef size_t i
         for b in range(self.nb):
             self._fill(b)
-            for s in <list>self.succs_distinct[b]:
-                self.unfilled_preds[s] = <int32_t>self.unfilled_preds[s] - 1
-                if <int32_t>self.unfilled_preds[s] == 0 and not <bint>self.sealed[s]:
-                    self._seal(<int32_t>s)
+            for i in range(self.seal_after[b].size()):
+                self._seal(self.seal_after[b][i])
 
     # -- compact loose SSA into a fresh tight arena Func -------------------
 
