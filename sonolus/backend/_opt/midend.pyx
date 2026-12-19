@@ -85,6 +85,7 @@ from sonolus.backend._opt.ir cimport (
     PLACE_RUNTIME_CONST,
     PLACE_WRITABLE,
     TempInfo,
+    _next_capacity,
 )
 from sonolus.backend._opt._ops_gen cimport (
     OPX_CONST,
@@ -317,12 +318,10 @@ cdef class _Cleaner:
         # The edge arrays share cap_e and must grow together.
         if need <= self.cap_e:
             return 0
-        cdef int32_t nc = self.cap_e if self.cap_e > 0 else 8
+        cdef int32_t nc = _next_capacity(self.cap_e, need, sizeof(double))
         cdef int32_t* p_i32
         cdef uint8_t* p_u8
         cdef double* p_dbl
-        while nc < need:
-            nc *= 2
         # realloc into a temporary and only publish the field on success, so a
         # failing realloc leaves the field pointing at the still-owned old buffer
         # (rather than the ``p = realloc(p, ...)`` anti-pattern that leaks it).
@@ -380,9 +379,7 @@ cdef class _Cleaner:
         cdef int32_t nc
         cdef int32_t* p
         if k + 1 > self.cap_adj:
-            nc = self.cap_adj if self.cap_adj > 0 else 16
-            while nc < k + 1:
-                nc *= 2
+            nc = _next_capacity(self.cap_adj, k + 1, sizeof(int32_t))
             p = <int32_t*>realloc(self.adj_edge, <size_t>nc * sizeof(int32_t))
             if p == NULL:
                 with gil:
@@ -422,9 +419,7 @@ cdef class _Cleaner:
         cdef int32_t nc
         cdef int32_t* p_i32
         if k + 1 > self.cap_cn:
-            nc = self.cap_cn if self.cap_cn > 0 else 8
-            while nc < k + 1:
-                nc *= 2
+            nc = _next_capacity(self.cap_cn, k + 1, sizeof(int32_t))
             p_i32 = <int32_t*>realloc(self.cn_src, <size_t>nc * sizeof(int32_t))
             if p_i32 == NULL:
                 with gil:
@@ -856,37 +851,32 @@ cdef class _Cleaner:
         # Iterative postorder DFS (explicit stack) so a deep chain of blocks can
         # never overflow the C call stack. Postorder: successors visited in
         # _sorted_succ order, node appended after all its successors.
-        cdef uint8_t* visited = <uint8_t*>calloc(self.nb, sizeof(uint8_t))
-        if visited == NULL:
-            raise MemoryError()
+        cdef vector[uint8_t] visited = vector[uint8_t](self.nb, 0)
         cdef list post = []
         cdef list node_stack = [self.entry_head]
         cdef list succ_stack = [self._sorted_succ(self.entry_head)]
         cdef list idx_stack = [0]
         cdef int32_t depth, node, idx, d
         cdef list slist
-        try:
-            visited[self.entry_head] = 1
-            while node_stack:
-                depth = len(node_stack) - 1
-                node = <int32_t>node_stack[depth]
-                slist = <list>succ_stack[depth]
-                idx = <int32_t>idx_stack[depth]
-                if idx < len(slist):
-                    idx_stack[depth] = idx + 1
-                    d = <int32_t>slist[idx]
-                    if not visited[d]:
-                        visited[d] = 1
-                        node_stack.append(d)
-                        succ_stack.append(self._sorted_succ(d))
-                        idx_stack.append(0)
-                else:
-                    post.append(node)
-                    node_stack.pop()
-                    succ_stack.pop()
-                    idx_stack.pop()
-        finally:
-            free(visited)
+        visited[self.entry_head] = 1
+        while node_stack:
+            depth = len(node_stack) - 1
+            node = <int32_t>node_stack[depth]
+            slist = <list>succ_stack[depth]
+            idx = <int32_t>idx_stack[depth]
+            if idx < len(slist):
+                idx_stack[depth] = idx + 1
+                d = <int32_t>slist[idx]
+                if not visited[d]:
+                    visited[d] = 1
+                    node_stack.append(d)
+                    succ_stack.append(self._sorted_succ(d))
+                    idx_stack.append(0)
+            else:
+                post.append(node)
+                node_stack.pop()
+                succ_stack.pop()
+                idx_stack.pop()
         post.reverse()
         return post
 
@@ -939,7 +929,7 @@ cdef class _Cleaner:
             new_block_ref = self._copy_value(dst, p.block_ref, k)
         if p.index_val >= 0:
             new_index_val = self._copy_value(dst, p.index_val, k)
-        return _add_place(dst, p.kind, p.flags, new_block_ref, new_index_val, p.offset)
+        return dst._add_place(p.kind, p.flags, new_block_ref, new_index_val, p.offset)
 
     cdef int32_t _copy_value(self, Func dst, int32_t vid, int32_t k) except -1:
         cdef Instr* ins = &self.src.instrs[vid]
@@ -1014,11 +1004,7 @@ cdef class _Cleaner:
         dst.callback = src.callback
         dst._block_map = dict(src._block_map)
 
-        cdef int32_t* head2idx = <int32_t*>malloc(<size_t>self.nb * sizeof(int32_t))
-        if head2idx == NULL:
-            raise MemoryError()
-        for i in range(self.nb):
-            head2idx[i] = -1
+        cdef vector[int32_t] head2idx = vector[int32_t](self.nb, -1)
         for k in range(nb_out):
             head2idx[<int32_t>order[k]] = k
 
@@ -1060,7 +1046,6 @@ cdef class _Cleaner:
                 dst._push_edge(k, head2idx[self.e_dst[i]], pycond)
             dst.blocks[k].edge_count = dst.n_edges - dst.blocks[k].edge_start
 
-        free(head2idx)
         return dst
 
     cdef list _sorted_edge_indices(self, int32_t h):
@@ -1731,7 +1716,7 @@ cdef class _SSABuilder:
                 br = _mapped_ssa_index(newidx, self._resolve(br))
             if iv >= 0:
                 iv = _mapped_ssa_index(newidx, self._resolve(iv))
-            _add_place(dst, <uint8_t>kind, <uint8_t>self.sp_flags[spid], br, iv, <int32_t>self.sp_offset[spid])
+            dst._add_place(<uint8_t>kind, <uint8_t>self.sp_flags[spid], br, iv, <int32_t>self.sp_offset[spid])
 
         # consts + temps carry over 1:1 (const/temp ids stay valid).
         if src.n_consts > 0:
@@ -1868,34 +1853,6 @@ cdef class _SSABuilder:
         return dst
 
 
-cdef PlaceInfo* _grow_places(PlaceInfo* buf, int32_t* cap, int32_t need) except NULL:
-    cdef int32_t nc
-    cdef PlaceInfo* p
-    if need <= cap[0]:
-        return buf
-    nc = cap[0] if cap[0] > 0 else 8
-    while nc < need:
-        nc *= 2
-    p = <PlaceInfo*>realloc(buf, <size_t>nc * sizeof(PlaceInfo))
-    if p == NULL:
-        raise MemoryError()
-    cap[0] = nc
-    return p
-
-
-cdef int32_t _add_place(Func dst, uint8_t kind, uint8_t flags, int32_t block_ref,
-                        int32_t index_val, int32_t offset) except -1:
-    cdef int32_t pid = dst.n_places
-    dst.places = _grow_places(dst.places, &dst.cap_places, pid + 1)
-    dst.places[pid].kind = kind
-    dst.places[pid].flags = flags
-    dst.places[pid].block_ref = block_ref
-    dst.places[pid].index_val = index_val
-    dst.places[pid].offset = offset
-    dst.n_places = pid + 1
-    return pid
-
-
 cdef Func build_ssa(Func func):
     """Construct value-based SSA over ``func`` (Braun); returns a fresh SSA Func."""
     cdef _SSABuilder builder = _SSABuilder(func)
@@ -1978,21 +1935,6 @@ def _seq_parallel_copies(list copies, make_fresh):
         else:
             del pred[d]
     return result
-
-
-cdef TempInfo* _grow_temps(TempInfo* buf, int32_t* cap, int32_t need) except NULL:
-    cdef int32_t nc
-    cdef TempInfo* p
-    if need <= cap[0]:
-        return buf
-    nc = cap[0] if cap[0] > 0 else 8
-    while nc < need:
-        nc *= 2
-    p = <TempInfo*>realloc(buf, <size_t>nc * sizeof(TempInfo))
-    if p == NULL:
-        raise MemoryError()
-    cap[0] = nc
-    return p
 
 
 cdef class _UnSSA:
@@ -2109,22 +2051,15 @@ cdef class _UnSSA:
     # -- temps / places ----------------------------------------------------
 
     def _new_temp(self, int32_t size):
-        cdef Func dst = self.dst
-        cdef int32_t tid = dst.n_temps
-        dst.temps = _grow_temps(dst.temps, &dst.cap_temps, tid + 1)
-        cdef int32_t name_id = len(dst.names)
-        dst.names.append(f"s{self.name_counter}")
+        cdef int32_t tid = self.dst._add_temp(f"s{self.name_counter}", size)
         self.name_counter += 1
-        dst.temps[tid].name_id = name_id
-        dst.temps[tid].size = size
-        dst.n_temps = tid + 1
         return tid
 
     def _scalar_place_of(self, int32_t temp):
         cached = self.scalar_place.get(temp)
         if cached is not None:
             return <int32_t>cached
-        cdef int32_t pid = _add_place(self.dst, PLACE_TEMP_SCALAR, PLACE_WRITABLE, temp, -1, 0)
+        cdef int32_t pid = self.dst._add_place(PLACE_TEMP_SCALAR, PLACE_WRITABLE, temp, -1, 0)
         self.scalar_place[temp] = pid
         return pid
 
@@ -2138,14 +2073,7 @@ cdef class _UnSSA:
         cached = self.array_temp_map.get(old)
         if cached is not None:
             return <int32_t>cached
-        cdef Func dst = self.dst
-        cdef int32_t tid = dst.n_temps
-        dst.temps = _grow_temps(dst.temps, &dst.cap_temps, tid + 1)
-        cdef int32_t name_id = len(dst.names)
-        dst.names.append(self.src.names[self.src.temps[old].name_id])
-        dst.temps[tid].name_id = name_id
-        dst.temps[tid].size = self.src.temps[old].size
-        dst.n_temps = tid + 1
+        cdef int32_t tid = self.dst._add_temp(self.src.names[self.src.temps[old].name_id], self.src.temps[old].size)
         self.array_temp_map[old] = tid
         return tid
 
@@ -2174,7 +2102,7 @@ cdef class _UnSSA:
                 br = self._emit_ref(br, block)
         if iv >= 0:
             iv = self._emit_ref(iv, block)
-        return _add_place(self.dst, <uint8_t>kind, <uint8_t>flags, br, iv, off)
+        return self.dst._add_place(<uint8_t>kind, <uint8_t>flags, br, iv, off)
 
     # -- tree emission -----------------------------------------------------
 
@@ -3104,7 +3032,7 @@ cdef int32_t _remap_place_c(
     cached = place_map.get(key)
     if cached is not None:
         return <int32_t>cached
-    cdef int32_t pid = _add_place(dst, <uint8_t>kind, <uint8_t>flags, br, iv, off)
+    cdef int32_t pid = dst._add_place(<uint8_t>kind, <uint8_t>flags, br, iv, off)
     place_map[key] = pid
     return pid
 
@@ -4178,7 +4106,7 @@ cdef int32_t _remap_place_model(
     cached = place_map.get(key)
     if cached is not None:
         return <int32_t>cached
-    cdef int32_t pid = _add_place(dst, <uint8_t>kind, <uint8_t>flags, br, iv, off)
+    cdef int32_t pid = dst._add_place(<uint8_t>kind, <uint8_t>flags, br, iv, off)
     place_map[key] = pid
     return pid
 

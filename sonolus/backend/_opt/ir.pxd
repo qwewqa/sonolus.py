@@ -168,9 +168,12 @@ Ownership: every buffer is owned by ``Func`` and freed once in ``__dealloc__``.
 Growth doubles capacity via realloc. No per-node allocation.
 """
 
-from libc.stdint cimport int16_t, int32_t, uint8_t, uint16_t, uint32_t
+from libc.stdint cimport int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t
 
 from sonolus.backend._opt._khash cimport kh_i64i32_t
+
+
+cdef int32_t _next_capacity(int32_t cap, int64_t need, size_t elemsize) except -1 nogil
 
 
 cdef struct Instr:
@@ -325,6 +328,9 @@ cdef class Func:
     cdef int32_t _emit(self, uint16_t op, uint8_t flags, int32_t block, int32_t aux, list arg_vids) except -1
     cdef int32_t _intern_const(self, double d) except -1
     cdef int _rebuild_const_intern(self) except -1
+    cdef int32_t _add_temp(self, object name, int32_t size) except -1
+    cdef int32_t _add_place(self, uint8_t kind, uint8_t flags, int32_t block_ref,
+                            int32_t index_val, int32_t offset) except -1
     cdef int32_t _intern_temp(self, object temp) except -1
     cdef bint _writable_for_block(self, object member) except -1
     cdef int32_t _folded_block_flags(self, int32_t block_id_int, bint const_index) except -1

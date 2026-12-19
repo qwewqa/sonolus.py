@@ -6,7 +6,7 @@ Python BasicBlock/IR objects); the flat arena they build/consume is what the
 optimizer passes operate on in nogil regions.
 """
 
-from libc.stdint cimport int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
+from libc.stdint cimport INT32_MAX, SIZE_MAX, int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
 from libc.stdlib cimport free, realloc
 from libc.string cimport memcpy
 from libc.math cimport isinf, isnan
@@ -164,21 +164,31 @@ cdef inline bint _op_pure_c(uint16_t op) noexcept nogil:
 _CANON_NAN = _bits_to_double(_CANON_NAN_BITS)
 
 
-cdef void* _grow(void* buf, int32_t* cap, int32_t need, size_t elemsize) except NULL:
+cdef int32_t _next_capacity(int32_t cap, int64_t need, size_t elemsize) except -1 nogil:
+    # Widen before doubling. Even a representable request can round up past INT32_MAX.
+    cdef int64_t newcap = cap if cap > 0 else 8
+    if need > INT32_MAX:
+        with gil:
+            raise MemoryError()
+    while newcap < need:
+        newcap *= 2
+    if newcap > INT32_MAX or <uint64_t>newcap > SIZE_MAX // elemsize:
+        with gil:
+            raise MemoryError()
+    return <int32_t>newcap
+
+
+cdef void* _grow(void* buf, int32_t* cap, int64_t need, size_t elemsize) except NULL:
     """Grow a buffer to hold at least ``need`` elements, doubling capacity."""
-    cdef int64_t newcap
+    cdef int32_t newcap
     cdef void* p
     if need <= cap[0]:
         return buf
-    newcap = cap[0] if cap[0] > 0 else 8
-    while newcap < need:
-        newcap *= 2
-    if newcap > 2147483647:
-        raise MemoryError()
+    newcap = _next_capacity(cap[0], need, elemsize)
     p = realloc(buf, <size_t>newcap * elemsize)
     if p == NULL:
         raise MemoryError()
-    cap[0] = <int32_t>newcap
+    cap[0] = newcap
     return p
 
 
@@ -306,7 +316,7 @@ cdef class Func:
     # -- growable-buffer allocation helpers --------------------------------
 
     cdef int32_t _alloc_instr(self) except -1:
-        self.instrs = <Instr*>_grow(<void*>self.instrs, &self.cap_instrs, self.n_instrs + 1, sizeof(Instr))
+        self.instrs = <Instr*>_grow(<void*>self.instrs, &self.cap_instrs, <int64_t>self.n_instrs + 1, sizeof(Instr))
         cdef int32_t i = self.n_instrs
         self.n_instrs += 1
         return i
@@ -340,6 +350,27 @@ cdef class Func:
         self.instrs[iid].aux = aux
         return iid
 
+    cdef int32_t _add_temp(self, object name, int32_t size) except -1:
+        cdef int32_t tid = self.n_temps
+        self.temps = <TempInfo*>_grow(self.temps, &self.cap_temps, <int64_t>tid + 1, sizeof(TempInfo))
+        self.temps[tid].name_id = len(self.names)
+        self.temps[tid].size = size
+        self.names.append(name)
+        self.n_temps += 1
+        return tid
+
+    cdef int32_t _add_place(self, uint8_t kind, uint8_t flags, int32_t block_ref,
+                            int32_t index_val, int32_t offset) except -1:
+        cdef int32_t pid = self.n_places
+        self.places = <PlaceInfo*>_grow(self.places, &self.cap_places, <int64_t>pid + 1, sizeof(PlaceInfo))
+        self.places[pid].kind = kind
+        self.places[pid].flags = flags
+        self.places[pid].block_ref = block_ref
+        self.places[pid].index_val = index_val
+        self.places[pid].offset = offset
+        self.n_places += 1
+        return pid
+
     # -- interning ---------------------------------------------------------
 
     cdef int32_t _intern_const(self, double d) except -1:
@@ -353,7 +384,7 @@ cdef class Func:
         if it != self._const_intern.n_buckets:  # present (n_buckets == kh_end)
             return self._const_intern.vals[it]
         cdef int32_t cid = self.n_consts
-        self.consts = <double*>_grow(<void*>self.consts, &self.cap_consts, self.n_consts + 1, sizeof(double))
+        self.consts = <double*>_grow(<void*>self.consts, &self.cap_consts, <int64_t>self.n_consts + 1, sizeof(double))
         self.consts[cid] = d
         self.n_consts += 1
         cdef int ret
@@ -388,13 +419,7 @@ cdef class Func:
         cached = self._temp_intern.get(key)
         if cached is not None:
             return <int32_t>cached
-        cdef int32_t tid = self.n_temps
-        cdef int32_t name_id = len(self.names)
-        self.names.append(temp.name)
-        self.temps = <TempInfo*>_grow(<void*>self.temps, &self.cap_temps, self.n_temps + 1, sizeof(TempInfo))
-        self.temps[tid].name_id = name_id
-        self.temps[tid].size = <int32_t>temp.size
-        self.n_temps += 1
+        cdef int32_t tid = self._add_temp(temp.name, <int32_t>temp.size)
         self._temp_intern[key] = tid
         return tid
 
@@ -547,14 +572,7 @@ cdef class Func:
         cached = self._place_intern.get(key)
         if cached is not None:
             return <int32_t>cached
-        cdef int32_t pid = self.n_places
-        self.places = <PlaceInfo*>_grow(<void*>self.places, &self.cap_places, self.n_places + 1, sizeof(PlaceInfo))
-        self.places[pid].kind = kind
-        self.places[pid].flags = flags
-        self.places[pid].block_ref = block_ref
-        self.places[pid].index_val = index_val
-        self.places[pid].offset = off
-        self.n_places += 1
+        cdef int32_t pid = self._add_place(kind, flags, block_ref, index_val, off)
         self._place_intern[key] = pid
         return pid
 
@@ -783,7 +801,7 @@ cdef class Func:
         return 0
 
     cdef int _push_edge(self, int32_t src, int32_t dst, object cond) except -1:
-        self.edges = <Edge*>_grow(<void*>self.edges, &self.cap_edges, self.n_edges + 1, sizeof(Edge))
+        self.edges = <Edge*>_grow(<void*>self.edges, &self.cap_edges, <int64_t>self.n_edges + 1, sizeof(Edge))
         cdef int32_t ei = self.n_edges
         self.edges[ei].src = src
         self.edges[ei].dst = dst
@@ -811,12 +829,12 @@ cdef class Func:
         self._init_marshal(mode, callback)
 
         rpo_blocks = list(traverse_cfg_reverse_postorder(entry))
-        cdef int32_t nb = len(rpo_blocks)
+        cdef Py_ssize_t nb = len(rpo_blocks)
         cdef int32_t i
         if nb == 0:
             raise ValueError("Empty CFG")
         self.blocks = <BlockInfo*>_grow(<void*>self.blocks, &self.cap_blocks, nb, sizeof(BlockInfo))
-        self.n_blocks = nb
+        self.n_blocks = <int32_t>nb
         self.entry_block = 0
 
         block_id = {b: i for i, b in enumerate(rpo_blocks)}
@@ -847,12 +865,12 @@ cdef class Func:
         self._init_marshal(mode, callback)
 
         rpo_contexts = _context_reverse_postorder(entry)
-        cdef int32_t nb = len(rpo_contexts)
+        cdef Py_ssize_t nb = len(rpo_contexts)
         cdef int32_t i
         if nb == 0:
             raise ValueError("Empty CFG")
         self.blocks = <BlockInfo*>_grow(<void*>self.blocks, &self.cap_blocks, nb, sizeof(BlockInfo))
-        self.n_blocks = nb
+        self.n_blocks = <int32_t>nb
         self.entry_block = 0
 
         context_id = {context: i for i, context in enumerate(rpo_contexts)}
