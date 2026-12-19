@@ -297,6 +297,21 @@ cdef void check_exit(Func func) except *:
         raise ValueError("Never terminates, since no path reaches an exit; make sure every loop can be exited")
 
 
+cdef void _index_predecessors(Func func, int32_t* head, int32_t* src) noexcept nogil:
+    # Start with a zeroed head of length n_blocks + 1. Fill each row
+    # backwards in edge order so its end becomes its start. The final
+    # sentinel stays at n_edges, and parallel edges keep their order.
+    cdef int32_t b, e
+    for e in range(func.n_edges):
+        head[func.edges[e].dst] += 1
+    for b in range(func.n_blocks):
+        head[b + 1] += head[b]
+    for e in range(func.n_edges - 1, -1, -1):
+        b = func.edges[e].dst
+        head[b] -= 1
+        src[head[b]] = func.edges[e].src
+
+
 cdef Liveness compute_liveness(Func func, bint materialize_live_in=True, bint preserve_stores=False):
     # Minimal accepts exit-free CFGs even when bump allocation runs out of space.
     if not preserve_stores:
@@ -352,7 +367,6 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True, bint pr
     # live-out tile allocation fails during backward propagation.
     cdef vector[int32_t] pred_head = vector[int32_t](<size_t>nb + 1)
     cdef vector[int32_t] pred_src = vector[int32_t](ne)
-    cdef vector[int32_t] cursor = vector[int32_t](nb)
     cdef vector[uint64_t] array_defs_in = vector[uint64_t](<size_t>nb * na)
     cdef vector[uint64_t] acc = vector[uint64_t](na)
     cdef LiveSet live = LiveSet(nw)
@@ -360,16 +374,7 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True, bint pr
     cdef vector[uint8_t] inq = vector[uint8_t](nb)
     cdef vector[int32_t] stack = vector[int32_t](nb)
 
-    # Predecessor CSR (pred_head[b]..pred_head[b+1] index into pred_src).
-    for e in range(ne):
-        pred_head[edges[e].dst + 1] += 1
-    for b in range(nb):
-        pred_head[b + 1] += pred_head[b]
-    for b in range(nb):
-        cursor[b] = pred_head[b]
-    for e in range(ne):
-        pred_src[cursor[edges[e].dst]] = edges[e].src
-        cursor[edges[e].dst] += 1
+    _index_predecessors(func, pred_head.data(), pred_src.data())
 
     cdef int32_t sp, istart, icount, s, j
     cdef bint changed
@@ -560,8 +565,7 @@ cdef Dominators compute_dominators(Func func):
     if func.entry_block != 0:
         raise ValueError("expected entry block first in reverse postorder")
 
-    cdef Edge* edges = func.edges
-    cdef int32_t i, b, e, s, p, new_idom, cur
+    cdef int32_t i, b, s, p, new_idom, cur
 
     D.idom = <int32_t*>malloc(<size_t>nb * sizeof(int32_t))
     D.tin = <int32_t*>malloc(<size_t>nb * sizeof(int32_t))
@@ -574,18 +578,7 @@ cdef Dominators compute_dominators(Func func):
             or D.pred_src == NULL or D.child_head == NULL or D.child_list == NULL):
         raise MemoryError()
 
-    # Predecessor CSR.
-    cdef vector[int32_t] cursor
-    cursor.resize(nb)
-    for e in range(ne):
-        D.pred_head[edges[e].dst + 1] += 1
-    for b in range(nb):
-        D.pred_head[b + 1] += D.pred_head[b]
-    for b in range(nb):
-        cursor[b] = D.pred_head[b]
-    for e in range(ne):
-        D.pred_src[cursor[edges[e].dst]] = edges[e].src
-        cursor[edges[e].dst] += 1
+    _index_predecessors(func, D.pred_head, D.pred_src)
 
     # CHK iterative idom over RPO (block id order). entry (0) dominates itself.
     cdef int32_t entry = func.entry_block
@@ -617,6 +610,8 @@ cdef Dominators compute_dominators(Func func):
                 changed = True
 
     # Dom-tree child CSR (each non-entry block is a child of its idom).
+    cdef vector[int32_t] cursor
+    cursor.resize(nb)
     for b in range(nb):
         if b != entry:
             D.child_head[D.idom[b] + 1] += 1
