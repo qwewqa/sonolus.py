@@ -51,6 +51,29 @@ cdef inline void bs_set(uint64_t* bs, int32_t i) noexcept nogil:
     bs[i >> 6] |= (<uint64_t>1 << (i & 63))
 
 
+cdef extern from *:
+    """
+    #if defined(_MSC_VER)
+    #include <intrin.h>
+    static inline int _sonolus_ctz64(unsigned long long x) {
+        unsigned long r;
+        _BitScanForward64(&r, x);
+        return (int)r;
+    }
+    #else
+    static inline int _sonolus_ctz64(unsigned long long x) {
+        return __builtin_ctzll(x);
+    }
+    #endif
+    """
+    int _sonolus_ctz64(unsigned long long x) nogil
+
+
+cdef inline int32_t first_set_bit(int32_t w, uint64_t word) noexcept nogil:
+    # Return the bitset index of the lowest set bit in nonzero word w.
+    return (w << 6) + _sonolus_ctz64(word)
+
+
 ctypedef vector[uint64_t] _Tile
 ctypedef vector[_Tile] _Page
 
@@ -148,10 +171,12 @@ cdef class Liveness:
     cdef uint64_t* live_in    # NULL when materialize_live_in is False
     cdef BitRows live_out
 
-    # Forward may-def sets. Store only words with at least one array write.
-    cdef vector[uint64_t] array_written   # mask over all temps
-    cdef vector[int32_t] array_words      # compact word -> original word
-    cdef uint64_t* array_defs_out         # n_blocks * array_words.size()
+    # Forward may-def sets use dense indices for written arrays.
+    # Consult array_index[t] only when array_written contains t.
+    cdef vector[uint64_t] array_written
+    cdef vector[int32_t] array_index
+    cdef int32_t array_word_count
+    cdef uint64_t* array_defs_out
 
     # Per-instruction facts needed after convergence. Reconstruct full live
     # sets one block at a time from live_out on the unchanged arena.

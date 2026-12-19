@@ -136,6 +136,7 @@ from sonolus.backend._opt.analysis cimport (
     compute_dominators,
     compute_liveness,
     compute_loops,
+    first_set_bit,
     has_bit,
     index_incoming_edges,
     live_add,
@@ -162,21 +163,6 @@ from sonolus.backend.rom import ROM_ZERO_COUNT, ROM_ZERO_START
 
 cdef int32_t _ROM_ZERO_COUNT = ROM_ZERO_COUNT
 cdef int32_t _ROM_ZERO_START = ROM_ZERO_START
-
-cdef extern from *:
-    """
-    /* Count trailing zeros of a nonzero 64-bit word (callers only pass nonzero). */
-    #if defined(_MSC_VER)
-    #include <intrin.h>
-    static inline int _sonolus_ctz64(unsigned long long x){
-        unsigned long r; _BitScanForward64(&r, (unsigned __int64)x); return (int)r;
-    }
-    #else
-    static inline int _sonolus_ctz64(unsigned long long x){ return __builtin_ctzll(x); }
-    #endif
-    """
-    int _sonolus_ctz64(unsigned long long x) nogil
-
 
 # The runtime evaluates the synthesized ``(test - off) / stride`` in 32-bit float,
 # whose exact-integer range is [-2^24, 2^24]. A case magnitude beyond 2^24 -- or a
@@ -255,7 +241,7 @@ cdef bint _add_clique(BitRows adj, LiveSet current, LiveSet previous, vector[int
         w = current.active[j]
         word = current.bits[w]
         while word:
-            t = (w << 6) + _sonolus_ctz64(word)
+            t = first_set_bit(w, word)
             word &= word - 1
             if bs_get(previous.bits.data(), t):
                 for k in range(<int32_t>changed.size()):
@@ -324,7 +310,7 @@ cdef void _build_interference(Func func, Liveness L, uint64_t* mask, BitRows adj
                         word = word_at(L.live_out, b, w) & mask[w]
                         add_word(adj, target, w, word)
                         while word:
-                            t = (w << 6) + _sonolus_ctz64(word)
+                            t = first_set_bit(w, word)
                             word &= word - 1
                             add_bit(adj, t, target)
             elif L.preserve_stores:
@@ -371,7 +357,7 @@ cdef BitRows _pack(Func func, Liveness L, int32_t* temp_offset):
             w = adj.active[t >> 6][j]
             word = word_at(adj, t, w)
             while word:
-                u = (w << 6) + _sonolus_ctz64(word)
+                u = first_set_bit(w, word)
                 word &= word - 1
                 start = temp_offset[u]
                 if start < 0:
@@ -577,7 +563,7 @@ cdef bint _copy_allocation_candidate(Func func, BitRows adj,
                 w = adj.active[a >> 6][j]
                 word = word_at(adj, a, w)
                 while word:
-                    u = (w << 6) + _sonolus_ctz64(word)
+                    u = first_set_bit(w, word)
                     word &= word - 1
                     if offsets[u] < 0:
                         continue
