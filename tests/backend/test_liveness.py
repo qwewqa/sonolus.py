@@ -57,6 +57,30 @@ def test_straight_line_def_use():
     assert {"b"} in live_sets
 
 
+def test_kill_and_regenerate_middle_word_across_blocks():
+    # Three live words cross both edges. Walking the middle block backwards
+    # empties the middle word first, then the remaining words, then adds
+    # them back. This exercises removal of a word that just changed position.
+    temps = [_scalar(f"t{i}") for i in range(131)]
+    entry = BasicBlock(statements=[IRSet(t, IRConst(i)) for i, t in enumerate(temps)])
+    middle = BasicBlock(
+        statements=[
+            *(IRInstr(Op.DebugLog, [IRGet(temps[i])]) for i in (65, 0, 130)),
+            *(IRSet(temps[i], IRConst(1)) for i in (0, 130, 65)),
+        ]
+    )
+    end = BasicBlock(statements=[IRInstr(Op.DebugLog, [IRGet(temps[i])]) for i in (0, 65, 130)])
+    entry.connect_to(middle, None)
+    middle.connect_to(end, None)
+
+    live = analysis.liveness_debug(entry)
+    across = {"t0", "t65", "t130"}
+    assert live["live_in"] == {0: set(), 1: across, 2: across}
+    assert live["live_out"] == {0: across, 1: across, 2: set()}
+    middle_out = list(live["stmt_live"].values())[len(temps) : len(temps) + 6]
+    assert middle_out == [{"t0", "t130"}, {"t130"}, set(), {"t0"}, {"t0", "t130"}, across]
+
+
 def test_undef_read_is_live_in():
     # Reading a never-written scalar keeps it live to block entry.
     def make():
