@@ -15,6 +15,34 @@ from libcpp.vector cimport vector
 from sonolus.backend._opt.ir cimport Func
 
 
+cdef inline int32_t mapped_index(const vector[int32_t]& mapping, int32_t old) except -1:
+    # A dense id map must still reject a missing or dropped value in release builds.
+    if old < 0 or <size_t>old >= mapping.size() or mapping[old] < 0:
+        raise KeyError(old)
+    return mapping[old]
+
+
+cdef inline void index_incoming_edges(Func f, vector[int32_t]& counts, vector[int32_t]& positions) except *:
+    # Phi operands follow increasing incoming edge id, including parallel edges.
+    cdef int32_t e, dst
+    counts.clear()
+    counts.resize(f.n_blocks, 0)
+    positions.resize(f.n_edges)
+    for e in range(f.n_edges):
+        dst = f.edges[e].dst
+        positions[e] = counts[dst]
+        counts[dst] += 1
+
+
+cdef inline int32_t phi_operand(Func f, int32_t phi, int32_t edge, const vector[int32_t]& positions) except -1:
+    if edge < 0 or edge >= f.n_edges or f.edges[edge].dst != f.instrs[phi].block:
+        raise KeyError(edge)
+    cdef int32_t pos = positions[edge]
+    if pos >= f.instrs[phi].nargs:
+        raise KeyError(edge)
+    return <int32_t>f.args[f.instrs[phi].arg_start + pos]
+
+
 cdef inline bint bs_get(const uint64_t* bs, int32_t i) noexcept nogil:
     return <bint>((bs[i >> 6] >> (i & 63)) & <uint64_t>1)
 

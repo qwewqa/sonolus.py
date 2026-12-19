@@ -178,6 +178,15 @@ cdef int32_t _next_capacity(int32_t cap, int64_t need, size_t elemsize) except -
     return <int32_t>newcap
 
 
+cdef void* _allocate(int64_t count, size_t item_size) except NULL:
+    if count < 0 or count > INT32_MAX or <uint64_t>count > SIZE_MAX // item_size:
+        raise MemoryError()
+    cdef void* p = malloc((<size_t>count if count else 1) * item_size)
+    if p == NULL:
+        raise MemoryError()
+    return p
+
+
 cdef void* _grow(void* buf, int32_t* cap, int64_t need, size_t elemsize) except NULL:
     """Grow a buffer to hold at least ``need`` elements, doubling capacity."""
     cdef int32_t newcap
@@ -394,23 +403,37 @@ cdef class Func:
         self._const_intern.vals[it] = cid
         return cid
 
+    cdef int _allocate_graph(self, int64_t blocks, int64_t edge_capacity) except -1:
+        if self.blocks != NULL or self.edges != NULL:
+            raise RuntimeError("Graph buffers already allocated")
+        self.blocks = <BlockInfo*>_allocate(blocks, sizeof(BlockInfo))
+        self.n_blocks = self.cap_blocks = <int32_t>blocks
+        self.edges = <Edge*>_allocate(edge_capacity, sizeof(Edge))
+        self.cap_edges = <int32_t>edge_capacity
+        return 0
+
+    cdef int _allocate_values(self, int64_t instrs, int64_t arg_capacity) except -1:
+        if self.instrs != NULL or self.args != NULL:
+            raise RuntimeError("Value buffers already allocated")
+        self.instrs = <Instr*>_allocate(instrs, sizeof(Instr))
+        self.n_instrs = self.cap_instrs = <int32_t>instrs
+        self.args = <uint32_t*>_allocate(arg_capacity, sizeof(uint32_t))
+        self.cap_args = <int32_t>arg_capacity
+        return 0
+
     cdef int _copy_pools(self, Func src, bint copy_temps) except -1:
         # New arenas preserve constant ids. Lowering and out_of_ssa plan their own
         # temporaries before copying, so leave those names and ids alone.
         if self.consts != NULL or (copy_temps and self.temps != NULL):
             raise RuntimeError("Cannot copy over an existing arena pool")
         if src.n_consts > 0:
-            self.consts = <double*>malloc(<size_t>src.n_consts * sizeof(double))
-            if self.consts == NULL:
-                raise MemoryError()
+            self.consts = <double*>_allocate(src.n_consts, sizeof(double))
             memcpy(self.consts, src.consts, <size_t>src.n_consts * sizeof(double))
             self.n_consts = self.cap_consts = src.n_consts
             self._rebuild_const_intern()
         if copy_temps:
             if src.n_temps > 0:
-                self.temps = <TempInfo*>malloc(<size_t>src.n_temps * sizeof(TempInfo))
-                if self.temps == NULL:
-                    raise MemoryError()
+                self.temps = <TempInfo*>_allocate(src.n_temps, sizeof(TempInfo))
                 memcpy(self.temps, src.temps, <size_t>src.n_temps * sizeof(TempInfo))
                 self.n_temps = self.cap_temps = src.n_temps
             self.names = list(src.names)
