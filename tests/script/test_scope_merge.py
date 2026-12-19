@@ -1,9 +1,11 @@
-"""Focused regressions for the two-source ``Scope.apply_merge`` path."""
+"""Binding identity and value-protocol hooks in ``Scope.apply_merge``."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Any, ClassVar
+
+import pytest
 
 from sonolus.backend.mode import Mode
 from sonolus.backend.place import BlockPlace
@@ -17,6 +19,7 @@ from sonolus.script.internal.context import (
     ValueBinding,
     _binding_was_read,
     ctx,
+    using_ctx,
 )
 from sonolus.script.internal.value import DataValue, Value
 
@@ -210,3 +213,22 @@ def test_merge_hook_uses_snapshot_key_order_and_observes_mutated_later_binding()
     assert merged.value is MergeProbe.last_target
     assert MergeProbe.last_target.assignments == [first_value, second_value]
     assert later_binding.read_count == 7
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_failing_merge_restores_the_callers_context(count):
+    class FailingProbe(MergeProbe):
+        def _set_(self, value):
+            if ctx() is incoming[-1]:
+                raise RuntimeError("failed assignment")
+            super()._set_(value)
+
+    FailingProbe.reset()
+    incoming = [_context({"item": ValueBinding(FailingProbe(str(i)))}) for i in range(count)]
+    target = _context()
+    caller = _context()
+    with using_ctx(caller):
+        with pytest.raises(RuntimeError, match="failed assignment"):
+            Scope.apply_merge(target, incoming)
+        assert ctx() is caller
+    assert "item" not in target.scope.bindings
