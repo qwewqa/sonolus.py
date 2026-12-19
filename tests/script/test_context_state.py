@@ -6,6 +6,7 @@ import weakref
 
 import pytest
 
+from sonolus.backend import utils
 from sonolus.backend.mode import Mode
 from sonolus.script.internal import context as context_module
 from sonolus.script.internal.context import (
@@ -20,6 +21,7 @@ from sonolus.script.internal.context import (
 )
 from sonolus.script.internal.context import ctx as imported_ctx
 from sonolus.script.internal.error import CompilationError
+from sonolus.script.internal.meta_fn import meta_fn
 from sonolus.script.internal.visitor import _ACTIVE_VISITORS
 from tests.script.conftest import compile_fn, run_and_validate
 
@@ -72,6 +74,45 @@ def test_using_ctx_restores_nested_none_and_exception_scopes():
             fail_inside_scope()
         assert ctx() is first
     assert ctx() is original
+
+
+def test_meta_fn_resolves_its_location_on_first_use_in_the_debug_stack(monkeypatch):
+    context = make_context()
+    stack = context.callback_state.debug_stack
+    stack.append("caller")
+    get_function = utils.get_function
+    lookups = []
+
+    def lookup(fn):
+        lookups.append(fn)
+        if len(lookups) == 1:
+            raise OSError("source unavailable")
+        return get_function(fn)
+
+    monkeypatch.setattr(utils, "get_function", lookup)
+
+    @meta_fn
+    def visible():
+        return stack.copy()
+
+    @meta_fn(show_in_stack=False)
+    def hidden():
+        return stack.copy()
+
+    assert visible() == ["caller"]
+    with using_ctx(context):
+        assert hidden() == ["caller"]
+        assert not lookups
+        with pytest.raises(OSError, match="source unavailable"):
+            visible()
+        assert stack == ["caller"]
+        first = visible()
+        source, node = get_function(visible.__wrapped__)
+        expected = ["caller", f'File "{source}", line {node.lineno}, in visible']
+        assert first == expected
+        assert visible() == expected
+        assert stack == ["caller"]
+        assert lookups == [visible.__wrapped__, visible.__wrapped__]
 
 
 @pytest.mark.parametrize("cyclic", [False, True], ids=["reference-counted", "cyclic"])

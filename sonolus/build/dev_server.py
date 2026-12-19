@@ -116,7 +116,7 @@ class RebuildCommand:
             if module_name not in server_state.core_module_names:
                 del sys.modules[module_name]
 
-        # Decorators can look up source locations while the project is importing.
+        # Project code can look up source locations during import.
         get_function.cache_clear()
         get_tree_from_file.cache_clear()
         get_functions.cache_clear()
