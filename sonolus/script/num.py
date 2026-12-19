@@ -143,7 +143,7 @@ class _Num(Value, metaclass=_NumMeta):
             if isinstance(d, BlockPlace):
                 c.check_readable(d)
             place = c.alloc(size=1)
-            c.add_statements(IRSet(place, self.ir()))
+            c.add_statement(IRSet(place, self.ir()))
             return _num_of(place)
         else:
             return Num(self.data)
@@ -162,7 +162,7 @@ class _Num(Value, metaclass=_NumMeta):
             if isinstance(d, _FLOAT_INT_BOOL):
                 return Num(d)
             place = c.alloc(size=1)
-            c.add_statements(IRSet(place, self.ir()))
+            c.add_statement(IRSet(place, self.ir()))
             return _num_of(place)
         else:
             return Num(self.data)
@@ -176,7 +176,7 @@ class _Num(Value, metaclass=_NumMeta):
                     self.data.write(value.ir())
                 case BlockPlace():
                     c.check_writable(self.data)
-                    c.add_statements(IRSet(self.data, value.ir()))
+                    c.add_statement(IRSet(self.data, value.ir()))
                 case _:
                     raise ValueError("Cannot set a read-only value")
         else:
@@ -204,7 +204,7 @@ class _Num(Value, metaclass=_NumMeta):
         c = ctx()
         if c:
             result_place = c.alloc(size=1)
-            c.add_statements(IRSet(result_place, IRConst(0)))
+            c.add_statement(IRSet(result_place, IRConst(0)))
             return _num_of(result_place)
         else:
             return cls(0)
@@ -237,7 +237,7 @@ class _Num(Value, metaclass=_NumMeta):
         c = ctx()
         if c:
             result_place = c.alloc(size=1)
-            c.add_statements(IRSet(result_place, IRPureInstr(ir_op, [self.ir(), other.ir()])))
+            c.add_statement(IRSet(result_place, IRPureInstr(ir_op, [self.ir(), other.ir()])))
             return _num_of(result_place)
         else:
             raise InternalError("Unexpected call on non-comptime Num instance outside a compilation context")
@@ -248,7 +248,7 @@ class _Num(Value, metaclass=_NumMeta):
         c = ctx()
         if c:
             result_place = c.alloc(size=1)
-            c.add_statements(IRSet(result_place, IRPureInstr(ir_op, [self.ir()])))
+            c.add_statement(IRSet(result_place, IRPureInstr(ir_op, [self.ir()])))
             return _num_of(result_place)
         else:
             raise InternalError("Unexpected call on non-comptime Num instance outside a compilation context")

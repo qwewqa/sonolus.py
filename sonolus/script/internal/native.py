@@ -16,7 +16,7 @@ def native_call(op: Op, *args: int | float | bool) -> Num:
     if not all(_is_num(arg) for arg in args):
         raise RuntimeError("All arguments must be of type Num")
     result = ctx().alloc(size=1)
-    ctx().add_statements(IRSet(result, (IRPureInstr if op.pure else IRInstr)(op, [arg.ir() for arg in args])))
+    ctx().add_statement(IRSet(result, (IRPureInstr if op.pure else IRInstr)(op, [arg.ir() for arg in args])))
     return Num._from_place_(result)
 
 
@@ -42,7 +42,7 @@ def native_switch_membership(value: int | float | bool, cases: Iterable[int | fl
         args.append(IRConst(1))
     args.append(IRConst(0))
     result = ctx().alloc(size=1)
-    ctx().add_statements(IRSet(result, IRPureInstr(Op.SwitchWithDefault, args)))
+    ctx().add_statement(IRSet(result, IRPureInstr(Op.SwitchWithDefault, args)))
     return Num._from_place_(result)
 
 

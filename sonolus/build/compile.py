@@ -167,5 +167,5 @@ def _callback_to_context(
         else:
             result = compile_and_call_at_definition(callback)
         if _is_num(result):
-            ctx().add_statements(IRInstr(Op.Break, [IRConst(1), result.ir()]))
+            ctx().add_statement(IRInstr(Op.Break, [IRConst(1), result.ir()]))
     return context
