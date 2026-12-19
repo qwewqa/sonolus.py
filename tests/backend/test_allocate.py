@@ -125,6 +125,35 @@ def test_packing_interference_across_word_boundaries(count):
     assert memory[500] == values
 
 
+def test_sparse_interference_crosses_row_and_column_boundaries():
+    # Only three of the 4097 temps are live at once. Keep them live
+    # across more than one group of 64 blocks and two column pages.
+    entry = BasicBlock(statements=[IRSet(_sc(f"t{i}"), IRConst(i)) for i in range(4097)])
+    block = entry
+    for _ in range(65):
+        successor = BasicBlock()
+        block.connect_to(successor, None)
+        block = successor
+    indices = [0, 4095, 4096]
+    block.statements = [IRInstr(Op.DebugLog, [IRGet(_sc(f"t{i}"))]) for i in indices]
+
+    cfg = lower.run_allocate(entry, strategy="packing")
+    assert store_offsets(cfg) == [0, 1, 2]
+    assert _interpret(cfg)[1] == indices
+
+
+def test_packing_rejects_too_many_simultaneously_live_scalars():
+    temps = [_sc(f"t{i}") for i in range(4097)]
+    entry = BasicBlock(
+        statements=[
+            *(IRSet(t, IRConst(1)) for t in temps),
+            *(IRInstr(Op.DebugLog, [IRGet(t)]) for t in temps),
+        ]
+    )
+    with pytest.raises(ValueError, match="Temporary memory limit exceeded"):
+        lower.run_allocate(entry, strategy="packing")
+
+
 def test_conditional_infinite_loop_store_survives():
     # `if c: while True: use(x)`: x is written before the branch and read only
     # inside the exit-unreachable spin loop. Liveness must keep x live at its store,
