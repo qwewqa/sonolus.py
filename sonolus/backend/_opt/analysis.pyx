@@ -25,16 +25,15 @@ Semantics:
   own slot so reads see the original -1.0 padding.
 * Size-0 temps are treated as ordinary temps for use-gen (a read makes them
   live) but are never defs/array_defs; they are filtered out at allocation time.
-* A store whose value is not side-effecting and whose def set is
-  non-empty and disjoint from live-out contributes nothing (its uses do not
-  keep operands alive).
+* With dead-store elimination, a dead store with a pure value contributes no uses.
+  Minimal builds preserve every store, so all their operands must stay live.
+  They also skip the array-init pass to protect reads of unwritten elements.
 * Block tests count as uses at block end.
 
-Backward dataflow runs to a fixpoint over a worklist seeded from all blocks (so
-exit-unreachable regions are analyzed too, not just those a backward walk from an
-exit reaches); a CFG with no exit block at all is a non-terminating callback and
-raises ValueError. The forward array-init pass runs to a fixpoint from the entry
-block. Both are monotone so the result is order-independent (deterministic).
+Backward dataflow starts from all blocks, including regions with no path to an exit.
+Fast and standard builds reject a CFG with no exit block when computing liveness.
+The forward array-init pass starts from the entry block. Both passes are monotone
+and run to a fixpoint, so the result is order-independent.
 """
 
 from libc.stdint cimport SIZE_MAX, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
@@ -200,10 +199,9 @@ cdef class Liveness:
         if kind == PLACE_TEMP_SCALAR or kind == PLACE_TEMP_ARRAY or kind == PLACE_TEMP_SIZE0:
             target = places[pid].block_ref
             target_live = bs_get(live.bits.data(), target)
-            # Size-0 stores are never defs. A dead scalar/array store with a
-            # pure value contributes no uses and keeps no operands alive.
+            # Size-0 stores are never defs. Skip operands only if the store will be dropped.
             if kind != PLACE_TEMP_SIZE0:
-                if not target_live and not (instrs[vid].flags & FLAG_SIDE_EFFECT):
+                if not self.preserve_stores and not target_live and not (instrs[vid].flags & FLAG_SIDE_EFFECT):
                     return False
                 if kind == PLACE_TEMP_SCALAR or self.is_array_init[i]:
                     live_discard(live, target)
@@ -284,9 +282,10 @@ cdef class Liveness:
 # The analysis.
 # --------------------------------------------------------------------------
 
-cdef Liveness compute_liveness(Func func, bint materialize_live_in=True):
+cdef Liveness compute_liveness(Func func, bint materialize_live_in=True, bint preserve_stores=False):
     cdef Liveness L = Liveness()
     L.func = func
+    L.preserve_stores = preserve_stores
 
     cdef int32_t n_temps = func.n_temps
     cdef int32_t nb = func.n_blocks
@@ -311,13 +310,13 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True):
     L.target_live.resize(ni)
     L.is_array_init.resize(ni)
 
-    # Reject callbacks with no exit block, even though backward liveness can analyze them.
+    # Minimal accepts exit-free CFGs even when bump allocation runs out of space.
     cdef bint has_exit = False
     for b in range(nb):
         if blocks[b].edge_count == 0:
             has_exit = True
             break
-    if nb > 0 and not has_exit:
+    if not preserve_stores and nb > 0 and not has_exit:
         raise ValueError("Never terminates, since no path reaches an exit; make sure every loop can be exited")
 
     # Array writes usually touch few words of the temp bitset. Compact the
@@ -325,11 +324,14 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True):
     cdef int32_t pid, w, na
     cdef vector[int32_t] slot = vector[int32_t](nw)
     L.array_written.resize(nw)
-    for i in range(ni):
-        if instrs[i].op == OPX_SET and (instrs[i].flags & FLAG_STMT_ROOT):
-            pid = instrs[i].aux
-            if places[pid].kind == PLACE_TEMP_ARRAY:
-                bs_set(L.array_written.data(), places[pid].block_ref)
+    # Minimal builds keep every read, including reads of unwritten elements.
+    # A first write to one element cannot kill the rest of the array.
+    if not preserve_stores:
+        for i in range(ni):
+            if instrs[i].op == OPX_SET and (instrs[i].flags & FLAG_STMT_ROOT):
+                pid = instrs[i].aux
+                if places[pid].kind == PLACE_TEMP_ARRAY:
+                    bs_set(L.array_written.data(), places[pid].block_ref)
     for w in range(nw):
         if L.array_written[w]:
             slot[w] = <int32_t>L.array_words.size()

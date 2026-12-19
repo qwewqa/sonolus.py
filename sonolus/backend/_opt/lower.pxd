@@ -1,9 +1,8 @@
 # cython: language_level=3
 """Temp-memory allocation / lowering over the arena IR.
 
-Three allocation strategies rewrite size-1/size>1/size-0 temp places to
-``BlockPlace(10000, ...)`` real-block places, with dead-store elimination for
-the liveness-based strategies. See ``lower.pyx`` for the contract.
+Allocate temp places in ``BlockPlace(10000, ...)`` and rewrite them in place.
+See ``lower.pyx`` for the contract.
 """
 
 from libc.stdint cimport int32_t, int64_t
@@ -15,6 +14,7 @@ cdef enum:
     ALLOC_BUMP = 0
     ALLOC_PACKING = 1
     ALLOC_TRY_BUMP = 2
+    ALLOC_MINIMAL = 3
 
 
 # Block id all temps are packed into (part of the emitted-node contract).
@@ -23,8 +23,7 @@ cdef enum:
     TEMP_SIZE = 4096
 
 
-# Rewrite ``func`` in place: allocate temps and lower temp places to real-block
-# places, doing dead-store elimination for the liveness-based strategies.
+# Only fast and standard builds can eliminate dead stores.
 cdef void allocate_func(Func func, int32_t strategy) except *
 
 

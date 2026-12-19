@@ -18,7 +18,7 @@ you must read before touching a fold kernel.
 | `ir.pyx` / `ir.pxd` | The arena `Func`, marshal in and out, `verify()`, `debug_run` |
 | `analysis.pyx` | Dominators, liveness, and the analyses the passes share |
 | `midend.pyx` | `cfg_cleanup`, `build_ssa`, SCCP, GVN, DCE, LICM, `rewrite_switch`, `out_of_ssa` |
-| `lower.pyx` | `lower_from_ssa`, if-conversion, the three allocators, RMW/Copy/store-result fusion |
+| `lower.pyx` | `lower_from_ssa`, if-conversion, temp allocation, RMW/Copy/store-result fusion |
 | `kernels.pyx` | Constant-fold kernels: C-double evaluation of every foldable op |
 | `emit.pyx` | `EngineNode` emission |
 | `driver.pyx` | Level dispatch, the pipeline, the debug phase registry |
@@ -37,7 +37,8 @@ Everything in the arena is index-addressed: a value *is* an instruction and its 
 
 From `driver.pyx`'s `_pipeline`, which is the authoritative description:
 
-- **minimal (-O0)**: `cfg_cleanup` -> bump allocation. The mid-end is bypassed entirely.
+- **minimal (-O0)**: `cfg_cleanup` -> bump allocation. If bump exceeds 4096 slots, first-fit packing reuses
+  temporary storage and keeps all stores. The mid-end is bypassed entirely.
 - **fast (-O1)**: `cfg_cleanup` -> `build_ssa` -> `midend_round(allow_repeat=False)` -> `lower_from_ssa` ->
   try-bump allocation -> `fuse_rmw` -> `fuse_copy` -> `fuse_store_results`. No LICM, `rewrite_switch`, or
   if-conversion: iteration speed over codegen quality.
@@ -104,8 +105,9 @@ the arena surfaces as a wrong engine rather than as a failed assert.
 - `SONOLUS_VISIT_STATS=1` enables the frontend's per-function visit statistics.
 - `ir.debug_run(cfg, phases=[...])` marshals in, runs the named phases in order with a `verify()` between each,
   and exports back. `driver.pyx` registers `copy`, `cfg_cleanup`, `ssa`, `unssa`, `ifconv`, `lower`, `dominators`,
-  and the allocators `bump`, `packing`, `try_bump`; `midend.pyx` adds `sccp`, `gvn`, `dce`, `licm`, `rewrite_switch`,
-  `midend`, and `midend_standard`. The registry is initialized regardless of import order. Check the
+  `store_results` and the allocators `bump`, `packing`, `try_bump`, `minimal`. To reproduce -O0, use
+  `phases=["cfg_cleanup", "minimal"]`. `midend.pyx` adds `sccp`, `gvn`, `dce`, `licm`, `rewrite_switch`, `midend`,
+  and `midend_standard`. The registry is initialized regardless of import order. Check the
   `register_phase` calls in those files for the current names. To isolate copy fusion, use `phases=["bump", "copy"]`
   on a non-SSA CFG so allocation precedes fusion. `phases=["bump", "store_results"]` isolates store-result fusion.
 

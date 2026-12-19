@@ -62,6 +62,10 @@ sonolus-py schema [module]
 
 `check` takes the `-O` options for compatibility with `build` and `dev`, but ignores them.
 
+For debugging, `-O0` skips dead-store elimination and the main optimization passes. If a callback needs
+more than 4096 temporary slots, the compiler tries to reuse slots after their last use. A callback can still
+exceed the limit. Try `-O1` if that happens or if the unoptimized engine runs too slowly.
+
 ## Programmatic usage
 Most of the same functionality is available as methods on [`Project`][sonolus.script.project.Project]:
 [`Project.build`][sonolus.script.project.Project.build], [`Project.dev`][sonolus.script.project.Project.dev], and

@@ -28,17 +28,17 @@ PROJECTS = {
 }
 
 PASSES = {
-    # minimal won't work since some callbacks will run out of temporary memory
+    "minimal": BuildConfig.MINIMAL_PASSES,
     "fast": BuildConfig.FAST_PASSES,
     "standard": BuildConfig.STANDARD_PASSES,
 }
 
 
 @pytest.mark.parametrize("project", ["pydori"])
-@pytest.mark.parametrize("passes", ["fast", "standard"])
+@pytest.mark.parametrize("passes", ["minimal", "fast", "standard"])
 def test_project_full_build_succeeds(
     project: Literal["pydori"],
-    passes: Literal["fast", "standard"],
+    passes: Literal["minimal", "fast", "standard"],
 ):
     package_engine(
         PROJECTS[project].engine.data,

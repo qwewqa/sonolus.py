@@ -142,6 +142,8 @@ cdef class Liveness:
     cdef int32_t n_blocks
     cdef int32_t n_instrs
 
+    cdef bint preserve_stores
+
     # Per-block bitsets over temp ids. Only the debug API requests dense live_in.
     cdef uint64_t* live_in    # NULL when materialize_live_in is False
     cdef BitRows live_out
@@ -161,7 +163,7 @@ cdef class Liveness:
     cdef object _bitset_names(self, const uint64_t* bs)
 
 
-cdef Liveness compute_liveness(Func func, bint materialize_live_in=*)
+cdef Liveness compute_liveness(Func func, bint materialize_live_in=*, bint preserve_stores=*)
 
 
 # --------------------------------------------------------------------------
