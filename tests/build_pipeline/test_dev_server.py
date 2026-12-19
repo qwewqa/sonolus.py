@@ -370,6 +370,37 @@ def _assert_installed_build_survived(server_state, installed_state, installed_pr
     assert server_state.last_build_time == last_build_time
 
 
+def test_rebuild_uses_edited_source_during_module_import(tmp_path, monkeypatch):
+    import sonolus.build.cli
+    from sonolus.backend.utils import get_tree_from_file
+
+    server_state, _, _ = _make_rollback_server_state(tmp_path, monkeypatch)
+    monkeypatch.setattr("sonolus.build.dev_server.build_project_to_existing_collection", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sonolus.build.cli, "write_collection", lambda *args, **kwargs: None)
+    monkeypatch.syspath_prepend(tmp_path)
+    module_name = "dev_server_moved_function"
+    server_state.project_module_name = module_name
+    source = tmp_path / f"{module_name}.py"
+    text = f"""from {FIXTURE_MODULE_NAME} import project
+from sonolus.script.internal.meta_fn import meta_fn
+
+@meta_fn
+def moved():
+    return 1
+"""
+    source.write_text(text, encoding="utf-8")
+    get_tree_from_file(str(source))
+    source.write_text("\n" * 10 + text, encoding="utf-8")
+
+    # The decorator looks up its definition while the new module is being imported.
+    server_state.core_module_names = set(sys.modules)
+    try:
+        RebuildCommand().execute(server_state)
+        assert server_state.project is sys.modules[FIXTURE_MODULE_NAME].project
+    finally:
+        sys.modules.pop(module_name, None)
+
+
 def test_rebuild_failing_to_compile_keeps_the_installed_debug_message_mapping(tmp_path, monkeypatch, capsys):
     server_state, installed_state, installed_project = _make_rollback_server_state(tmp_path, monkeypatch)
     last_build_time = server_state.last_build_time

@@ -116,16 +116,17 @@ class RebuildCommand:
             if module_name not in server_state.core_module_names:
                 del sys.modules[module_name]
 
+        # Decorators can look up source locations while the project is importing.
+        get_function.cache_clear()
+        get_tree_from_file.cache_clear()
+        get_functions.cache_clear()
+        clear_frontend_caches()
         try:
             project_module = importlib.import_module(server_state.project_module_name)
         except Exception:
             print(traceback.format_exc())
             return
 
-        get_function.cache_clear()
-        get_tree_from_file.cache_clear()
-        get_functions.cache_clear()
-        clear_frontend_caches()
         print("Rebuilding...")
         try:
             start_time = perf_counter()
