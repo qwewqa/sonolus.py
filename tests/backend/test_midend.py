@@ -811,6 +811,29 @@ def test_gvn_random_never_unified():
 # ==========================================================================
 
 
+def test_dce_shared_switch_suffix_with_a_later_exit():
+    # Cases 1 and 2 both reach case 0. The default bypasses all three, so
+    # the switch still controls the log even after those paths have met.
+    entry = BasicBlock(test=_w(0))
+    first = BasicBlock()
+    second = BasicBlock()
+    last = BasicBlock(statements=[_log(1)])
+    exit_ = BasicBlock(statements=[_log(2)])
+    entry.connect_to(last, 0)
+    entry.connect_to(first, 1)
+    entry.connect_to(second, 2)
+    entry.connect_to(exit_)
+    first.connect_to(second)
+    second.connect_to(last)
+    last.connect_to(exit_)
+
+    lowered = ir.debug_run(entry, phases=["ssa", "dce", "unssa"])
+    node = cfg_to_engine_node(run_passes(lowered, MINIMAL_PASSES))
+    for selector in (0, 1, 2):
+        assert _run_seeded(node, selector).log == [1, 2]
+    assert _run_seeded(node, 3).log == [2]
+
+
 def test_dce_unused_pure_chain_deleted():
     def build():
         b0 = BasicBlock(
