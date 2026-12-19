@@ -4700,9 +4700,8 @@ cdef tuple _licm_plan_loop(Func f, Dominators D, LoopForest F, int32_t L, dict p
     cdef int32_t header = F.header[L]
     cdef int32_t entry = f.entry_block
     cdef int32_t e, u, vid, b, a, location
-    cdef int32_t w, bit, base, istart, icount
-    cdef int64_t body_off
-    cdef uint64_t word
+    cdef int32_t istart, icount
+    cdef vector[int32_t] members
     if header == entry:
         return None
 
@@ -4714,66 +4713,47 @@ cdef tuple _licm_plan_loop(Func f, Dominators D, LoopForest F, int32_t L, dict p
             latches.append(u)
     exits = []
 
-    # invariant set: single forward pass over loop-body values (operands of a
-    # non-phi value have strictly smaller ids, so one pass suffices; phis are
-    # never invariant and break any cycle). The bitset walk visits vids ascending
-    # via the arena layout contract (ir.pxd: block instr slices partition the
-    # stream in block-id order, ids == RPO); a producer violating that would only
-    # cause missed hoists (unvisited operand -> non-invariant), never an unsound one.
+    # Members are sorted by block id, so their instruction slices visit
+    # values in ascending order. One pass suffices because non-phi operands
+    # have smaller ids and phis are never invariant.
     inv = {}
-    body_off = <int64_t>L * F.nwb
-    for w in range(F.nwb):
-        word = F.body[body_off + w]
-        if word == 0:
-            continue
-        base = w << 6
-        for bit in range(64):
-            if not ((word >> bit) & <uint64_t>1):
-                continue
-            b = base + bit
-            for e in range(f.blocks[b].edge_start, f.blocks[b].edge_start + f.blocks[b].edge_count):
-                if not F.in_loop(L, f.edges[e].dst):
-                    exits.append(b)
-                    break
-            istart = f.blocks[b].instr_start
-            icount = f.blocks[b].instr_count
-            for vid in range(istart, istart + icount):
-                inv[vid] = _licm_is_invariant(f, F, L, vid, inv)
+    F.collect_members(L, members)
+    for b in members:
+        for e in range(f.blocks[b].edge_start, f.blocks[b].edge_start + f.blocks[b].edge_count):
+            if not F.in_loop(L, f.edges[e].dst):
+                exits.append(b)
+                break
+        istart = f.blocks[b].instr_start
+        icount = f.blocks[b].instr_count
+        for vid in range(istart, istart + icount):
+            inv[vid] = _licm_is_invariant(f, F, L, vid, inv)
 
     # hoist roots: invariant, hoistable kind, latch-dominating, speculatable, cost >= 4.
     memo_cost = {}
     memo_rtc = {}
     memo_spec = {}
     roots = []
-    for w in range(F.nwb):
-        word = F.body[body_off + w]
-        if word == 0:
-            continue
-        base = w << 6
-        for bit in range(64):
-            if not ((word >> bit) & <uint64_t>1):
+    for b in members:
+        istart = f.blocks[b].instr_start
+        icount = f.blocks[b].instr_count
+        for vid in range(istart, istart + icount):
+            if not <bint>inv.get(vid, False):
                 continue
-            b = base + bit
-            istart = f.blocks[b].instr_start
-            icount = f.blocks[b].instr_count
-            for vid in range(istart, istart + icount):
-                if not <bint>inv.get(vid, False):
-                    continue
-                if not _licm_hoist_kind(f, vid):
-                    continue
-                location = _licm_block(f, placed, vid)
-                guaranteed = True
-                for u in latches:
-                    if not D.dominates(location, u):
-                        guaranteed = False
-                        break
-                if not guaranteed:
-                    continue
-                if not _licm_speculatable(f, D, F, L, vid, inv, exits, memo_spec, placed):
-                    continue
-                if _licm_eff_cost(f, vid, memo_cost, memo_rtc) < 4:
-                    continue
-                roots.append(vid)
+            if not _licm_hoist_kind(f, vid):
+                continue
+            location = _licm_block(f, placed, vid)
+            guaranteed = True
+            for u in latches:
+                if not D.dominates(location, u):
+                    guaranteed = False
+                    break
+            if not guaranteed:
+                continue
+            if not _licm_speculatable(f, D, F, L, vid, inv, exits, memo_spec, placed):
+                continue
+            if _licm_eff_cost(f, vid, memo_cost, memo_rtc) < 4:
+                continue
+            roots.append(vid)
     if not roots:
         return None
 

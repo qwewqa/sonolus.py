@@ -178,7 +178,7 @@ cdef Dominators compute_dominators(Func func)
 # latches merge). Loops nest by header containment. Used by LICM (hoist targets,
 # preheaders):
 #
-# * ``depth[b]``       number of loops containing block ``b`` (0 == not in a loop).
+# * ``loop_depth[L]``  nesting depth of loop ``L`` (1 for a top-level loop).
 # * ``innermost[b]``   deepest loop id containing ``b`` (or -1).
 # * ``header[L]``      the header block of loop ``L``.
 # * ``parent[L]``      enclosing loop id (or -1), i.e. the loop tree.
@@ -190,17 +190,15 @@ cdef Dominators compute_dominators(Func func)
 # --------------------------------------------------------------------------
 
 cdef class LoopForest:
-    cdef Func func
     cdef int32_t n_blocks
     cdef int32_t n_loops
-    cdef int32_t nwb                # 64-bit words per block-bitset
-    cdef int32_t* depth             # [nb]        loop-nesting depth of each block
-    cdef int32_t* innermost         # [nb]        innermost loop id, or -1
-    cdef int32_t* header            # [n_loops]   header block of each loop
-    cdef int32_t* parent            # [n_loops]   enclosing loop id, or -1
-    cdef int32_t* loop_depth        # [n_loops]   nesting depth of each loop (>=1)
-    cdef uint64_t* body             # [n_loops*nwb] membership bitset over block ids
+    cdef vector[int32_t] innermost
+    cdef vector[int32_t] header
+    cdef vector[int32_t] parent
+    cdef vector[int32_t] loop_depth
+    cdef BitRows body
 
+    cdef void collect_members(self, int32_t loop_id, vector[int32_t]& result) except *
     cdef bint in_loop(self, int32_t loop_id, int32_t block) noexcept nogil
     cdef bint crosses_loop(self, int32_t def_block, int32_t use_block) noexcept nogil
 
