@@ -43,8 +43,7 @@ The following transformations run to a fixpoint.
 * empty-block threading (forwarder elimination),
 * single-pred/single-succ chain merge,
 * bounded tail-duplication of <=1-statement blocks into single-uncond preds
-  (pre-SSA only; guarded by ``phi_safe`` and a per-(head,target) firing cap that
-  guarantees termination),
+  (pre-SSA only, once per head and target pair, within a per-run size limit),
 * unreachable elimination,
 * shared-empty-exit canonicalization.
 
@@ -207,10 +206,12 @@ cdef struct _Successor:
 
 
 cdef struct _CleanupBlock:
+    int64_t chain_size  # chain nodes and their original instructions
     int32_t tail
     int32_t edge_start
     int32_t edge_count
     int32_t redirect
+    int32_t copy_count  # upper bound on remaining copies from unconditional predecessors
     uint8_t alive
     uint8_t statements  # saturated at two for threading and tail duplication
     uint8_t incoming  # saturated at two for single-predecessor merges
@@ -236,6 +237,7 @@ cdef class _Cleaner:
     cdef vector[_CleanupBlock] blocks
     cdef vector[_ChainNode] chain
     cdef vector[_Successor] edges
+    cdef int64_t tail_budget
     cdef kh_i64i32_t* tailduped  # (head, target) pairs already duplicated
 
     cdef Instr* src_instrs
@@ -263,11 +265,16 @@ cdef class _Cleaner:
         self.blocks.resize(self.nb)
         self.chain.resize(self.nb)
         self.edges.resize(src.n_edges)
+        # Twice the input size lets both sides of a diamond copy even a large
+        # tail. For small graphs, leave room for four switch arms to each copy
+        # up to 64 instructions, blocks and edges so they can fold independently.
+        self.tail_budget = max(4 * 64, 2 * (<int64_t>self.nb + src.n_instrs + src.n_edges))
         for b in range(self.nb):
             block = &self.blocks[b]
             block.alive = 1
             block.redirect = b
             block.tail = b
+            block.chain_size = 1 + <int64_t>src.blocks[b].instr_count
             self.chain[b] = _ChainNode(b, -1)
             block.edge_start = src.blocks[b].edge_start
             block.edge_count = src.blocks[b].edge_count
@@ -399,6 +406,7 @@ cdef class _Cleaner:
         cdef int32_t h, c, start, e
         for h in range(self.nb):
             self.blocks[h].incoming = 0
+            self.blocks[h].copy_count = 0
             if not self.blocks[h].alive or self.blocks[h].statements:
                 continue
             c = self._single_none_succ(h)
@@ -423,6 +431,9 @@ cdef class _Cleaner:
                 self.edges[e].dst = c
                 if self.blocks[c].incoming < 2:
                     self.blocks[c].incoming += 1
+            c = self._single_none_succ(h)
+            if c >= 0:
+                self.blocks[c].copy_count += 1
         return changed
 
     cdef bint _merge_single(self) noexcept nogil:
@@ -436,6 +447,7 @@ cdef class _Cleaner:
                 continue
             self.chain[self.blocks[h].tail].next = c
             self.blocks[h].tail = self.blocks[c].tail
+            self.blocks[h].chain_size += self.blocks[c].chain_size
             self.blocks[h].statements = min(2, self.blocks[h].statements + self.blocks[c].statements)
             self.blocks[h].edge_start = self.blocks[c].edge_start
             self.blocks[h].edge_count = self.blocks[c].edge_count
@@ -460,6 +472,7 @@ cdef class _Cleaner:
             self.chain.push_back(_ChainNode(self.chain[node].block, -1))
             node = self.chain[node].next
         self.blocks[h].tail = tail
+        self.blocks[h].chain_size += self.blocks[c].chain_size
         self.blocks[h].statements = min(2, self.blocks[h].statements + self.blocks[c].statements)
         if self.edges.size() > <size_t>(INT32_MAX - count):
             with gil:
@@ -474,6 +487,7 @@ cdef class _Cleaner:
     cdef bint _taildup(self) except -1 nogil:
         cdef bint changed = False
         cdef int32_t h, c
+        cdef int64_t work
         cdef uint64_t pair_key
         cdef int put_ret
         if self.phi_safe:
@@ -484,6 +498,12 @@ cdef class _Cleaner:
             c = self._single_none_succ(h)
             if c < 0 or c == h or c == self.entry_head or self.blocks[c].statements > 1:
                 continue
+            # One statement may contain a large tree or lead to a wide switch.
+            # Estimate the cost for all remaining predecessors. The current
+            # head still contributes to the count until we change its edge.
+            work = self.blocks[c].chain_size + self.blocks[c].edge_count
+            if work > self.tail_budget // self.blocks[c].copy_count:
+                continue
             pair_key = <uint64_t>h * <uint64_t>self.nb + <uint64_t>c
             if kh_get_i64i32(self.tailduped, pair_key) != self.tailduped.n_buckets:
                 continue
@@ -491,6 +511,8 @@ cdef class _Cleaner:
             if put_ret < 0:
                 with gil:
                     raise MemoryError()
+            self.blocks[c].copy_count -= 1
+            self.tail_budget -= work
             self._copy_tail(h, c)
             changed = True
         return changed
