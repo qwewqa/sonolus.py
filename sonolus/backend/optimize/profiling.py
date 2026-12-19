@@ -77,6 +77,20 @@ def now_ns() -> int:
     return perf_counter_ns()
 
 
+def record_visit(name: str, total_ns: int, own_ns: int) -> None:
+    """Group completed visitor timings within a callback. These overlap the frontend stage."""
+    if _current is None:
+        return
+    visits = _current.setdefault("visits", {})
+    entry = visits.get(name)
+    if entry is None:
+        visits[name] = {"count": 1, "total_ns": total_ns, "own_ns": own_ns}
+    else:
+        entry["count"] += 1
+        entry["total_ns"] += total_ns
+        entry["own_ns"] += own_ns
+
+
 def record(name: str, ns: int, arena=None, *, temp_slots: int | None = None) -> None:
     """Add a `ns`-nanosecond sample to stage `name`."""
     entry = _stages.get(name)
