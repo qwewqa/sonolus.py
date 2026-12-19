@@ -435,11 +435,9 @@ class Context:
                     value = type(target_value)._accept_(value)
                     target_value._set_(value)
                 else:
-                    incoming = self.scope.bindings.get(name)
-                    if incoming is None or incoming.__class__ is not ValueBinding or incoming.value is not target_value:
-                        # Recorded rather than raised: a read later in the body is not traced yet.
-                        # Read from bindings rather than through the scope, so this does not count
-                        # as a read and does not raise on an already conflicting name.
+                    incoming = self.scope.get_binding(name)
+                    if type(incoming) is not ValueBinding or incoming.value is not target_value:
+                        # The body can still read the binding after this back edge.
                         candidates = header.loop_conflict_candidates
                         if candidates is None:
                             header.loop_conflict_candidates = [name]
@@ -469,10 +467,9 @@ class Context:
                 raise RuntimeError(f"Variable '{name}' may have conflicting definitions between loop iterations")
             entry_binding_ids = _binding_and_descendants(loop_binding)
             for exit_context in exits:
-                bindings = exit_context.scope.bindings
-                binding = bindings.get(name)
-                if binding is not None and id(binding) in entry_binding_ids:
-                    bindings[name] = ConflictBinding()
+                scope = exit_context.scope
+                if id(scope.get_binding(name)) in entry_binding_ids:
+                    scope.set_binding(name, ConflictBinding())
 
     def map_constant(self, value: Any) -> int:
         with self.project_state.lock:
@@ -528,8 +525,12 @@ class Context:
             # instead of minting an empty pass-through block + edge that the optimizer
             # would collapse anyway.
             return contexts[0]
-        target = contexts[0].copy_with_scope(Scope())
-        Scope.apply_merge(target, contexts)
+        first = contexts[0]
+        if first.scope._can_share_merge(contexts):
+            target = first.copy_with_scope(first.scope.copy())
+        else:
+            target = first.copy_with_scope(Scope())
+            Scope.apply_merge(target, contexts)
         for context in contexts:
             context.outgoing[None] = target
         return target
@@ -711,18 +712,23 @@ _EMPTY_BINDING = EmptyBinding()
 
 
 class Scope:
-    __slots__ = ("__weakref__", "bindings")
+    __slots__ = ("__weakref__", "_bindings", "_shared")
 
-    bindings: dict[str, Binding]
+    def __init__(self):
+        self._bindings: dict[str, Binding] = {}
+        self._shared = False
 
-    def __init__(self, bindings: dict[str, Binding] | None = None):
-        self.bindings = bindings or {}
+    def _writable_bindings(self) -> dict[str, Binding]:
+        if self._shared:
+            self._bindings = self._bindings.copy()
+            self._shared = False
+        return self._bindings
 
     def get_binding(self, name: str) -> Binding:
-        return self.bindings.get(name, _EMPTY_BINDING)
+        return self._bindings.get(name, _EMPTY_BINDING)
 
     def set_binding(self, name: str, binding: Binding):
-        self.bindings[name] = binding
+        self._writable_bindings()[name] = binding
 
     def get_value(self, name: str) -> Value | Any:
         binding = self.get_binding(name)
@@ -746,89 +752,65 @@ class Scope:
 
     def set_value(self, name: str, value: Any):
         if isinstance(value, Value):
-            self.bindings[name] = ValueBinding(value)
+            self.set_binding(name, ValueBinding(value))
             return
         global _validate_value  # ruff: ignore[global-statement]
         if _validate_value is None:
             from sonolus.script.internal.impl import validate_value
 
             _validate_value = validate_value
-        self.bindings[name] = ValueBinding(_validate_value(value))
+        self.set_binding(name, ValueBinding(_validate_value(value)))
 
     def delete_binding(self, name: str):
-        del self.bindings[name]
+        del self._writable_bindings()[name]
 
     def copy(self) -> Scope:
-        return Scope(self.bindings.copy())
+        # Branches and inlined calls inherit read counts through the bindings.
+        # Only the names need to be copied when either scope changes.
+        result = Scope.__new__(Scope)
+        result._bindings = self._bindings
+        result._shared = self._shared = True
+        return result
+
+    __copy__ = copy
+
+    def _can_share_merge(self, incoming: list[Context]) -> bool:
+        # apply_merge preserves identical value bindings. Conflicts still
+        # need a fresh binding even when every branch inherited the same one.
+        return (
+            self._shared
+            and all(context.scope._bindings is self._bindings for context in incoming)
+            and all(type(binding) is ValueBinding for binding in self._bindings.values())
+        )
 
     @classmethod
     def apply_merge(cls, target: Context, incoming: list[Context]):
         if not incoming:
             return
-        if len(incoming) == 2:  # noqa: PLR1702
-            first_bindings = incoming[0].scope.bindings
-            second_bindings = incoming[1].scope.bindings
-            target_bindings = target.scope.bindings
-            # Snapshot keys in first-seen order before value-protocol hooks can add or remove source bindings.
-            keys = dict(first_bindings)
-            keys.update(second_bindings)
-            for key in keys:
-                first = first_bindings.get(key, _EMPTY_BINDING)
-                second = second_bindings.get(key, _EMPTY_BINDING)
-                if second is first:
-                    if isinstance(first, ValueBinding):
-                        target_bindings[key] = first
-                    else:
-                        target_bindings[key] = ConflictBinding()
-                    continue
-                if not isinstance(first, ValueBinding) or not isinstance(second, ValueBinding):
-                    target_bindings[key] = ConflictBinding()
-                    continue
-                first_value = first.value
-                second_value = second.value
-                if first_value is second_value:
-                    # Link source bindings to merged so loop checks see reads through the new binding.
-                    # Keep links one-way so earlier source reads do not count as reads of merged.
-                    merged = ValueBinding(first_value)
-                    if not type(first_value)._is_value_type_():
-                        for binding in (first, second):
-                            if binding.merged_into is None:
-                                binding.merged_into = [merged]
-                            else:
-                                binding.merged_into.append(merged)
-                    target_bindings[key] = merged
-                    continue
-                cls._merge_values(target, incoming, target_bindings, key, [first_value, second_value])
-            return
-        bindings_by_source = [context.scope.bindings for context in incoming]
-        first_bindings = bindings_by_source[0]
-        rest_bindings = bindings_by_source[1:]
-        target_bindings = target.scope.bindings
-        # Snapshot keys in first-seen order before value-protocol hooks can add or remove source bindings.
+        # Hooks can add or remove names. Keep the original key order
+        # but read each binding at the time it is merged.
+        scopes = [context.scope for context in incoming]
         keys: dict[str, Binding] = {}
-        for bindings in bindings_by_source:
-            keys.update(bindings)
+        for scope in scopes:
+            keys.update(scope._bindings)
+        head, *rest = scopes
         for key in keys:
-            first = first_bindings.get(key, _EMPTY_BINDING)
-            for bindings in rest_bindings:
-                if bindings.get(key, _EMPTY_BINDING) is not first:
+            first = head.get_binding(key)
+            for scope in rest:
+                if scope.get_binding(key) is not first:
                     break
             else:
-                # Preserve identity with header.loop_variables so loop conflict checks see reads through this merge.
-                if isinstance(first, ValueBinding):
-                    target_bindings[key] = first
-                else:
-                    target_bindings[key] = ConflictBinding()
+                # Keep identical bindings so loop checks see reads after the merge.
+                target.scope.set_binding(key, first if isinstance(first, ValueBinding) else ConflictBinding())
                 continue
-            bindings = [source.get(key, _EMPTY_BINDING) for source in bindings_by_source]
+            bindings = [scope.get_binding(key) for scope in scopes]
             if not all(isinstance(binding, ValueBinding) for binding in bindings):
-                target_bindings[key] = ConflictBinding()
+                target.scope.set_binding(key, ConflictBinding())
                 continue
             values = [binding.value for binding in bindings]
-            if len({id(value) for value in values}) == 1:
-                # Link source bindings to merged so loop checks see reads through the new binding.
-                # Keep links one-way so earlier source reads do not count as reads of merged.
-                first_value = values[0]
+            first_value = values[0]
+            if all(value is first_value for value in values):
+                # Reads through the new binding count for each old one, but not vice versa.
                 merged = ValueBinding(first_value)
                 if not type(first_value)._is_value_type_():
                     for binding in bindings:
@@ -836,17 +818,15 @@ class Scope:
                             binding.merged_into = [merged]
                         else:
                             binding.merged_into.append(merged)
-                target_bindings[key] = merged
+                target.scope.set_binding(key, merged)
                 continue
-            cls._merge_values(target, incoming, target_bindings, key, values)
+            cls._merge_values(target, incoming, key, values)
 
     @staticmethod
-    def _merge_values(
-        target: Context, incoming: list[Context], target_bindings: dict[str, Binding], key: str, values: list[Value]
-    ):
+    def _merge_values(target: Context, incoming: list[Context], key: str, values: list[Value]):
         types = {type(value) for value in values}
         if len(types) > 1:
-            target_bindings[key] = ConflictBinding()
+            target.scope.set_binding(key, ConflictBinding())
             return
         common_type = types.pop()
         # Only the hooks need a temporary context. Restore the caller once for the whole merge.
@@ -860,7 +840,7 @@ class Scope:
         finally:
             set_ctx(previous)
         if target_value is NotImplemented:
-            target_bindings[key] = ConflictBinding()
+            target.scope.set_binding(key, ConflictBinding())
         else:
             target.scope.set_value(key, target_value)
 

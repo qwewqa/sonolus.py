@@ -2306,8 +2306,8 @@ class Visitor(ast.NodeVisitor):
         self.active_ctx = ctx()
         v = self
         while v:
-            binding = v.active_ctx.scope.bindings.get(name)
-            if binding is not None and type(binding) is not EmptyBinding:
+            binding = v.active_ctx.scope.get_binding(name)
+            if type(binding) is not EmptyBinding:
                 if type(binding) is ValueBinding:
                     binding.read_count += 1
                     result = binding.value
