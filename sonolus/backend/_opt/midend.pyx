@@ -57,7 +57,7 @@ carried over 1:1, so identity is preserved), which keeps ``verify()`` green and
 lets ``to_basic_blocks`` export it unchanged.
 """
 
-from libc.stdint cimport int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
+from libc.stdint cimport INT32_MAX, int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
 from libc.stdlib cimport calloc, free, malloc, realloc
 from libc.string cimport memcpy
 from libc.math cimport floor, isfinite, signbit
@@ -4157,87 +4157,33 @@ def _emit_from_model(Func src, list pblocks, int entry_pb):
 # does: a Divide lifted out of `for _ in range(n): ... / n` would otherwise divide
 # by n == 0 where the source never does.
 #
-# Effective cost: runtime-constant subtrees (pure ops over OPX_CONST +
-# PLACE_RUNTIME_CONST reads) cost 1, so they NEVER hoist -- hoisting one to a
-# preheader temp would defeat the runtime's own constant folding of the tree.
-# This effective-cost walk duplicates the one in lower.pyx (a cimport would create
-# a midend<->lower cycle); the two stay aligned with the runtime cost model.
+# Effective cost follows lower.pyx, saturated at the hoisting threshold.
+# Runtime-constant trees cost 1. Every other leaf costs 3, so a pure op with
+# even one non-constant operand costs at least 4. Summing the full tree cost
+# would overflow after only 30 repeated squarings of a shared SSA value.
 
-
-cdef bint _licm_is_rtc(Func f, int32_t v, dict memo) except -1:
-    # True iff the whole subtree rooted at v is runtime-constant.
-    cached = memo.get(v)
-    if cached is not None:
-        return <bint>cached
-    cdef uint16_t op = f.instrs[v].op
-    cdef int32_t astart, n, k, pid
-    cdef bint r = False
-    if op == OPX_CONST:
-        r = True
-    elif op == OPX_GET:
-        pid = f.instrs[v].aux
-        r = (f.places[pid].flags & PLACE_RUNTIME_CONST) != 0
-    elif op < OP_RUNTIME_COUNT and (f.instrs[v].flags & FLAG_PURE):
-        r = True
-        astart = f.instrs[v].arg_start
-        n = f.instrs[v].nargs
-        for k in range(n):
-            if not _licm_is_rtc(f, <int32_t>f.args[astart + k], memo):
-                r = False
-                break
-    memo[v] = r
-    return r
-
-
-cdef int32_t _licm_eff_cost(Func f, int32_t v, dict memo, dict memo_rtc) except -1:
-    # Effective cost (runtime cost model), with the runtime-constant refinement.
-    # Memoised per value id.
-    cached = memo.get(v)
-    if cached is not None:
-        return <int32_t>cached
-    if _licm_is_rtc(f, v, memo_rtc):
-        memo[v] = 1
-        return 1
-    cdef uint16_t op = f.instrs[v].op
-    cdef int32_t astart, n, k, pid, iv, c
-    if op == OPX_CONST:
-        c = 1
-    elif op == OPX_UNDEF:
-        c = 3
-    elif op == OPX_GET:
-        pid = f.instrs[v].aux
-        c = 1
-        if f.places[pid].kind == PLACE_DYNAMIC_BLOCK:
-            c += _licm_eff_cost(f, f.places[pid].block_ref, memo, memo_rtc)
-        else:
-            c += 1
-        iv = f.places[pid].index_val
-        if iv < 0:
-            c += 1
-        else:
-            c += _licm_eff_cost(f, iv, memo, memo_rtc)
-    elif op < OP_RUNTIME_COUNT and (f.instrs[v].flags & FLAG_PURE):
-        c = 1
-        astart = f.instrs[v].arg_start
-        n = f.instrs[v].nargs
-        for k in range(n):
-            c += _licm_eff_cost(f, <int32_t>f.args[astart + k], memo, memo_rtc)
-    else:
-        # phi / impure / Random -- a materialized scalar value reference.
-        c = 3
-    memo[v] = c
-    return c
-
-
-cdef bint _licm_hoist_kind(Func f, int32_t v) noexcept nogil:
-    cdef uint16_t op = f.instrs[v].op
-    cdef int32_t pid
-    if op == OPX_GET:
-        pid = f.instrs[v].aux
-        return f.places[pid].kind == PLACE_REAL_BLOCK and not (f.places[pid].flags & PLACE_WRITABLE)
-    if op < OP_RUNTIME_COUNT and (f.instrs[v].flags & FLAG_PURE):
-        return True
-    return False
+cdef void _licm_costs(Func f, vector[uint8_t]& costs) except *:
+    cdef int32_t v, pid, iv, k
+    cdef Instr* ins
+    costs.resize(f.n_instrs, 3)
+    for v in range(f.n_instrs):
+        ins = &f.instrs[v]
+        if ins.op == OPX_CONST:
+            costs[v] = 1
+        elif ins.op == OPX_GET:
+            pid = ins.aux
+            iv = f.places[pid].index_val
+            if f.places[pid].flags & PLACE_RUNTIME_CONST:
+                costs[v] = 1
+            elif ((iv >= 0 and costs[iv] != 1)
+                  or (f.places[pid].kind == PLACE_DYNAMIC_BLOCK and costs[f.places[pid].block_ref] != 1)):
+                costs[v] = 4
+        elif ins.op < OP_RUNTIME_COUNT and (ins.flags & FLAG_PURE):
+            costs[v] = 1
+            for k in range(ins.nargs):
+                if costs[f.args[ins.arg_start + k]] != 1:
+                    costs[v] = 4
+                    break
 
 
 cdef inline bint _licm_const_at(Func f, int32_t v, int32_t k, double* out) noexcept nogil:
@@ -4317,47 +4263,18 @@ cdef inline int32_t _licm_block(Func f, dict placed, int32_t v) except -1:
     return <int32_t>pos[0]
 
 
-cdef bint _licm_speculatable(
-    Func f, Dominators D, LoopForest F, int32_t L, int32_t v, dict inv, list exits, dict memo, dict placed
+cdef inline bint _licm_operand_ready(
+    Func f, LoopForest F, int32_t L, int32_t a, const vector[uint8_t]& movable,
 ) except -1:
-    # True iff v and every in-loop invariant value the hoist closure would take with
-    # it may run unconditionally in the preheader: each faulting op among them
-    # dominates every exiting block, so entering the loop reaches it. An operand
-    # defined outside the loop already ran before the preheader. A loop with no
-    # exiting block never terminates, so nothing in it is provably reached.
-    cached = memo.get(v)
-    if cached is not None:
-        return <bint>cached
-    cdef int32_t a, b, u
-    cdef bint r = True
-    if _licm_can_fault(f, v):
-        b = _licm_block(f, placed, v)
-        r = len(exits) > 0
-        for u in exits:
-            if not D.dominates(b, u):
-                r = False
-                break
-    if r:
-        for a in _licm_operands(f, v):
-            if not F.in_loop(L, f.instrs[a].block):
-                continue
-            if not <bint>inv.get(a, False):
-                continue
-            if not _licm_speculatable(f, D, F, L, a, inv, exits, memo, placed):
-                r = False
-                break
-    memo[v] = r
-    return r
-
-
-cdef bint _licm_operand_inv(Func f, LoopForest F, int32_t L, int32_t a, dict inv) except -1:
-    # An operand is loop-invariant if defined outside the loop, or invariant itself.
+    # An external operand already ran. An internal one must be safe to move with its consumer.
     if not F.in_loop(L, f.instrs[a].block):
         return True
-    return <bint>inv.get(a, False)
+    return movable[a]
 
 
-cdef bint _licm_is_invariant(Func f, LoopForest F, int32_t L, int32_t v, dict inv) except -1:
+cdef bint _licm_is_invariant(
+    Func f, LoopForest F, int32_t L, int32_t v, const vector[uint8_t]& movable,
+) except -1:
     cdef uint16_t op = f.instrs[v].op
     cdef int32_t pid, astart, n, k, iv
     if op == OPX_PHI:
@@ -4371,14 +4288,14 @@ cdef bint _licm_is_invariant(Func f, LoopForest F, int32_t L, int32_t v, dict in
         if f.places[pid].flags & PLACE_WRITABLE:
             return False
         iv = f.places[pid].index_val
-        if iv >= 0 and not _licm_operand_inv(f, F, L, iv, inv):
+        if iv >= 0 and not _licm_operand_ready(f, F, L, iv, movable):
             return False
         return True
     if op < OP_RUNTIME_COUNT and (f.instrs[v].flags & FLAG_PURE):
         astart = f.instrs[v].arg_start
         n = f.instrs[v].nargs
         for k in range(n):
-            if not _licm_operand_inv(f, F, L, <int32_t>f.args[astart + k], inv):
+            if not _licm_operand_ready(f, F, L, <int32_t>f.args[astart + k], movable):
                 return False
         return True
     return False
@@ -4406,7 +4323,10 @@ def _phi_opmap_src(Func f, int32_t vid, list incoming):
     return opmap
 
 
-cdef tuple _licm_plan_loop(Func f, Dominators D, LoopForest F, int32_t L, dict placed):
+cdef tuple _licm_plan_loop(
+    Func f, Dominators D, LoopForest F, int32_t L, dict placed,
+    const vector[uint8_t]& costs, vector[uint8_t]& movable,
+):
     cdef int32_t header = F.header[L]
     cdef int32_t entry = f.entry_block
     cdef int32_t e, u, vid, b, a, location
@@ -4415,55 +4335,53 @@ cdef tuple _licm_plan_loop(Func f, Dominators D, LoopForest F, int32_t L, dict p
     if header == entry:
         return None
 
-    # Collect latches from incoming edges and exits during the body walk.
-    latches = []
+    # A dominator must enclose the Euler intervals of every target. Keep
+    # their extrema so many latches or exits do not cost a scan per value.
+    cdef int32_t latch_start = INT32_MAX, latch_end = -1
+    cdef int32_t exit_start = INT32_MAX, exit_end = -1
     for e in range(D.pred_head[header], D.pred_head[header + 1]):
         u = D.pred_src[e]
         if D.dominates(header, u):
-            latches.append(u)
-    exits = []
+            latch_start = min(latch_start, D.tin[u])
+            latch_end = max(latch_end, D.tout[u])
 
-    # Members are sorted by block id, so their instruction slices visit
-    # values in ascending order. One pass suffices because non-phi operands
-    # have smaller ids and phis are never invariant.
-    inv = {}
+    cdef bint has_default, leaves_loop, explicit_exit = False
     F.collect_members(L, members)
     for b in members:
+        # Missing every case of a default-less switch exits the callback.
+        has_default = False
+        leaves_loop = False
         for e in range(f.blocks[b].edge_start, f.blocks[b].edge_start + f.blocks[b].edge_count):
             if not F.in_loop(L, f.edges[e].dst):
-                exits.append(b)
+                leaves_loop = True
+                explicit_exit = True
                 break
-        istart = f.blocks[b].instr_start
-        icount = f.blocks[b].instr_count
-        for vid in range(istart, istart + icount):
-            inv[vid] = _licm_is_invariant(f, F, L, vid, inv)
+            if f.edges[e].cond_kind == EDGE_COND_NONE:
+                has_default = True
+        if leaves_loop or not has_default:
+            exit_start = min(exit_start, D.tin[b])
+            exit_end = max(exit_end, D.tout[b])
 
-    # hoist roots: invariant, hoistable kind, latch-dominating, speculatable, cost >= 4.
-    memo_cost = {}
-    memo_rtc = {}
-    memo_spec = {}
+    # Non-phi operands have smaller ids. In ascending order every in-loop
+    # operand already has its answer for this loop, even in a nested batch.
+    # A cheap operand can still fault, so check it before applying the cost
+    # threshold to potential roots.
     roots = []
     for b in members:
         istart = f.blocks[b].instr_start
         icount = f.blocks[b].instr_count
         for vid in range(istart, istart + icount):
-            if not <bint>inv.get(vid, False):
-                continue
-            if not _licm_hoist_kind(f, vid):
+            movable[vid] = _licm_is_invariant(f, F, L, vid, movable)
+            if not movable[vid]:
                 continue
             location = _licm_block(f, placed, vid)
-            guaranteed = True
-            for u in latches:
-                if not D.dominates(location, u):
-                    guaranteed = False
-                    break
-            if not guaranteed:
-                continue
-            if not _licm_speculatable(f, D, F, L, vid, inv, exits, memo_spec, placed):
-                continue
-            if _licm_eff_cost(f, vid, memo_cost, memo_rtc) < 4:
-                continue
-            roots.append(vid)
+            if _licm_can_fault(f, vid):
+                # Keep the conservative rule for loops with no explicit way out.
+                if not explicit_exit or D.tin[location] > exit_start or D.tout[location] < exit_end:
+                    movable[vid] = False
+                    continue
+            if costs[vid] >= 4 and D.tin[location] <= latch_start and D.tout[location] >= latch_end:
+                roots.append(vid)
     if not roots:
         return None
 
@@ -4476,7 +4394,7 @@ cdef tuple _licm_plan_loop(Func f, Dominators D, LoopForest F, int32_t L, dict p
             continue
         if not F.in_loop(L, f.instrs[v].block):
             continue
-        if not <bint>inv.get(v, False):
+        if not movable[v]:
             continue
         H.add(v)
         for a in _licm_operands(f, v):
@@ -4498,8 +4416,10 @@ cdef tuple _licm_plan_topology(Func f, LoopForest F, int32_t L, list incoming):
         else:
             entry_edges.append(e)
     if len(entry_edges) == 1:
-        pred = f.edges[<int32_t>entry_edges[0]].src
-        if f.blocks[pred].edge_count == 1 and f.blocks[pred].phi_count == 0:
+        e = <int32_t>entry_edges[0]
+        pred = f.edges[e].src
+        # A sole value edge can miss. Its predecessor still guards the loop.
+        if f.edges[e].cond_kind == EDGE_COND_NONE and f.blocks[pred].edge_count == 1 and f.blocks[pred].phi_count == 0:
             reuse_pre = pred
     return (entry_edges, back_edges, reuse_pre)
 
@@ -4598,11 +4518,14 @@ def _licm_pass_once(Func f, int32_t max_plans=2147483647, batch_count=None):
     # operand's membership, latch or exit, and new phis are never invariant.
     # Thus only placement (dominance and instruction order) needs updating.
     cdef int32_t header, v, j
+    cdef vector[uint8_t] costs, movable
+    movable.resize(f.n_instrs)
+    _licm_costs(f, costs)
     cdef bint restart = False
     loops = []
     placed = {}  # value -> (header, 0, rank), before (original block, 1, value)
     for L in range(nl - 1, -1, -1):
-        plan = _licm_plan_loop(f, D, F, L, placed)
+        plan = _licm_plan_loop(f, D, F, L, placed, costs, movable)
         if plan is None:
             continue
         loops.append(L)
@@ -4631,7 +4554,7 @@ def _licm_pass_once(Func f, int32_t max_plans=2147483647, batch_count=None):
 def _run_licm(Func f):
     cur = f
     any_changed = False
-    cdef int32_t cap = f.n_instrs + f.n_blocks + 16
+    cdef int32_t cap = <int32_t>min(<int64_t>f.n_instrs + f.n_blocks + 16, INT32_MAX)
     cdef int32_t iters = 0
     while iters < cap:
         batch_count = [0]
