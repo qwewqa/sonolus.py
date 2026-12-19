@@ -299,7 +299,6 @@ cdef class Func:
         self.entry_block = 0
         self.is_ssa = False
         self.undef_val = -1
-        self._ssa_undef = None
         self.names = []
         self._const_intern = kh_init_i64i32()
         if self._const_intern == NULL:
@@ -1330,7 +1329,6 @@ cdef class Func:
         cdef uint16_t op
         cdef uint8_t kind
         cdef double cval
-        cdef set uw = self._ssa_undef if self._ssa_undef is not None else set()
         if ssa and self.n_blocks > 0:
             # Dominator construction indexes the entry, every edge endpoint, and
             # later every instruction's block. Validate those raw indices before
@@ -1369,9 +1367,7 @@ cdef class Func:
                     assert 0 <= a < self.n_instrs, f"instr {i}: arg {a} out of range"
                     assert a < i, f"instr {i}: uses later value {a} (def-before-use)"
                     if ssa:
-                        # cross-block operands allowed if the def dominates the use
-                        # (UNDEF-widened values are exempt: dead-path relaxation).
-                        assert self._dom(self.instrs[a].block, b) or a in uw, (
+                        assert self._dom(self.instrs[a].block, b), (
                             f"instr {i}: arg {a} def does not dominate use"
                         )
                     else:
@@ -1401,7 +1397,7 @@ cdef class Func:
                     assert a < self.n_instrs, f"instr {i}: address value {a} out of range"
                     assert a < i, f"instr {i}: uses later address value {a} (def-before-use)"
                     if ssa:
-                        assert self._dom(self.instrs[a].block, b) or a in uw, (
+                        assert self._dom(self.instrs[a].block, b), (
                             f"instr {i}: address value {a} def does not dominate use"
                         )
                     else:
@@ -1465,9 +1461,7 @@ cdef class Func:
         return True
 
     def _verify_phi(self, int32_t i):
-        # Each phi operand def dominates the corresponding predecessor's exit
-        # (UNDEF-widened operands exempt: dead-path relaxation).
-        cdef set uw = self._ssa_undef if self._ssa_undef is not None else set()
+        # Each phi operand def dominates the corresponding predecessor's exit.
         cdef int32_t b = self.instrs[i].block
         cdef int32_t astart = self.instrs[i].arg_start
         cdef int32_t nargs = self.instrs[i].nargs
@@ -1481,7 +1475,7 @@ cdef class Func:
         for k in range(nargs):
             a = <int32_t>self.args[astart + k]
             assert 0 <= a < self.n_instrs, f"instr {i}: phi operand {a} out of range"
-            assert self._dom(self.instrs[a].block, self.edges[inc[k]].src) or a in uw, (
+            assert self._dom(self.instrs[a].block, self.edges[inc[k]].src), (
                 f"instr {i}: phi operand {a} does not dominate predecessor exit"
             )
             src = self.edges[inc[k]].src

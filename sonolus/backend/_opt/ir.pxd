@@ -300,13 +300,6 @@ cdef class Func:
         # undef_val is the value-id of the shared OPX_UNDEF instr (or -1).
         bint is_ssa
         int32_t undef_val
-        # Carrier for value ids whose non-dominating uses verify() should tolerate
-        # (a dead-path relaxation). Retained as the verify() relaxation hook; UNDEF
-        # is a normal distinct phi operand (trivial-phi elimination does not widen
-        # it), so this stays empty in practice. None outside SSA form. (Python set,
-        # boundary-only.)
-        object _ssa_undef
-
         # Const-pool interning: f64 bit pattern -> const id. A vendored khash int
         # map (not a Python dict) so interning a const is a raw uint64 lookup with
         # no boxing. Owned by ``Func`` (kh_init in __cinit__, kh_destroy in

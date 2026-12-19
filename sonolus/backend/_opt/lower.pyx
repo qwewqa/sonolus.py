@@ -2951,15 +2951,10 @@ cdef Func lower_from_ssa(Func func):
 # Each side is either an ARM BLOCK (single-pred P, single-succ J, unconditional,
 # no phis, strictly pure) or a DIRECT edge P->J (triangle / both-direct).
 #
-# ARM LEGALITY (strict): an arm block may hold ONLY strictly pure runtime ops
-# (and OPX_CONSTs) -- no OPX_SET, no side effects, NO OPX_GET AT ALL (not even an
-# effectively-pure non-writable read: a speculated guarded read would fault the
-# oracle's bounds assert), no Random/RandomInteger, no OPX_PHI, no OPX_UNDEF, and
-# no UNDEF-widened value. Every non-const arm instr must be SINGLE-USE (a pure tree,
-# not a shared DAG) so it folds cleanly; a value used beyond its one select operand
-# blocks the conversion. (T/F-defined values can only be used inside the arm or as a
-# J phi operand on the arm->J edge, by dominance -- so single-use is exactly the
-# "consumed only by the select tree" rule.)
+# An arm may contain constants and strictly pure runtime ops. Even a read
+# from a read-only block can fault if speculated past a bounds check.
+# Each non-constant must have a single use so it folds into the select tree.
+# Dominance limits uses to the arm itself and the phi on its edge into J.
 #
 # ARM BUDGET: per select arm TREE, effective runtime cost <= IFCONV_ARM_BUDGET.
 # Cost walk (_arm_cost): a runtime-constant subtree or an OPX_CONST costs 1 (the
@@ -3009,13 +3004,11 @@ cdef class _IfConv:
     cdef vector[int32_t] edge_pos
     cdef vector[uint8_t] use_count
     cdef list rtc_memo       # per value -> runtime-constant tri-state (None unknown)
-    cdef object undef_set    # _ssa_undef (set) or empty set
 
     def __cinit__(self, Func src):
         self.src = src
         index_incoming_edges(src, self.counts, self.edge_pos)
         self.rtc_memo = [None] * src.n_instrs
-        self.undef_set = src._ssa_undef if src._ssa_undef is not None else set()
         self._count_uses()
 
     cdef inline void _record_use(self, int32_t v) noexcept:
@@ -3142,8 +3135,6 @@ cdef class _IfConv:
                 return False
             if self.use_count[i] > 1:
                 return False  # must be single-use (a pure tree, not a shared DAG).
-            if i in self.undef_set:
-                return False  # UNDEF-widened value cannot be must-fold.
         return True
 
     cdef tuple _side(self, int32_t e_ps, int32_t p):

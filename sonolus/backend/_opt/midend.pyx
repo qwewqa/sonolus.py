@@ -795,7 +795,6 @@ cdef class _SSABuilder:
     # loose value store (index == loose value-id)
     cdef vector[_LooseSSAValue] vals
     cdef vector[int32_t] operands
-    cdef set undef_widened  # values used out of dominance region via phi(UNDEF,v)=v
     cdef dict phi_users     # phi -> users to revisit if it collapses
     cdef kh_i64i32_t* cur_def  # packed (temp, block) -> value; never iterated
     cdef vector[uint8_t] sealed
@@ -816,7 +815,6 @@ cdef class _SSABuilder:
         self.src = src
         self.nb = src.n_blocks
         self.entry = src.entry_block
-        self.undef_widened = set()
         self.phi_users = {}
         self.cur_def = kh_init_i64i32()
         if self.cur_def == NULL:
@@ -1174,20 +1172,10 @@ cdef class _SSABuilder:
         return child
 
     cdef void _try_remove_trivial(self, int32_t phi):
-        # Braun trivial-phi removal: a phi collapses only when it has at most one
-        # distinct operand besides self-references. UNDEF is treated as a NORMAL
-        # distinct operand here -- deliberately NOT skipped. Collapsing
-        # phi(UNDEF, v) -> v is only sound when the UNDEF path is provably dead,
-        # which construction cannot prove; skipping UNDEF instead would mis-fold
-        # *live* uninitialized merges (a loop preheader, or an untaken switch arm)
-        # to v, diverging from the oracle, and -- for a loop back-edge v --
-        # produce a value-graph cycle / def-before-use arena. Keeping the phi
-        # is always sound; the provably-dead collapse lives in SCCP, which
-        # drops the UNDEF operand's incoming edge via edge executability.
-        # A header phi in the entry block reaches here with its entry-path UNDEF
-        # already in place (_drain), so it is no more collapsible than any other:
-        # every uninitialized merge keeps its phi, and ``undef_widened`` /
-        # ``_ssa_undef`` are therefore empty on every path out of build_ssa.
+        # UNDEF counts as a distinct operand. Collapsing phi(UNDEF, v)
+        # could expose a value on a path it does not dominate, or turn a
+        # loop back edge into a use before its definition. Only SCCP can
+        # discard the uninitialized path after proving it unreachable.
         cdef list worklist = [phi]
         cdef int32_t p, o, r, same, u, start, nargs, k
         cdef bint trivial
@@ -1435,14 +1423,6 @@ cdef class _SSABuilder:
             dst.blocks[b + off].edge_count = src.blocks[b].edge_count
 
         dst.undef_val = mapped_index(newidx, self.undef_val) if self.undef_val >= 0 else -1
-
-        # UNDEF-widened values (mapped to final indices) so verify() tolerates
-        # their dead-path-relaxed uses; carried for downstream passes too.
-        cdef set widened = set()
-        cdef int32_t wv
-        for wv in self.undef_widened:
-            widened.add(mapped_index(newidx, self._resolve(wv)))
-        dst._ssa_undef = widened
 
         return dst
 
@@ -2621,13 +2601,7 @@ cdef int32_t copy_ssa_value(
 
 
 cdef void remap_undef(Func dst, Func src, const vector[int32_t]& newidx) except *:
-    cdef int32_t v
     dst.undef_val = newidx[src.undef_val] if 0 <= src.undef_val < src.n_instrs else -1
-    dst._ssa_undef = set()
-    if src._ssa_undef:
-        for v in src._ssa_undef:
-            if 0 <= v < src.n_instrs and newidx[v] >= 0:
-                dst._ssa_undef.add(newidx[v])
 
 
 cdef Func _build_compacted(Func src, list order, list keep_instr, dict const_override, bytearray edges):
@@ -2785,13 +2759,11 @@ cdef int32_t _gvn_pair_args(Func f, int32_t left, int32_t right) except -1:
     return start
 
 
-def _gvn_instr(Func f, int32_t i, dict avail, list undo, dict subst, list is_bool, object widened, list changed):
+def _gvn_instr(Func f, int32_t i, dict avail, list undo, dict subst, list is_bool, list changed):
     cdef int32_t op = f.instrs[i].op
     cdef int32_t astart = f.instrs[i].arg_start
     cdef int32_t n = f.instrs[i].nargs
-    cdef int32_t pid, iv, ivr, inner, k, av, innerarg, neg_inner
-    if i in widened:
-        return
+    cdef int32_t pid, iv, ivr, inner, k, innerarg, neg_inner
     if op == OPX_UNDEF or op == OPX_SET or op == OPX_PHI:
         return
     if op == OPX_CONST:
@@ -2810,8 +2782,6 @@ def _gvn_instr(Func f, int32_t i, dict avail, list undo, dict subst, list is_boo
             iv = f.places[pid].index_val
             if iv >= 0:
                 ivr = _resolve(subst, iv)
-                if ivr in widened:
-                    return
             else:
                 ivr = -1
             key = ("g", f.places[pid].block_ref, ivr, f.places[pid].offset)
@@ -2825,13 +2795,7 @@ def _gvn_instr(Func f, int32_t i, dict avail, list undo, dict subst, list is_boo
         return
     if not (f.instrs[i].flags & FLAG_PURE):
         return
-    # resolve operands (skip GVN if any operand is a dominance-relaxed UNDEF value).
-    a = []
-    for k in range(n):
-        av = _resolve(subst, <int32_t>f.args[astart + k])
-        if av in widened:
-            return
-        a.append(av)
+    a = [_resolve(subst, <int32_t>f.args[astart + k]) for k in range(n)]
     if op == OP_If and n == 3:
         if _is_positive_zero(f, <int32_t>a[1]) and _is_c(f, <int32_t>a[2], 1.0):
             op = OP_Not
@@ -2985,23 +2949,21 @@ def _collapse_trivial_phis(Func f):
     return (f, False)
 
 
-cdef bint _complement_comparisons(Func f, object widened):
+cdef bint _complement_comparisons(Func f):
     cdef list uses = None
     cdef int32_t i, inner, op, left, right
     cdef bint changed = False
     for i in range(f.n_instrs):
-        if f.instrs[i].op != OP_Not or f.instrs[i].nargs != 1 or i in widened:
+        if f.instrs[i].op != OP_Not or f.instrs[i].nargs != 1:
             continue
         inner = <int32_t>f.args[f.instrs[i].arg_start]
         op = f.instrs[inner].op
-        if (op != OP_Equal and op != OP_NotEqual) or f.instrs[inner].nargs != 2 or inner in widened:
+        if (op != OP_Equal and op != OP_NotEqual) or f.instrs[inner].nargs != 2:
             continue
         if f.instrs[inner].block != f.instrs[i].block or not _no_effect_between(f, inner, i):
             continue
         left = <int32_t>f.args[f.instrs[inner].arg_start]
         right = <int32_t>f.args[f.instrs[inner].arg_start + 1]
-        if left in widened or right in widened:
-            continue
         if uses is None:
             uses = _value_uses(f)
         if <int32_t>uses[inner] > 1:
@@ -3019,7 +2981,6 @@ cdef bint _complement_comparisons(Func f, object widened):
 def _run_gvn_inplace(Func f):
     cdef Dominators D = compute_dominators(f)
     is_bool = _compute_bool(f)
-    widened = f._ssa_undef if f._ssa_undef is not None else set()
     subst = {}
     avail = {}
     changed = [False]
@@ -3041,7 +3002,7 @@ def _run_gvn_inplace(Func f):
         for i in range(istart, istart + icount):
             if f.instrs[i].op == OPX_PHI:
                 continue
-            _gvn_instr(f, i, avail, undo, subst, is_bool, widened, changed)
+            _gvn_instr(f, i, avail, undo, subst, is_bool, changed)
         work.append(("exit", undo))
         ch_start = D.child_head[b]
         ch_end = D.child_head[b + 1]
@@ -3051,7 +3012,7 @@ def _run_gvn_inplace(Func f):
         _apply_subst(f, subst)
     # Later CSE can add users to an earlier comparison, so decide whether to
     # replace Not after all aliases are resolved.
-    complemented = _complement_comparisons(f, widened)
+    complemented = _complement_comparisons(f)
     return (f, bool(subst) or <bint>changed[0] or complemented)
 
 
