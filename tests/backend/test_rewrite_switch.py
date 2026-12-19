@@ -261,6 +261,40 @@ def test_case_hitting_the_default_can_hide_a_later_float32_match():
     _check_dispatch(entry, 2**24, [1], [1])
 
 
+@pytest.mark.parametrize(
+    ("test", "label"),
+    [
+        (IRConst(2**24), 2**24 + 1),
+        (IRPureInstr(Op.Equal, [IRConst(2**24), IRConst(2**24 + 1)]), 1),
+        (IRPureInstr(Op.Not, [IRConst(2**-150)]), 1),
+    ],
+)
+def test_constant_test_can_match_only_in_float32(test, label):
+    entry = BasicBlock(test=test)
+    entry.connect_to(BasicBlock(statements=[_log(1)]), label)
+    entry.connect_to(BasicBlock(statements=[_log(0)]))
+    _check_dispatch(entry, 0, [0], [1])
+
+
+@pytest.mark.parametrize("with_default", [False, True])
+def test_switch_pruning_keeps_a_float32_match_from_a_phi(with_default):
+    entry = BasicBlock(test=_sel())
+    left = BasicBlock(statements=[IRSet(_sc("x"), IRConst(2**24))])
+    right = BasicBlock(statements=[IRSet(_sc("x"), IRConst(4))])
+    join = BasicBlock(statements=[_log(1), _log(2)], test=_rd("x"))
+    entry.connect_to(left, 0)
+    entry.connect_to(right)
+    left.connect_to(join)
+    right.connect_to(join)
+    join.connect_to(BasicBlock(statements=[_log(3)]), 2**24 + 1)
+    join.connect_to(BasicBlock(statements=[_log(4)]), 4)
+    if with_default:
+        join.connect_to(BasicBlock(statements=[_log(5)]))
+
+    _check_dispatch(entry, 0, [1, 2, 5] if with_default else [1, 2], [1, 2, 3])
+    _check_dispatch(entry, 1, [1, 2, 4], [1, 2, 4])
+
+
 def test_dropping_a_duplicate_case_can_enable_a_later_splice():
     def build():
         first, second, third, fourth = [
