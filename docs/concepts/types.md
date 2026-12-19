@@ -18,7 +18,11 @@ way to check for numeric or boolean values.
 The Sonolus app uses 32-bit floating-point numbers for all numeric values, so precision may be lower compared to Python
 when running within Sonolus.
 
-NaN and values outside the range of 32-bit floating-point numbers are not supported.
+Finite numbers must be within the 32-bit floating-point range. You can use `math.inf` and `-math.inf` as bounds.
+An infinite result is supported only when at least one operand is infinite, as in `math.inf / 2`. Division by
+zero and NaN inputs or results such as `0 * math.inf` are unsupported.
+
+Algebraic simplifications can change the sign of zero. Avoid relying on that sign, for example in `math.atan2`.
 
 You can import `Num` from `sonolus.script.num`:
 

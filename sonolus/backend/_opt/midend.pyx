@@ -1967,7 +1967,7 @@ cdef inline double _bits_to_d(uint64_t b) noexcept nogil:
 
 
 cdef enum:
-    _LAT_TOP = 0      # nothing known yet (UNDEF)
+    _LAT_TOP = 0      # nothing known yet
     _LAT_CONST = 1    # a single f64
     _LAT_SET = 2      # a small (<=100) set of f64 (branch-correlated)
     _LAT_BOTTOM = 3   # not-a-constant (NAC)
@@ -2093,15 +2093,17 @@ cdef class _SCCP:
     # -- lattice helpers ---------------------------------------------------
 
     cdef bint _set_lat(self, int32_t v, int32_t kind, double cval, object sfz):
+        # Executable edges are permanent. A test that has taken every edge
+        # cannot become a constant and promote two of them to defaults.
         cdef int32_t ok = <int32_t>self.lk[v]
+        if ok == _LAT_BOTTOM or kind == _LAT_TOP:
+            return False
         if ok == kind:
             if kind == _LAT_CONST:
                 if _dbits(<double>self.lc[v]) == _dbits(cval):
                     return False
-            elif kind == _LAT_SET:
-                if self.ls[v] == sfz:
-                    return False
-            else:
+                kind = _LAT_BOTTOM
+            elif self.ls[v] == sfz:
                 return False
         self.lk[v] = kind
         self.lc[v] = cval
@@ -2123,6 +2125,9 @@ cdef class _SCCP:
             if <double>self.lc[v] == 0.0 or <double>self.lc[v] == 1.0:
                 return True
         return False
+
+    cdef bint _is_zero(self, int32_t v):
+        return self.lk[v] == _LAT_CONST and self.lc[v] == 0.0
 
     cdef bint _and_zero(self, int32_t a0, int32_t a1):
         if <int32_t>self.lk[a0] == _LAT_CONST and <double>self.lc[a0] == 0.0 and self._bool_arg(a1):
@@ -2171,11 +2176,9 @@ cdef class _SCCP:
         if op == OP_Multiply and n == 2:
             a0 = <int32_t>f.args[astart]
             a1 = <int32_t>f.args[astart + 1]
-            # Fire only when the OTHER operand is not itself a known constant, so an
-            # all-constant Multiply (e.g. 0 * inf, 0 * nan) falls through to the strict
-            # fold_op path (which yields nan per IEEE) instead of being absorbed to 0.
-            if (<int32_t>self.lk[a0] == _LAT_CONST and <double>self.lc[a0] == 0.0 and <int32_t>self.lk[a1] != _LAT_CONST) or \
-               (<int32_t>self.lk[a1] == _LAT_CONST and <double>self.lc[a1] == 0.0 and <int32_t>self.lk[a0] != _LAT_CONST):
+            # A zero factor determines the product even before the other
+            # input is known. An infinite factor would give NaN.
+            if self._is_zero(a0) or self._is_zero(a1):
                 return (_LAT_CONST, 0.0, None)
         if op == OP_And and n == 2:
             if self._and_zero(<int32_t>f.args[astart], <int32_t>f.args[astart + 1]):
@@ -2238,9 +2241,10 @@ cdef class _SCCP:
         cdef int32_t b = f.instrs[p].block
         cdef int32_t astart = f.instrs[p].arg_start
         cdef list inc = <list>self.incoming[b]
-        cdef int32_t k, e, a, kk, ne
-        cdef bint saw_bottom = False
-        elems = {}
+        cdef int32_t k, e, a, kk
+        if self.lk[p] == _LAT_BOTTOM:
+            return
+        cdef set elems = set()
         for k in range(len(inc)):
             e = <int32_t>inc[k]
             if not self.executable[e]:
@@ -2249,31 +2253,19 @@ cdef class _SCCP:
             kk = <int32_t>self.lk[a]
             if kk == _LAT_TOP:
                 continue
-            if kk == _LAT_BOTTOM:
-                saw_bottom = True
-                break
             if kk == _LAT_CONST:
-                elems[_dbits(<double>self.lc[a])] = <double>self.lc[a]
-            else:
-                for bits in <object>self.ls[a]:
-                    elems[bits] = _bits_to_d(<uint64_t><object>bits)
-        if saw_bottom:
-            if self._set_lat(p, _LAT_BOTTOM, 0.0, None):
-                self._propagate(p)
-            return
-        ne = len(elems)
-        if ne == 0:
-            return
-        if ne == 1:
-            for dv in elems.values():
-                if self._set_lat(p, _LAT_CONST, <double>dv, None):
+                elems.add(_dbits(<double>self.lc[a]))
+            elif kk == _LAT_SET:
+                elems.update(self.ls[a])
+            if kk == _LAT_BOTTOM or len(elems) > 100:
+                if self._set_lat(p, _LAT_BOTTOM, 0.0, None):
                     self._propagate(p)
-                break
-        elif ne <= 100:
-            if self._set_lat(p, _LAT_SET, 0.0, frozenset(elems.keys())):
+                return
+        if len(elems) == 1:
+            if self._set_lat(p, _LAT_CONST, _bits_to_d(<uint64_t>elems.pop()), None):
                 self._propagate(p)
-        else:
-            if self._set_lat(p, _LAT_BOTTOM, 0.0, None):
+        elif elems:
+            if self._set_lat(p, _LAT_SET, 0.0, frozenset(elems)):
                 self._propagate(p)
 
     # -- edge marking ------------------------------------------------------
@@ -2393,6 +2385,9 @@ cdef class _SCCP:
                     continue
                 tv = f.blocks[b].test_val
                 kind = <int32_t>self.lk[tv] if tv >= 0 else -1
+                if tv >= 0 and kind == _LAT_TOP:
+                    self._set_lat(tv, _LAT_BOTTOM, 0.0, None)
+                    self._propagate(tv)
                 if tv < 0 or kind == _LAT_BOTTOM or kind == _LAT_TOP:
                     for e in range(es, es + ec):
                         self.flow_wl.append(e)

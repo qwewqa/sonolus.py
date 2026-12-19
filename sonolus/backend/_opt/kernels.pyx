@@ -17,18 +17,12 @@ CONTRACT (read before touching a kernel)
   (``tests/backend/test_fold_kernels.py``) assert bit-for-bit equality with the
   oracle over Hypothesis-generated operands, so drift is caught.
 
-* **NOT_CONSTANT iff the oracle would not yield a finite-domain real double.**
-  If ``Interpreter().run(...)`` would raise ``ZeroDivisionError`` /
-  ``ValueError`` / ``OverflowError`` (division-by-zero, ``Log``/``Arcsin``/...
-  domain errors, ``sinh`` overflow, ``ceil``/``round`` of inf/nan) or would
-  return a *complex* (``Power(-2, 0.5)``), ``fold_op`` returns
-  ``FOLD_NOT_CONSTANT`` rather than folding or trapping. Otherwise it reproduces
-  the oracle's double exactly, **including -0.0 and NaN payloads** (per IEEE;
-  the differential tests treat any NaN bit-pattern as equal, matching the const
-  table's NaN canonicalization). One exception to the "iff": the ``If``/``Switch*``
-  selects also return ``FOLD_NOT_CONSTANT`` when the test or an examined key is
-  not f32-roundtrip-exact (``_f32_exact``), so compile-time f64 selection matches
-  the 32-bit runtime exactly.
+* **Decline folds that would raise or produce a complex value.** Examples
+  include division by zero, out-of-domain calls to ``Log`` or ``Arcsin``,
+  ``sinh`` overflow and ``Power(-2, 0.5)``. The ``If`` and ``Switch*`` kernels also
+  decline a test or examined key that changes on a float32 round trip.
+  Otherwise match the interpreter's double, including the sign of zero.
+  The constant table and differential tests treat all NaN payloads as equal.
 
 * **Arity is fixed/exact.** Marshal-in binarizes the arithmetic left-fold ops
   (``Add``/``Subtract``/``Multiply``/``Divide``/``Power``/``Mod``/``Rem``), so
@@ -41,14 +35,9 @@ CONTRACT (read before touching a kernel)
   ``SwitchInteger`` n >= 1, ``SwitchIntegerWithDefault`` n >= 2). A wrong
   arity/parity yields ``FOLD_NOT_CONSTANT``.
 
-* **Value semantics only -- SCCP layers its policy exceptions separately.**
-  Those exceptions (``Multiply`` by a *known* 0 -> 0 with the other
-  operand unknown; ``And``-with-0 / ``Or``-with-1 short-circuits assuming
-  boolean) are *SCCP-lattice* decisions about partially-unknown operands. This
-  file only ever sees all-constant operands, so it folds ``And``/``Or``/
-  ``Multiply`` by strict value semantics (``Multiply(0, inf) = nan``,
-  ``And(2, 3) = 3``, ``Or(0, 5) = 5``). SCCP can then apply its exceptions on
-  top without contradicting the kernel.
+* **Algebraic simplifications belong in the optimizer.** For example, the
+  kernel evaluates ``Multiply(0, inf)`` to NaN. SCCP can simplify a product
+  with a zero factor to zero because NaN results are unsupported.
 
 The Python-visible `fold` wrapper (``None`` == NOT_CONSTANT) and the
 foldability-table readers exist for the tests; the compiled hot path is
