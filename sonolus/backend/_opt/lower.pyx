@@ -2525,8 +2525,6 @@ cdef class _Lower:
             dst.blocks[b].instr_start = istart
             dst.blocks[b].phi_start = 0
             dst.blocks[b].phi_count = 0
-            dst.blocks[b].rpo = b
-            dst.blocks[b].idom = -1
             for i in range(src.blocks[b].instr_start, src.blocks[b].instr_start + src.blocks[b].instr_count):
                 op = src.instrs[i].op
                 if op == OPX_PHI or op == OPX_CONST or op == OPX_UNDEF:
@@ -2571,8 +2569,6 @@ cdef class _Lower:
             dst.blocks[b].instr_start = istart
             dst.blocks[b].phi_start = 0
             dst.blocks[b].phi_count = 0
-            dst.blocks[b].rpo = b
-            dst.blocks[b].idom = -1
             self._emit_copies(e, b)
             dst.blocks[b].test_val = -1
             dst.blocks[b].instr_count = dst.n_instrs - istart
@@ -3259,8 +3255,6 @@ cdef class _IfConv:
             if k < 0:
                 continue
             block = &dst.blocks[k]
-            block.rpo = k
-            block.idom = -1
             block.edge_start = dst.n_edges
             block.test_val = -1
             conv = heads.get(b)
