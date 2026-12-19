@@ -271,6 +271,40 @@ cdef list _reachable_contexts(object entry):
     return result
 
 
+cdef list _incoming_sources(Func f):
+    # Phi operands are ordered by incoming edge id, including parallel edges.
+    cdef list incoming = [[] for _ in range(f.n_blocks)]
+    cdef int32_t e
+    for e in range(f.n_edges):
+        if not (0 <= f.edges[e].src < f.n_blocks and 0 <= f.edges[e].dst < f.n_blocks):
+            raise AssertionError(f"edge {e}: block id out of range")
+        incoming[f.edges[e].dst].append(f.edges[e].src)
+    return incoming
+
+
+cdef void _verify_phi(Func f, int32_t i, list sources, object dominates) except *:
+    cdef int32_t astart = f.instrs[i].arg_start
+    cdef int32_t nargs = f.instrs[i].nargs
+    cdef int32_t k, a, src
+    assert len(sources) == nargs, f"instr {i}: phi arity != incoming edges"
+    # Parallel edges from the same predecessor must agree on the value
+    # at its exit. Out-of-SSA picks just one of the edges.
+    vid_per_src = {}
+    for k in range(nargs):
+        a = <int32_t>f.args[astart + k]
+        assert 0 <= a < f.n_instrs, f"instr {i}: phi operand {a} out of range"
+        src = sources[k]
+        assert dominates(f.instrs[a].block, src), (
+            f"instr {i}: phi operand {a} does not dominate predecessor exit"
+        )
+        if src in vid_per_src:
+            assert vid_per_src[src] == a, (
+                f"instr {i}: parallel edges from predecessor {src} carry unequal phi operands"
+            )
+        else:
+            vid_per_src[src] = a
+
+
 cdef class Func:
     """One per-callback arena. See ir.pxd for the field contract."""
 
@@ -896,8 +930,6 @@ cdef class Func:
             self.blocks[bid].instr_start = istart
             self.blocks[bid].phi_start = 0
             self.blocks[bid].phi_count = 0
-            self.blocks[bid].rpo = bid
-            self.blocks[bid].idom = -1
             for stmt in pyb.statements:
                 self._emit_stmt(stmt, bid)
             tv = self._value_of(pyb.test, bid)
@@ -932,8 +964,6 @@ cdef class Func:
             self.blocks[bid].instr_start = istart
             self.blocks[bid].phi_start = 0
             self.blocks[bid].phi_count = 0
-            self.blocks[bid].rpo = bid
-            self.blocks[bid].idom = -1
             for stmt in context.statements:
                 self._emit_stmt(stmt, bid)
             tv = self._value_of(context.test, bid)
@@ -1154,10 +1184,7 @@ cdef class Func:
 
         py_blocks = [BasicBlock() for _ in range(nb)]
 
-        # Incoming-edge lists in the contract order (ascending edge index).
-        incoming = [[] for _ in range(nb)]
-        for i in range(self.n_edges):
-            incoming[self.edges[i].dst].append(i)
+        incoming = _incoming_sources(self)
 
         # Assign an SSAPlace to every value that needs one: every non-root,
         # non-const, non-undef instruction (phis included). Deterministic id.
@@ -1287,7 +1314,7 @@ cdef class Func:
             # of which the id comparison gets right (distinct NaN/-0.0 intern ids).
             vid_per_src = {}
             for k in range(nargs):
-                src_idx = self.edges[inc[k]].src
+                src_idx = inc[k]
                 vid = <int32_t>self.args[astart + k]
                 if src_idx in vid_per_src:
                     if vid_per_src[src_idx] != vid:
@@ -1298,76 +1325,51 @@ cdef class Func:
             result[place_of[pi]] = per_pred
         return result
 
-    def _dom(self, int32_t a, int32_t b):
-        # a dominates b (reflexive), via the idom chain populated on demand by
-        # verify(); entry's idom is entry. Debug-only.
-        if not (0 <= a < self.n_blocks and 0 <= b < self.n_blocks):
-            raise IndexError("block id out of range")
-        cdef int32_t r = b
-        cdef int32_t nr
-        while True:
-            if r == a:
-                return True
-            if r == self.entry_block:
-                return False
-            nr = self.blocks[r].idom
-            if nr < 0 or nr == r:
-                return False
-            r = nr
-
     # -- python-callable API ----------------------------------------------
 
     def verify(self):
-        """Check arena invariants; raises AssertionError on violation.
+        """Check arena invariants and raise AssertionError on violation.
 
-        Always available (used by debug_run and the tests); the release build
-        does not call it on the hot marshal path. Structural checks run for both
-        forms; the def/use ordering check is form-dependent (``is_ssa``).
+        Used by debug_run and tests. Python's -O skips these assertions.
+        Both forms check structure, with separate rules for SSA dominance
+        and non-SSA use within a block.
         """
-        cdef int32_t i, b, k, a, astart, nargs, istart, icount, estart, ecount, pid, tv, iv, inc, pi
+        cdef int32_t i, b, k, a, astart, nargs, istart, icount, estart, ecount, pid, tv, iv, pi
         cdef bint ssa = self.is_ssa
         cdef uint16_t op
         cdef uint8_t kind
         cdef double cval
-        if ssa and self.n_blocks > 0:
-            # Dominator construction indexes the entry, every edge endpoint, and
-            # later every instruction's block. Validate those raw indices before
-            # invoking it so malformed debug inputs fail with an assertion rather
-            # than indexing outside an arena in a release-built extension.
+        if not __debug__:
+            return True
+        if self.n_blocks:
             assert 0 <= self.entry_block < self.n_blocks, "entry block out of range"
-            for i in range(self.n_instrs):
-                b = self.instrs[i].block
-                assert 0 <= b < self.n_blocks, f"instr {i}: block {b} out of range"
-            for i in range(self.n_edges):
-                assert 0 <= self.edges[i].src < self.n_blocks, f"edge {i}: src out of range"
-                assert 0 <= self.edges[i].dst < self.n_blocks, f"edge {i}: dst out of range"
-        if ssa and self.n_blocks > 0 and self.blocks[self.entry_block].idom < 0:
-            # ``analysis`` cimports this module, so keep the reverse dependency a
-            # local Python import. Production passes own fresh Dominators objects;
-            # the cached BlockInfo field exists solely for these debug checks.
-            from sonolus.backend._opt.analysis import _populate_dominators_for_verify
+        if ssa:
+            # Check edge endpoints before building dominators. Keep the
+            # import local since analysis cimports this module.
+            from sonolus.backend._opt.analysis import _dominators_for_verify
 
-            _populate_dominators_for_verify(self)
+            incoming = _incoming_sources(self)
+            dominates = _dominators_for_verify(self)
         for i in range(self.n_instrs):
             b = self.instrs[i].block
             assert 0 <= b < self.n_blocks, f"instr {i}: block {b} out of range"
             astart = self.instrs[i].arg_start
             nargs = self.instrs[i].nargs
             assert nargs >= 0, f"instr {i}: negative nargs"
-            assert astart + nargs <= self.n_args, f"instr {i}: args slice out of range"
+            assert 0 <= astart <= self.n_args - nargs, f"instr {i}: args slice out of range"
             op = self.instrs[i].op
             if op == OPX_PHI:
                 assert ssa, f"instr {i}: OPX_PHI outside SSA form"
                 # Phi operands may reference later instrs (back edges); each
                 # operand's def dominates the corresponding predecessor's exit.
-                self._verify_phi(i)
+                _verify_phi(self, i, incoming[b], dominates)
             else:
                 for k in range(nargs):
                     a = <int32_t>self.args[astart + k]
                     assert 0 <= a < self.n_instrs, f"instr {i}: arg {a} out of range"
                     assert a < i, f"instr {i}: uses later value {a} (def-before-use)"
                     if ssa:
-                        assert self._dom(self.instrs[a].block, b), (
+                        assert dominates(self.instrs[a].block, b), (
                             f"instr {i}: arg {a} def does not dominate use"
                         )
                     else:
@@ -1397,7 +1399,7 @@ cdef class Func:
                     assert a < self.n_instrs, f"instr {i}: address value {a} out of range"
                     assert a < i, f"instr {i}: uses later address value {a} (def-before-use)"
                     if ssa:
-                        assert self._dom(self.instrs[a].block, b), (
+                        assert dominates(self.instrs[a].block, b), (
                             f"instr {i}: address value {a} def does not dominate use"
                         )
                     else:
@@ -1405,14 +1407,19 @@ cdef class Func:
         for b in range(self.n_blocks):
             istart = self.blocks[b].instr_start
             icount = self.blocks[b].instr_count
-            assert istart + icount <= self.n_instrs, f"block {b}: instr slice out of range"
+            assert icount >= 0 and 0 <= istart <= self.n_instrs - icount, f"block {b}: instr slice out of range"
             for i in range(istart, istart + icount):
                 assert self.instrs[i].block == b, f"block {b}: instr {i} claims another block"
             tv = self.blocks[b].test_val
             assert tv == -1 or (0 <= tv < self.n_instrs), f"block {b}: bad test value"
+            if tv >= 0:
+                if ssa:
+                    assert dominates(self.instrs[tv].block, b), f"block {b}: test does not dominate use"
+                else:
+                    assert self.instrs[tv].block == b, f"block {b}: test from another block"
             estart = self.blocks[b].edge_start
             ecount = self.blocks[b].edge_count
-            assert estart + ecount <= self.n_edges, f"block {b}: edge slice out of range"
+            assert ecount >= 0 and 0 <= estart <= self.n_edges - ecount, f"block {b}: edge slice out of range"
             # Edge-shape contract (ir.pxd): the terminator is emitted from a
             # {cond: dst} dict (emit.pyx) keyed the SAME way here -- int(cond) for a
             # cond_is_int case, else the float cond, with None for the default edge.
@@ -1443,13 +1450,9 @@ cdef class Func:
             assert self.blocks[b].phi_count >= 0
             if self.blocks[b].phi_count > 0:
                 assert ssa, f"block {b}: phis outside SSA form"
-                inc = 0
-                for i in range(self.n_edges):
-                    if self.edges[i].dst == b:
-                        inc += 1
+                assert istart <= pi <= istart + icount - self.blocks[b].phi_count, f"block {b}: invalid phi slice"
                 for i in range(pi, pi + self.blocks[b].phi_count):
                     assert self.instrs[i].op == OPX_PHI, f"block {b}: phi slice not all OPX_PHI"
-                    assert self.instrs[i].nargs == inc, f"block {b}: phi arity mismatch"
         for pid in range(self.n_places):
             kind = self.places[pid].kind
             if kind == PLACE_TEMP_SCALAR or kind == PLACE_TEMP_ARRAY or kind == PLACE_TEMP_SIZE0:
@@ -1459,32 +1462,6 @@ cdef class Func:
             iv = self.places[pid].index_val
             assert iv == -1 or (0 <= iv < self.n_instrs), f"place {pid}: bad index value"
         return True
-
-    def _verify_phi(self, int32_t i):
-        # Each phi operand def dominates the corresponding predecessor's exit.
-        cdef int32_t b = self.instrs[i].block
-        cdef int32_t astart = self.instrs[i].arg_start
-        cdef int32_t nargs = self.instrs[i].nargs
-        cdef int32_t k, a, ei, src
-        # incoming edges of b in ascending edge-index order (the contract).
-        inc = [ei for ei in range(self.n_edges) if self.edges[ei].dst == b]
-        assert len(inc) == nargs, f"instr {i}: phi arity != incoming edges"
-        # Parallel edges from one predecessor must carry equal operand value ids
-        # (the value at a pred's exit is unique); out_of_ssa picks a single edge.
-        vid_per_src = {}
-        for k in range(nargs):
-            a = <int32_t>self.args[astart + k]
-            assert 0 <= a < self.n_instrs, f"instr {i}: phi operand {a} out of range"
-            assert self._dom(self.instrs[a].block, self.edges[inc[k]].src), (
-                f"instr {i}: phi operand {a} does not dominate predecessor exit"
-            )
-            src = self.edges[inc[k]].src
-            if src in vid_per_src:
-                assert vid_per_src[src] == a, (
-                    f"instr {i}: parallel edges from predecessor {src} carry unequal phi operands"
-                )
-            else:
-                vid_per_src[src] = a
 
     def stats(self):
         """Return arena element counts (for tests / marshal_stats)."""

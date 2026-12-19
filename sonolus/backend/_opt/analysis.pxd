@@ -172,8 +172,7 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=*, bint prese
 # Block ids are already reverse-postorder (marshal / cfg_cleanup number them so),
 # so id order == RPO and the idom intersection compares ids directly. Results:
 #
-# * ``idom[b]``          immediate dominator (idom[entry] == entry); also written
-#                        back into ``func.blocks[b].idom`` (the reserved field).
+# * ``idom[b]``          immediate dominator (idom[entry] == entry).
 # * dom-tree children    CSR (``child_head`` / ``child_list``).
 # * ``tin`` / ``tout``   Half-open preorder interval of each subtree, giving an
 #                        O(1) ``dominates(a, b)`` query (a dom b iff a's interval
@@ -181,7 +180,6 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=*, bint prese
 # --------------------------------------------------------------------------
 
 cdef class Dominators:
-    cdef Func func
     cdef int32_t n_blocks
     cdef int32_t* idom          # [nb]      immediate dominator (idom[entry]==entry)
     cdef int32_t* tin           # [nb]      preorder index over the dom tree

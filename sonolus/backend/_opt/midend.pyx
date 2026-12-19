@@ -682,8 +682,6 @@ cdef class _Cleaner:
             dst.blocks[k].instr_start = dst.n_instrs
             dst.blocks[k].phi_start = 0
             dst.blocks[k].phi_count = 0
-            dst.blocks[k].rpo = k
-            dst.blocks[k].idom = -1
             # statements: all chain members, in order.
             node = h
             while node != -1:
@@ -1352,8 +1350,6 @@ cdef class _SSABuilder:
             ob = order[b]
             dst.blocks[b].instr_start = <int32_t>block_start[b]
             dst.blocks[b].instr_count = len(ob)
-            dst.blocks[b].rpo = b
-            dst.blocks[b].idom = -1
             # phis are the contiguous OPX_PHI run (after any leading OPX_UNDEF).
             nphi = 0
             phi_first = -1
@@ -1799,8 +1795,6 @@ cdef class _UnSSA:
             dst.blocks[b].instr_start = istart
             dst.blocks[b].phi_start = 0
             dst.blocks[b].phi_count = 0
-            dst.blocks[b].rpo = b
-            dst.blocks[b].idom = -1
             for i in range(src.blocks[b].instr_start, src.blocks[b].instr_start + src.blocks[b].instr_count):
                 op = src.instrs[i].op
                 if op == OPX_PHI or op == OPX_CONST or op == OPX_UNDEF:
@@ -1848,8 +1842,6 @@ cdef class _UnSSA:
             dst.blocks[b].instr_start = istart
             dst.blocks[b].phi_start = 0
             dst.blocks[b].phi_count = 0
-            dst.blocks[b].rpo = b
-            dst.blocks[b].idom = -1
             self._emit_copies(e, b)
             dst.blocks[b].test_val = -1
             dst.blocks[b].instr_count = dst.n_instrs - istart
@@ -2633,8 +2625,6 @@ cdef Func _build_compacted(Func src, list order, list keep_instr, dict const_ove
     for k in range(nb):
         b = <int32_t>order[k]
         block = &dst.blocks[k]
-        block.rpo = k
-        block.idom = -1
         block.test_val = -1
         block.edge_start = dst.n_edges
         for e in range(src.blocks[b].edge_start, src.blocks[b].edge_start + src.blocks[b].edge_count):
@@ -3576,8 +3566,6 @@ cdef Func _emit_from_model(Func src, list pblocks, list order):
     for k in range(nb):
         plan = <_PlanBlock>pblocks[<int32_t>order[k]]
         block = &dst.blocks[k]
-        block.rpo = k
-        block.idom = -1
         block.edge_start = dst.n_edges
         block.test_val = -1
         for spec in plan.edges:

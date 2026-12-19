@@ -122,14 +122,12 @@ def test_dominators_loop_chain():
 
 
 def test_dominator_queries_validate_block_ids():
-    empty = ir.Func()
-    analysis._populate_dominators_for_verify(empty)
-    for query in (empty._dom, analysis.Dominators().dominates_q):
+    for query in (analysis._dominators_for_verify(ir.Func()), analysis.Dominators().dominates_q):
         with pytest.raises(IndexError):
             query(0, 0)
 
     entry = BasicBlock()
-    for query in (ir.marshal_in(entry)._dom, analysis.dominators_debug(entry)["dominates"]):
+    for query in (analysis._dominators_for_verify(ir.marshal_in(entry)), analysis.dominators_debug(entry)["dominates"]):
         for invalid in (-1, 1):
             with pytest.raises(IndexError):
                 query(invalid, 0)

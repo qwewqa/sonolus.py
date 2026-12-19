@@ -486,7 +486,6 @@ def liveness_debug(entry, mode=None, callback=None):
 
 cdef class Dominators:
     def __cinit__(self):
-        self.func = None
         self.n_blocks = 0
         self.idom = NULL
         self.tin = NULL
@@ -544,7 +543,6 @@ cdef int32_t _dom_intersect(int32_t* idom, int32_t a, int32_t b) noexcept nogil:
 
 cdef Dominators compute_dominators(Func func):
     cdef Dominators D = Dominators()
-    D.func = func
     cdef int32_t nb = func.n_blocks
     cdef int32_t ne = func.n_edges
     D.n_blocks = nb
@@ -609,10 +607,6 @@ cdef Dominators compute_dominators(Func func):
                 D.idom[b] = new_idom
                 changed = True
 
-    # Write idom back into the reserved BlockInfo field.
-    for b in range(nb):
-        func.blocks[b].idom = D.idom[b]
-
     # Dom-tree child CSR (each non-entry block is a child of its idom).
     for b in range(nb):
         if b != entry:
@@ -651,9 +645,8 @@ cdef Dominators compute_dominators(Func func):
     return D
 
 
-def _populate_dominators_for_verify(Func func):
-    """Populate the ``BlockInfo.idom`` cache used only by ``Func.verify``."""
-    compute_dominators(func)
+def _dominators_for_verify(Func func not None):
+    return compute_dominators(func).dominates_q
 
 
 def dominators_debug(entry, mode=None, callback=None):
