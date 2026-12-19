@@ -28,16 +28,15 @@ implementation.
 
 ## The runtime computes in 32-bit floats
 
-Every value in a Sonolus engine is an f32. The oracle, the fold kernels, and the whole Python side are f64.
-
-**The oracle cannot catch an f32-specific miscompile.** A transformation that is exact in f64 and lossy in f32
-passes the entire test suite. This is an accepted, structural limitation, and the reason the guards below exist as
-explicit range checks rather than as tests.
+The runtime uses f32. The default interpreter and fold kernels use f64, so they can agree on the wrong branch.
+`Float32Interpreter` in `tests/backend/_float32.py` rounds scalar results and memory accesses for tests such as
+`test_rewrite_switch.py`. It does not round every intermediate within an op. Check those steps explicitly and
+keep the range checks in the optimizer.
 
 Guards currently in place:
 
-- `kernels.pyx`'s `_f32_exact(v)`: `If` and the four `Switch*` selects fold only when the test and each examined
-  key survives an f32 roundtrip, so compile-time f64 selection agrees exactly with 32-bit dispatch. NaN folds
+- `kernels.pxd`'s `_f32_exact(v)`: `If` and the four `Switch*` selects fold only when the test and each examined
+  key survive an f32 roundtrip, so compile-time f64 selection agrees exactly with 32-bit dispatch. NaN folds
   through, because truthiness and `==` key-miss agree in both widths.
 - `lower.pyx`'s `_CASE_MAG_LIMIT` (2^24) and `_CASE_SPAN_LIMIT` (2^24): switch case normalization must keep both
   each case magnitude and the `test - offset` span inside the f32 exact-integer range `[-2^24, 2^24]`. Beyond it an

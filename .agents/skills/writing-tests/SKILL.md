@@ -68,10 +68,10 @@ pytest's assertion rewriting does not reshape the AST the visitor is meant to se
 
 ## Goldens
 
-`tests/regressions/test_project.py` compiles every callback of every `pydori` archetype in every mode, at the fast
-and standard levels, in dev and non-dev, and compares the CFG text and the emitted node tree against files in
-`tests/regressions/data/` through `compare_with_reference`. That is around 1500 files. The full build smoke test
-also covers minimal, which has no per-callback goldens.
+`tests/regressions/test_project.py` compiles the global callbacks and base archetype callbacks of `pydori` in
+each mode at the fast and standard levels, with runtime checks set to `NONE` and `NOTIFY_AND_TERMINATE`. It
+compares the CFG text and emitted node trees with the files in `tests/regressions/data/`. A separate test checks
+that derived archetypes emit the same nodes as their base. The full build smoke test also covers minimal.
 
 `compare_with_reference` asserts when the file exists and **writes it when it does not**. So the regeneration
 recipe is:
