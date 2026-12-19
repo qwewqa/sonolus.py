@@ -3849,299 +3849,153 @@ def _run_dce(Func f):
 
 
 # ---- general model-driven SSA arena rebuilder ----------------------------
-# A "model" is a list of plan-blocks (``pblocks``; arbitrary order, entry given).
-# Each plan-block is a dict:
-#   "items": value items in schedule order (phis first):
-#       ("i",  old_vid, opmap|None)   copy src instr old_vid. If it is an OPX_PHI,
-#                                     ``opmap`` {edge_key: vref} gives per-edge
-#                                     operands; otherwise opmap is None (operands
-#                                     copied from src and remapped).
-#       ("np", token, temp_id, opmap) a brand-new phi ({edge_key: vref}).
-#   "test":  vref | None
-#   "edges": list of [dst_pb, cond_kind, cond, cond_is_int, edge_key]
-# vref = ("o", old_vid) | ("n", token). ``edge_key`` is any hashable, matched
-# between an incoming edge spec and a phi's opmap. Produces a fresh SSA ``Func``.
+# A plan block holds the original value ids in schedule order, a test id (-1
+# for none), and edges [target, kind, condition, is_int, source_edge].
+# Switch splicing and LICM redirects retain the source edge's phi operand.
+# Only a preheader joining multiple entries needs new phis. Each such item
+# ("pre_phi", original_phi) reads the original entry operands, and edge -1
+# passes the corresponding new value to the original header phi.
 
-cdef inline int32_t _model_dense_get(list mapping, int32_t old) except -1:
-    cdef int32_t new
-    if old < 0 or old >= len(mapping):
-        raise KeyError(old)
-    new = <int32_t>mapping[old]
-    if new < 0:
-        raise KeyError(old)
-    return new
-
-
-cdef inline int32_t _model_dense_index(list mapping, int32_t index) except -1:
-    if index < 0 or index >= len(mapping):
-        raise KeyError(index)
-    return index
-
-
-cdef inline void _model_dense_set(list mapping, int32_t old, int32_t new) except *:
-    mapping[_model_dense_index(mapping, old)] = new
-
-
-cdef int32_t _resolve_vref(object ref, list oldmap, dict tokenmap) except -1:
-    if <str>ref[0] == "o":
-        return _model_dense_get(oldmap, <int32_t>ref[1])
-    return <int32_t>tokenmap[ref[1]]
-
-
-cdef int32_t _remap_place_model(
-    Func dst, Func src, int32_t old_pid, list oldmap, dict place_map
-) except -1:
-    cdef int32_t kind = src.places[old_pid].kind
-    cdef int32_t flags = src.places[old_pid].flags
-    cdef int32_t br = src.places[old_pid].block_ref
-    cdef int32_t iv = src.places[old_pid].index_val
-    cdef int32_t off = src.places[old_pid].offset
-    cdef bint baked
-    if iv >= 0:
-        baked = _bake_const_index(src, &off, &iv)
-        if baked and kind == PLACE_REAL_BLOCK:
-            flags = src._baked_index_flags(br, flags)
-    if kind == PLACE_DYNAMIC_BLOCK:
-        br = _model_dense_get(oldmap, br)
-    if iv >= 0:
-        iv = _model_dense_get(oldmap, iv)
-    key = (kind, flags, br, iv, off)
-    cached = place_map.get(key)
-    if cached is not None:
-        return <int32_t>cached
-    cdef int32_t pid = dst._add_place(<uint8_t>kind, <uint8_t>flags, br, iv, off)
-    place_map[key] = pid
-    return pid
-
-
-def _emit_from_model(Func src, list pblocks, int entry_pb):
+cdef Func _emit_from_model(Func src, list pblocks, int32_t entry_pb):
     cdef Func dst = Func()
+    if len(pblocks) > INT32_MAX:
+        raise MemoryError()
     cdef int32_t npb = len(pblocks)
-    cdef int32_t i, k, pb, kk, nn, astart, ov, op, pid, val_new, ni, arg_cursor
-    cdef int32_t total_instrs, total_args, nb_new, ninc
+    cdef int32_t node, idx, ch, k, b, target, old, ni, arg, ninc, j, e, operand
+    cdef int64_t total_edges = 0, total_args = 0, total_instrs = 0
+    cdef vector[int32_t] newblk = vector[int32_t](npb, -1)
+    cdef vector[int32_t] newidx = vector[int32_t](src.n_instrs, -1)
+    cdef vector[int32_t] counts, positions
+    cdef vector[vector[int32_t]] incoming
+    cdef dict pre_phi = {}
+    cdef dict places = {}
+    cdef dict overrides = {}
+    cdef dict plan
+    cdef BlockInfo* block
+    cdef Instr* ins
+    cdef bint clone
+    cdef list outgoing
 
-    # --- reachability + RPO from entry over model edges ---
-    visited = [False] * npb
+    # Reachability and RPO over the planned edges.
+    visited = bytearray(npb)
     post = []
-    _model_dense_index(visited, entry_pb)
+    if entry_pb < 0 or entry_pb >= npb:
+        raise KeyError(entry_pb)
     stack = [(entry_pb, 0)]
-    visited[entry_pb] = True
+    visited[entry_pb] = 1
     while stack:
-        top = stack[len(stack) - 1]
-        node = <int32_t>top[0]
-        idx = <int32_t>top[1]
-        slist = <list>(<dict>pblocks[node])["edges"]
-        if idx < len(slist):
+        node, idx = stack[len(stack) - 1]
+        outgoing = <list>(<dict>pblocks[node])["edges"]
+        if idx < len(outgoing):
             stack[len(stack) - 1] = (node, idx + 1)
-            ch = <int32_t>(<list>slist[idx])[0]
-            _model_dense_index(visited, ch)
-            if not <bint>visited[ch]:
-                visited[ch] = True
+            ch = <int32_t>(<list>outgoing[idx])[0]
+            if ch < 0 or ch >= npb:
+                raise KeyError(ch)
+            if not visited[ch]:
+                visited[ch] = 1
                 stack.append((ch, 0))
         else:
             post.append(node)
             stack.pop()
-    rpo = list(reversed(post))
-    nb_new = len(rpo)
-    new_bid = [-1] * npb
-    for k in range(nb_new):
-        new_bid[<int32_t>rpo[k]] = k
+    cdef list order = list(reversed(post))
+    cdef int32_t nb = len(order)
+    for k in range(nb):
+        b = <int32_t>order[k]
+        newblk[b] = k
+        total_edges += len(<list>(<dict>pblocks[b])["edges"])
 
     dst._copy_pools(src, True)
     dst.is_ssa = True
+    dst._allocate_graph(nb, total_edges)
+    dst.entry_block = mapped_index(newblk, entry_pb)
+    incoming.resize(nb)
+    index_incoming_edges(src, counts, positions)
+    for k in range(nb):
+        plan = <dict>pblocks[<int32_t>order[k]]
+        block = &dst.blocks[k]
+        block.rpo = k
+        block.idom = -1
+        block.edge_start = dst.n_edges
+        block.test_val = -1
+        for spec in <list>plan["edges"]:
+            target = mapped_index(newblk, <int32_t>spec[0])
+            e = dst.n_edges
+            dst.edges[e].src = k
+            dst.edges[e].dst = target
+            dst.edges[e].cond_kind = <uint8_t>spec[1]
+            dst.edges[e].cond = <double>spec[2]
+            dst.edges[e].cond_is_int = <uint8_t>spec[3]
+            if dst.edges[e].cond_kind == EDGE_COND_VALUE:
+                block.test_val = <int32_t>plan["test"]
+            incoming[target].push_back(<int32_t>spec[4])
+            dst.n_edges += 1
+        block.edge_count = dst.n_edges - block.edge_start
 
-    # --- edges (block-by-block in RPO) + per-dst incoming (new-edge-index order) ---
-    new_edges = []
-    incoming_new = [[] for _ in range(nb_new)]
-    block_edge_start = [0] * nb_new
-    block_edge_count = [0] * nb_new
-    for k in range(nb_new):
-        pb = <int32_t>rpo[k]
-        block_edge_start[k] = len(new_edges)
-        for espec in <list>(<dict>pblocks[pb])["edges"]:
-            dst_pb = <int32_t>espec[0]
-            nb_dst = _model_dense_get(new_bid, dst_pb)
-            nei = len(new_edges)
-            new_edges.append((k, nb_dst, <int32_t>espec[1], <double>espec[2], <int32_t>espec[3]))
-            (<list>incoming_new[nb_dst]).append((nei, espec[4]))
-        block_edge_count[k] = len(new_edges) - block_edge_start[k]
-
-    # --- assign new value ids (phis first per block already, by item order) ---
-    oldmap = [-1] * src.n_instrs
-    tokenmap = {}
-    block_items = [None] * nb_new
-    block_start = [0] * nb_new
-    ni = 0
-    for k in range(nb_new):
-        pb = <int32_t>rpo[k]
-        items = <list>(<dict>pblocks[pb])["items"]
-        block_items[k] = items
-        block_start[k] = ni
-        for it in items:
-            if <str>it[0] == "i":
-                _model_dense_set(oldmap, <int32_t>it[1], ni)
+    # Number all definitions before resolving forward references.
+    for k in range(nb):
+        plan = <dict>pblocks[<int32_t>order[k]]
+        block = &dst.blocks[k]
+        block.instr_start = <int32_t>total_instrs
+        block.phi_start = block.instr_start
+        block.phi_count = 0
+        total_instrs += len(<list>plan["items"])
+        if total_instrs > INT32_MAX:
+            raise MemoryError()
+        block.instr_count = <int32_t>total_instrs - block.instr_start
+        ni = block.instr_start
+        ninc = <int32_t>incoming[k].size()
+        for item in <list>plan["items"]:
+            clone = type(item) is tuple
+            old = <int32_t>item[1] if clone else <int32_t>item
+            if old < 0 or old >= src.n_instrs:
+                raise KeyError(old)
+            if clone:
+                pre_phi[old] = ni
             else:
-                tokenmap[it[1]] = ni
-            ni += 1
-    total_instrs = ni
-
-    # --- count operand slots ---
-    total_args = 0
-    for k in range(nb_new):
-        ninc = len(<list>incoming_new[k])
-        for it in <list>block_items[k]:
-            if <str>it[0] == "np":
+                newidx[old] = ni
+            if src.instrs[old].op == OPX_PHI:
+                if ninc > 32767:
+                    raise ValueError(f"instruction operand count {ninc} exceeds the int16 limit (32767)")
+                if block.phi_count == 0:
+                    block.phi_start = ni
+                block.phi_count += 1
                 total_args += ninc
             else:
-                ov = <int32_t>it[1]
-                op = src.instrs[ov].op
-                if op == OPX_PHI:
-                    total_args += ninc
-                elif op == OPX_CONST or op == OPX_UNDEF or op == OPX_GET:
-                    pass
-                elif op == OPX_SET:
-                    total_args += 1
-                else:
-                    total_args += src.instrs[ov].nargs
-
-    dst.instrs = <Instr*>malloc(<size_t>(total_instrs if total_instrs > 0 else 1) * sizeof(Instr))
-    dst.args = <uint32_t*>malloc(<size_t>(total_args if total_args > 0 else 1) * sizeof(uint32_t))
-    if dst.instrs == NULL or dst.args == NULL:
-        raise MemoryError()
-    dst.n_instrs = total_instrs
-    dst.cap_instrs = total_instrs
-    dst.cap_args = total_args
-
-    dst.blocks = <BlockInfo*>malloc(<size_t>(nb_new if nb_new > 0 else 1) * sizeof(BlockInfo))
-    if dst.blocks == NULL:
-        raise MemoryError()
-    dst.n_blocks = nb_new
-    dst.cap_blocks = nb_new
-    dst.entry_block = _model_dense_get(new_bid, entry_pb)
-
-    place_map = {}
-    arg_cursor = 0
-    cdef int32_t phi_first, phi_cnt
-    for k in range(nb_new):
-        pb = <int32_t>rpo[k]
-        inclist = <list>incoming_new[k]
-        ninc = len(inclist)
-        phi_first = -1
-        phi_cnt = 0
-        ni = <int32_t>block_start[k]
-        for it in <list>block_items[k]:
-            dst.instrs[ni].block = k
-            dst.instrs[ni].arg_start = arg_cursor
-            if <str>it[0] == "np":
-                opmap = <dict>it[3]
-                for pair in inclist:
-                    dst.args[arg_cursor] = <uint32_t>_resolve_vref(opmap[pair[1]], oldmap, tokenmap)
-                    arg_cursor += 1
-                dst.instrs[ni].op = OPX_PHI
-                dst.instrs[ni].flags = 0
-                dst.instrs[ni].aux = <int32_t>it[2]
-                dst.instrs[ni].nargs = <int16_t>ninc
-                if phi_first == -1:
-                    phi_first = ni
-                phi_cnt += 1
-            else:
-                ov = <int32_t>it[1]
-                op = src.instrs[ov].op
-                if op == OPX_PHI:
-                    opmap = <dict>it[2]
-                    for pair in inclist:
-                        dst.args[arg_cursor] = <uint32_t>_resolve_vref(opmap[pair[1]], oldmap, tokenmap)
-                        arg_cursor += 1
-                    dst.instrs[ni].op = OPX_PHI
-                    dst.instrs[ni].flags = src.instrs[ov].flags
-                    dst.instrs[ni].aux = src.instrs[ov].aux
-                    dst.instrs[ni].nargs = <int16_t>ninc
-                    if phi_first == -1:
-                        phi_first = ni
-                    phi_cnt += 1
-                elif op == OPX_CONST:
-                    dst.instrs[ni].op = OPX_CONST
-                    dst.instrs[ni].flags = src.instrs[ov].flags
-                    dst.instrs[ni].aux = src.instrs[ov].aux
-                    dst.instrs[ni].nargs = 0
-                elif op == OPX_UNDEF:
-                    dst.instrs[ni].op = OPX_UNDEF
-                    dst.instrs[ni].flags = src.instrs[ov].flags
-                    dst.instrs[ni].aux = -1
-                    dst.instrs[ni].nargs = 0
-                elif op == OPX_GET:
-                    pid = _remap_place_model(dst, src, src.instrs[ov].aux, oldmap, place_map)
-                    dst.instrs[ni].op = OPX_GET
-                    dst.instrs[ni].flags = src.instrs[ov].flags
-                    dst.instrs[ni].aux = pid
-                    dst.instrs[ni].nargs = 0
-                elif op == OPX_SET:
-                    val_new = _model_dense_get(oldmap, <int32_t>src.args[src.instrs[ov].arg_start])
-                    pid = _remap_place_model(dst, src, src.instrs[ov].aux, oldmap, place_map)
-                    dst.args[arg_cursor] = <uint32_t>val_new
-                    arg_cursor += 1
-                    dst.instrs[ni].op = OPX_SET
-                    dst.instrs[ni].flags = src.instrs[ov].flags
-                    dst.instrs[ni].aux = pid
-                    dst.instrs[ni].nargs = 1
-                else:
-                    astart = src.instrs[ov].arg_start
-                    nn = src.instrs[ov].nargs
-                    for kk in range(nn):
-                        dst.args[arg_cursor] = <uint32_t>_model_dense_get(
-                            oldmap, <int32_t>src.args[astart + kk]
-                        )
-                        arg_cursor += 1
-                    dst.instrs[ni].op = <uint16_t>op
-                    dst.instrs[ni].flags = src.instrs[ov].flags
-                    dst.instrs[ni].aux = src.instrs[ov].aux
-                    dst.instrs[ni].nargs = <int16_t>nn
+                total_args += src.instrs[old].nargs
             ni += 1
-        dst.blocks[k].instr_start = <int32_t>block_start[k]
-        dst.blocks[k].instr_count = len(<list>block_items[k])
-        dst.blocks[k].phi_start = phi_first if phi_cnt > 0 else <int32_t>block_start[k]
-        dst.blocks[k].phi_count = phi_cnt
-        dst.blocks[k].rpo = k
-        dst.blocks[k].idom = -1
-        dst.blocks[k].edge_start = <int32_t>block_edge_start[k]
-        dst.blocks[k].edge_count = <int32_t>block_edge_count[k]
-        tref = (<dict>pblocks[pb])["test"]
-        has_value_edge = False
-        for espec in <list>(<dict>pblocks[pb])["edges"]:
-            if <int32_t>espec[1] == EDGE_COND_VALUE:
-                has_value_edge = True
-                break
-        if tref is not None and has_value_edge:
-            dst.blocks[k].test_val = _resolve_vref(tref, oldmap, tokenmap)
-        else:
-            dst.blocks[k].test_val = -1
-    dst.n_args = arg_cursor
 
-    cdef int32_t nen = len(new_edges)
-    dst.edges = <Edge*>malloc(<size_t>(nen if nen > 0 else 1) * sizeof(Edge))
-    if dst.edges == NULL:
-        raise MemoryError()
-    for i in range(nen):
-        ne_t = new_edges[i]
-        dst.edges[i].src = <int32_t>ne_t[0]
-        dst.edges[i].dst = <int32_t>ne_t[1]
-        dst.edges[i].cond_kind = <uint8_t>ne_t[2]
-        dst.edges[i].cond = <double>ne_t[3]
-        dst.edges[i].cond_is_int = <uint8_t>ne_t[4]
-    dst.n_edges = nen
-    dst.cap_edges = nen
-
-    if src.undef_val >= 0 and src.undef_val < len(oldmap) and <int32_t>oldmap[src.undef_val] >= 0:
-        dst.undef_val = <int32_t>oldmap[src.undef_val]
-    else:
-        dst.undef_val = -1
-    widened = set()
-    if src._ssa_undef:
-        for wv in src._ssa_undef:
-            if 0 <= wv < len(oldmap) and <int32_t>oldmap[wv] >= 0:
-                widened.add(<int32_t>oldmap[wv])
-    dst._ssa_undef = widened
-
+    dst._allocate_values(total_instrs, total_args)
+    arg = 0
+    for k in range(nb):
+        plan = <dict>pblocks[<int32_t>order[k]]
+        block = &dst.blocks[k]
+        if block.test_val >= 0:
+            block.test_val = mapped_index(newidx, block.test_val)
+        ni = block.instr_start
+        for item in <list>plan["items"]:
+            clone = type(item) is tuple
+            old = <int32_t>item[1] if clone else <int32_t>item
+            if src.instrs[old].op == OPX_PHI:
+                ins = &dst.instrs[ni]
+                ins[0] = src.instrs[old]
+                if clone:
+                    ins.flags = 0
+                ins.block = k
+                ins.arg_start = arg
+                ins.nargs = <int16_t>incoming[k].size()
+                for j in range(ins.nargs):
+                    e = incoming[k][j]
+                    if e == -1:
+                        operand = <int32_t>pre_phi[old]
+                    else:
+                        operand = mapped_index(newidx, phi_operand(src, old, e, positions))
+                    dst.args[arg] = <uint32_t>operand
+                    arg += 1
+            else:
+                arg = _copy_ssa_value(dst, src, ni, old, k, arg, newidx, places, overrides)
+            ni += 1
+    dst.n_args = arg
+    _remap_undef(dst, src, newidx)
     return dst
 
 
@@ -4301,28 +4155,6 @@ cdef bint _licm_is_invariant(
     return False
 
 
-cdef list _incoming_by_block(Func f):
-    # incoming[b] = ascending-global-edge-index list of edges with dst == b (the
-    # phi operand <-> incoming-edge contract order).
-    cdef list incoming = [[] for _ in range(f.n_blocks)]
-    cdef int32_t e
-    for e in range(f.n_edges):
-        (<list>incoming[f.edges[e].dst]).append(e)
-    return incoming
-
-
-def _phi_opmap_src(Func f, int32_t vid, list incoming):
-    # {src_edge_index: ("o", operand_vid)} for a phi, by incoming-edge order.
-    cdef int32_t astart = f.instrs[vid].arg_start
-    cdef int32_t nargs = f.instrs[vid].nargs
-    cdef int32_t k
-    cdef list inc = <list>incoming[f.instrs[vid].block]
-    opmap = {}
-    for k in range(nargs):
-        opmap[<int32_t>inc[k]] = ("o", <int32_t>f.args[astart + k])
-    return opmap
-
-
 cdef tuple _licm_plan_loop(
     Func f, Dominators D, LoopForest F, int32_t L, dict placed,
     const vector[uint8_t]& costs, vector[uint8_t]& movable,
@@ -4405,102 +4237,67 @@ cdef tuple _licm_plan_loop(
     return (L, header, H)
 
 
-cdef tuple _licm_plan_topology(Func f, LoopForest F, int32_t L, list incoming):
-    cdef int32_t header = F.header[L]
-    cdef int32_t e, pred, reuse_pre = -1
-    entry_edges = []
-    back_edges = []
-    for e in <list>incoming[header]:
-        if F.in_loop(L, f.edges[e].src):
-            back_edges.append(e)
-        else:
-            entry_edges.append(e)
-    if len(entry_edges) == 1:
-        e = <int32_t>entry_edges[0]
-        pred = f.edges[e].src
-        # A sole value edge can miss. Its predecessor still guards the loop.
-        if f.edges[e].cond_kind == EDGE_COND_NONE and f.blocks[pred].edge_count == 1 and f.blocks[pred].phi_count == 0:
-            reuse_pre = pred
-    return (entry_edges, back_edges, reuse_pre)
-
-
 cdef Func _licm_apply_batch(Func f, LoopForest F, list loops, dict placed):
     cdef int32_t nb = f.n_blocks
     cdef int32_t b, vid, istart, icount, es, ec, e, header, L
-    cdef list incoming = _incoming_by_block(f)
+    cdef int32_t pred, index, source_edge, pre_pb
+    cdef list incoming = [None] * nb
+    for L in loops:
+        incoming[F.header[L]] = []
     hoists = {}
     for vid in sorted(placed, key=placed.__getitem__):
-        hoists.setdefault(placed[vid][0], []).append(("i", vid, None))
+        hoists.setdefault(placed[vid][0], []).append(vid)
 
     pblocks = []
     for b in range(nb):
-        items = []
         istart = f.blocks[b].instr_start
         icount = f.blocks[b].instr_count
-        for vid in range(istart, istart + icount):
-            if vid in placed:
-                continue
-            if f.instrs[vid].op == OPX_PHI:
-                items.append(("i", vid, _phi_opmap_src(f, vid, incoming)))
-            else:
-                items.append(("i", vid, None))
-        test = ("o", f.blocks[b].test_val) if f.blocks[b].test_val >= 0 else None
+        items = [vid for vid in range(istart, istart + icount) if vid not in placed]
+        test = f.blocks[b].test_val
         edges = []
         es = f.blocks[b].edge_start
         ec = f.blocks[b].edge_count
         for e in range(es, es + ec):
             edges.append([f.edges[e].dst, f.edges[e].cond_kind, f.edges[e].cond, f.edges[e].cond_is_int, e])
+            if incoming[f.edges[e].dst] is not None:
+                (<list>incoming[f.edges[e].dst]).append(e)
         pblocks.append({"items": items, "test": test, "edges": edges})
 
     # Each split redirects only original entry edges of its own header.
     # Keep the preheader and its phis even if an ancestor took every value.
     for L in loops:
         header = F.header[L]
-        topology = _licm_plan_topology(f, F, L, incoming)
-        entry_edges = <list>topology[0]
-        back_edges = <list>topology[1]
-        reuse_pre = <int32_t>topology[2]
+        entry_edges = [e for e in <list>incoming[header] if not F.in_loop(L, f.edges[e].src)]
         if not entry_edges:
             raise AssertionError("non-entry loop header has no entry edge")
         hoist_items = hoists.get(header, [])
-        if reuse_pre >= 0:
-            (<dict>pblocks[reuse_pre])["items"].extend(hoist_items)
-            continue
+        source_edge = -1
+        if len(entry_edges) == 1:
+            source_edge = <int32_t>entry_edges[0]
+            pred = f.edges[source_edge].src
+            # A sole value edge can miss. Its predecessor still guards the loop.
+            if (f.edges[source_edge].cond_kind == EDGE_COND_NONE and f.blocks[pred].edge_count == 1
+                    and f.blocks[pred].phi_count == 0):
+                (<dict>pblocks[pred])["items"].extend(hoist_items)
+                continue
 
+        if len(pblocks) >= INT32_MAX:
+            raise MemoryError()
         pre_pb = len(pblocks)
-        p_key = ("licm_pre", header)
         pre_phis = []
-        tok_ctr = 0
-        header_pb = <dict>pblocks[header]
-        new_header_items = []
-        for it in <list>header_pb["items"]:
-            if <str>it[0] == "i" and f.instrs[<int32_t>it[1]].op == OPX_PHI:
-                old_opmap = <dict>it[2]
-                if len(entry_edges) == 1:
-                    pre_operand = old_opmap[entry_edges[0]]
-                else:
-                    tok = ("licm_np", header, tok_ctr)
-                    tok_ctr += 1
-                    np_opmap = {edge: old_opmap[edge] for edge in entry_edges}
-                    pre_phis.append(("np", tok, f.instrs[<int32_t>it[1]].aux, np_opmap))
-                    pre_operand = ("n", tok)
-                new_opmap = {p_key: pre_operand}
-                for e in back_edges:
-                    new_opmap[e] = old_opmap[e]
-                new_header_items.append(("i", <int32_t>it[1], new_opmap))
-            else:
-                new_header_items.append(it)
-        header_pb["items"] = new_header_items
+        if source_edge == -1:
+            # Merge the external operands of each header phi in the preheader.
+            istart = f.blocks[header].phi_start
+            for vid in range(istart, istart + f.blocks[header].phi_count):
+                pre_phis.append(("pre_phi", vid))
         for e in entry_edges:
-            src_b = f.edges[e].src
-            for espec in <list>(<dict>pblocks[src_b])["edges"]:
-                if espec[4] == e:
-                    espec[0] = pre_pb
-                    break
+            pred = f.edges[e].src
+            index = e - f.blocks[pred].edge_start
+            (<list>(<dict>pblocks[pred])["edges"])[index][0] = pre_pb
         pblocks.append({
-            "items": list(pre_phis) + hoist_items,
-            "test": None,
-            "edges": [[header, EDGE_COND_NONE, 0.0, 0, p_key]],
+            "items": pre_phis + hoist_items,
+            "test": -1,
+            "edges": [[header, EDGE_COND_NONE, 0.0, 0, source_edge]],
         })
     return _emit_from_model(f, pblocks, f.entry_block)
 
@@ -4840,18 +4637,11 @@ def _run_rewrite_switch(Func f):
     reach = set(_rsw_rpo(out, entry, nb))
     pblocks = []
     cdef int32_t vid, istart, icount
-    cdef list incoming = _incoming_by_block(f)
     for b in range(nb):
-        items = []
         istart = f.blocks[b].instr_start
         icount = f.blocks[b].instr_count
-        for vid in range(istart, istart + icount):
-            if f.instrs[vid].op == OPX_PHI:
-                items.append(("i", vid, _phi_opmap_src(f, vid, incoming)))
-            else:
-                items.append(("i", vid, None))
-        tv2 = <int32_t>test_val[b]
-        test = ("o", tv2) if tv2 >= 0 else None
+        items = list(range(istart, istart + icount))
+        test = <int32_t>test_val[b]
         edges = []
         for ed in <list>out[b]:
             edges.append([
@@ -4869,7 +4659,7 @@ def _run_rewrite_switch(Func f):
             if f.instrs[vid].op == OPX_CONST and vid in ext:
                 relocate.append(vid)
     if relocate:
-        (<dict>pblocks[entry])["items"].extend([("i", v, None) for v in relocate])
+        (<dict>pblocks[entry])["items"].extend(relocate)
     newf = _emit_from_model(f, pblocks, entry)
     return (newf, True)
 
