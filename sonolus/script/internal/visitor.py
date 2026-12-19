@@ -1802,9 +1802,9 @@ class Visitor(ast.NodeVisitor):
     def visit_BoolOp(self, node) -> Value:
         match node.op:
             case ast.And():
-                handler = self.handle_and
+                is_and = True
             case ast.Or():
-                handler = self.handle_or
+                is_and = False
             case _:
                 raise NotImplementedError(f"Unsupported bool operator {op_to_symbol[type(node.op)]}")
 
@@ -1812,11 +1812,45 @@ class Visitor(ast.NodeVisitor):
             raise ValueError("Bool operator requires at least one operand")
         if len(node.values) == 1:
             return self.visit(node.values[0])
-        initial, *rest = node.values
-        initial_value = self.visit(initial)
-        if not ctx().live:
-            return validate_value(None)
-        return handler(initial_value, ast.copy_location(ast.BoolOp(op=node.op, values=rest), node))
+
+        # The right side of each test is the whole remaining expression.
+        # Keep its join pending so assignments see the same scopes and
+        # merge in the same order as nested short-circuit branches.
+        pending = []
+        for i, operand in enumerate(node.values):
+            value = self.visit(operand)
+            if not ctx().live and i == 0:
+                return validate_value(None)
+            value = self.ensure_boolean_num(value)
+            if not ctx().live or i == len(node.values) - 1:
+                break
+            if value._is_py_():
+                if bool(value._as_py_()) != is_and:
+                    break
+                continue
+
+            branch = ctx()
+            branch.test = value.ir()
+            name = self.new_name("and" if is_and else "or")
+            set_ctx(branch.branch(None))
+            if is_and:
+                pending.append((branch, name))
+            else:
+                ctx().scope.set_value(name, value)
+                pending.append((ctx(), name))
+                set_ctx(branch.branch(0))
+
+        for saved, name in reversed(pending):
+            ctx().scope.set_value(name, value)
+            if is_and:
+                ctx_true = ctx()
+                set_ctx(saved.branch(0))
+                ctx().scope.set_value(name, Num._accept_(0))
+            else:
+                ctx_true = saved
+            set_ctx(Context.meet([ctx_true, ctx()]))
+            value = ctx().scope.take_value(name)
+        return value
 
     def visit_NamedExpr(self, node):
         if self.function_name == "<genexp>":
@@ -2416,56 +2450,6 @@ class Visitor(ast.NodeVisitor):
                 raise NotImplementedError("Starred assignment is not supported")
             case _:
                 raise NotImplementedError("Unsupported assignment target")
-
-    def handle_and(self, l_val: Value, r_expr: ast.expr) -> Value:
-        ctx_init = ctx()
-        l_val = self.ensure_boolean_num(l_val)
-
-        if l_val._is_py_():
-            if l_val._as_py_():
-                return self.ensure_boolean_num(self.visit(r_expr))
-            else:
-                return l_val
-
-        ctx_init.test = l_val.ir()
-        res_name = self.new_name("and")
-
-        set_ctx(ctx_init.branch(None))
-        r_val = self.ensure_boolean_num(self.visit(r_expr))
-        ctx().scope.set_value(res_name, r_val)
-        ctx_true = ctx()
-
-        set_ctx(ctx_init.branch(0))
-        ctx().scope.set_value(res_name, Num._accept_(0))
-        ctx_false = ctx()
-
-        set_ctx(Context.meet([ctx_true, ctx_false]))
-        return ctx().scope.take_value(res_name)
-
-    def handle_or(self, l_val: Value, r_expr: ast.expr) -> Value:
-        ctx_init = ctx()
-        l_val = self.ensure_boolean_num(l_val)
-
-        if l_val._is_py_():
-            if l_val._as_py_():
-                return l_val
-            else:
-                return self.ensure_boolean_num(self.visit(r_expr))
-
-        ctx_init.test = l_val.ir()
-        res_name = self.new_name("or")
-
-        set_ctx(ctx_init.branch(None))
-        ctx().scope.set_value(res_name, l_val)
-        ctx_true = ctx()
-
-        set_ctx(ctx_init.branch(0))
-        r_val = self.ensure_boolean_num(self.visit(r_expr))
-        ctx().scope.set_value(res_name, r_val)
-        ctx_false = ctx()
-
-        set_ctx(Context.meet([ctx_true, ctx_false]))
-        return ctx().scope.take_value(res_name)
 
     def generic_visit(self, node):
         if isinstance(node, ast.stmt | ast.expr):
