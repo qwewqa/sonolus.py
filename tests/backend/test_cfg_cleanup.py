@@ -32,7 +32,7 @@ from sonolus.backend.ir import IRConst, IRGet, IRInstr, IRPureInstr, IRSet
 from sonolus.backend.mode import Mode
 from sonolus.backend.ops import Op
 from sonolus.backend.optimize import cfg_to_engine_node
-from sonolus.backend.optimize.flow import BasicBlock, cfg_to_text, traverse_cfg_reverse_postorder
+from sonolus.backend.optimize.flow import BasicBlock, FlowEdge, cfg_to_text, traverse_cfg_reverse_postorder
 from sonolus.backend.place import BlockPlace, TempBlock
 from tests.backend._corpus import iter_callbacks
 
@@ -181,6 +181,23 @@ def test_parallel_edge_dedup_default_covers_value():
     a.connect_to(d, 0)
     a.connect_to(d, None)
     assert clean_text(a) == "0:\n  DebugLog(5)\n  goto exit\n"
+
+
+def test_multiway_dedup_matches_numeric_equality():
+    entry = BasicBlock(test=rd())
+    case = BasicBlock(statements=[log(1)])
+    default = BasicBlock(statements=[log(2)])
+    # Build parallel edges directly since connect_to rejects duplicate labels.
+    for label in (-0.0, 0.0, 3, 3.0, float("nan"), float("nan"), 4, None, None):
+        target = default if label in {4, None} else case
+        edge = FlowEdge(entry, target, label)
+        entry.outgoing.add(edge)
+        target.incoming.add(edge)
+
+    labels = [edge.cond for edge in run_cfg_cleanup(entry).outgoing]
+    assert len(labels) == 5
+    assert labels.count(None) == labels.count(0) == labels.count(3) == 1
+    assert sum(math.isnan(label) for label in labels if label is not None) == 2
 
 
 def test_single_pred_succ_merge_chain():
