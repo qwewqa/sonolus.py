@@ -20,7 +20,8 @@ Two layers live here:
   * ``try_bump`` -- bump if it fits the 4096-slot cap, else first-fit packing
                     and dead-store elimination, without copy preferences.
   * ``minimal`` also tries bump first. When packing is needed, it keeps
-    all stores and skips copy preferences.
+    all stores and skips copy preferences. On overflow it retries packing
+    with shorter lifetimes for fully overwritten arrays.
 
 Dead-store elimination: a store is dead iff its temp target is not live-out, or
 it is a self-copy; a dead store with a side-effecting value is replaced by the
@@ -143,6 +144,7 @@ from sonolus.backend._opt.analysis cimport (
     mapped_index,
     phi_operand,
     put_word,
+    retry_minimal_liveness,
     word_at,
 )
 from sonolus.backend._opt.midend cimport (
@@ -273,7 +275,7 @@ cdef bint _add_clique(_Interference adj, LiveSet current, LiveSet previous, vect
     return True
 
 
-cdef void _check_clique_size(Func func, LiveSet current) except *:
+cdef bint _clique_fits(Func func, LiveSet current) noexcept:
     # Each live array needs its whole range. Stop before allocating
     # interference tiles for a clique that cannot fit in temporary memory.
     cdef int32_t j, w, remaining = TEMP_SIZE
@@ -284,12 +286,13 @@ cdef void _check_clique_size(Func func, LiveSet current) except *:
         while word:
             remaining -= func.temps[first_set_bit(w, word)].size
             if remaining < 0:
-                raise ValueError("Temporary memory limit exceeded")
+                return False
             word &= word - 1
+    return True
 
 
-cdef void _build_interference(Func func, Liveness L, uint64_t* mask, _Interference adj, bint coalesce) except *:
-    """Add a clique for each store's live-out set, restricted to the temps in mask."""
+cdef bint _build_interference(Func func, Liveness L, uint64_t* mask, _Interference adj, bint coalesce) except -1:
+    """Add the live-out cliques restricted to mask. Return False if final packing cannot fit."""
     cdef int32_t nw = L.n_words
     cdef LiveSet current = LiveSet(nw)
     cdef LiveSet previous = LiveSet(nw)
@@ -341,21 +344,22 @@ cdef void _build_interference(Func func, Liveness L, uint64_t* mask, _Interferen
                     live_add(current, func.places[pid].block_ref)
             # Only preflight large cliques at final packing. Coalescing
             # can still eliminate the branch that uses these values.
-            if not coalesce and current.count > TEMP_SIZE // 64:
-                _check_clique_size(func, current)
+            if not coalesce and current.count > TEMP_SIZE // 64 and not _clique_fits(func, current):
+                return False
 
             if _add_clique(adj, current, previous, changed):
                 previous, current = current, previous
+    return True
 
 
-cdef _Interference _pack(Func func, Liveness L, int32_t* temp_offset):
+cdef _Interference _try_pack(Func func, Liveness L, int32_t* temp_offset):
     cdef int32_t n_temps = func.n_temps
     cdef int32_t nw = L.n_words
     cdef int32_t t, u, w, size, p, run, hi, start, end, row
     cdef size_t j
     cdef uint64_t word
     if n_temps == 0:
-        return None
+        return _Interference(0, 0)
 
     cdef vector[uint64_t] nonzero = vector[uint64_t](nw)
     for t in range(n_temps):
@@ -364,7 +368,8 @@ cdef _Interference _pack(Func func, Liveness L, int32_t* temp_offset):
         if func.temps[t].size > 0:
             bs_set(nonzero.data(), t)
     cdef _Interference adj = _Interference(n_temps, nw)
-    _build_interference(func, L, nonzero.data(), adj, False)
+    if not _build_interference(func, L, nonzero.data(), adj, False):
+        return None
 
     # Place larger temps first, retaining temp-id order for ties. The first
     # free run fixes the emitted addresses, including those of scalar temps.
@@ -403,7 +408,7 @@ cdef _Interference _pack(Func func, Liveness L, int32_t* temp_offset):
                     temp_offset[t] = p + 1 - size
                     break
         else:
-            raise ValueError("Temporary memory limit exceeded")
+            return None
         memset(cover.data(), 0, hi)
     return adj
 
@@ -810,14 +815,25 @@ cdef void allocate_func(Func func, int32_t strategy, int32_t* temp_slots=NULL) e
     if strategy == ALLOC_BUMP or (strategy in (ALLOC_TRY_BUMP, ALLOC_MINIMAL) and _bump_fits(func)):
         _bump(func, temp_offset.data())
     elif strategy in (ALLOC_PACKING, ALLOC_TRY_BUMP, ALLOC_MINIMAL):
-        L = compute_liveness(func, False, strategy == ALLOC_MINIMAL)
-        adj = _pack(func, L, temp_offset.data())
+        L = compute_liveness(func, strategy == ALLOC_MINIMAL)
+        adj = _try_pack(func, L, temp_offset.data())
+        if adj is None and strategy == ALLOC_MINIMAL:
+            # Removing edges can make greedy packing worse. Keep the first
+            # layout whenever it fits and only relax array lifetimes on overflow.
+            L = None
+            L = retry_minimal_liveness(func)
+            if L is not None:
+                for t in range(n_temps):
+                    temp_offset[t] = -2
+                adj = _try_pack(func, L, temp_offset.data())
+        if adj is None:
+            raise ValueError("Temporary memory limit exceeded")
         # Build interference on the original schedule, then score copies
         # on the stores that will actually be emitted.
         if strategy != ALLOC_MINIMAL:
             _dead_store_elim(func, L)
         L = None
-        if strategy == ALLOC_PACKING and adj is not None:
+        if strategy == ALLOC_PACKING and n_temps:
             _prefer_copy_allocation(func, adj, temp_offset.data())
     else:
         raise ValueError(f"Unknown allocation strategy code {strategy}")
@@ -1981,7 +1997,7 @@ cdef void _coalesce(Func func) except *:
         if s == t:
             continue
         if L is None:
-            L = compute_liveness(func, False)
+            L = compute_liveness(func)
             endpoints.resize(L.n_words)
         if not L.target_live[i]:
             continue

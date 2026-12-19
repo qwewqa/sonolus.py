@@ -2,8 +2,8 @@
 """Liveness, dominators, and loop forest over the arena IR.
 
 Backward dataflow over per-block bitsets indexed by temp id, at *statement*
-granularity, plus the forward array-init pass that decides when an
-array-element write kills whole-array liveness. Non-SSA form; feeds the
+granularity, plus array-write analysis to decide when an element
+write kills whole-array liveness. Non-SSA form; feeds the
 allocators in ``lower.pyx``.
 
 See the module docstring in ``analysis.pyx`` for the full contract.
@@ -167,8 +167,6 @@ cdef class Liveness:
 
     cdef bint preserve_stores
 
-    # Per-block bitsets over temp ids. Only the debug API requests dense live_in.
-    cdef uint64_t* live_in    # NULL when materialize_live_in is False
     cdef BitRows live_out
 
     # Forward may-def sets use dense indices for written arrays.
@@ -180,7 +178,7 @@ cdef class Liveness:
 
     # Per-instruction facts needed after convergence. Reconstruct full live
     # sets one block at a time from live_out on the unchanged arena.
-    cdef vector[uint8_t] is_array_init    # first write to this array
+    cdef vector[uint8_t] array_kill       # a store that cuts off whole-array liveness
     cdef vector[uint8_t] target_live      # temp target live immediately after this store
 
     cdef void live_at_end(self, int32_t b, LiveSet live) noexcept nogil
@@ -189,7 +187,8 @@ cdef class Liveness:
 
 
 cdef void check_exit(Func func) except *
-cdef Liveness compute_liveness(Func func, bint materialize_live_in=*, bint preserve_stores=*)
+cdef Liveness compute_liveness(Func func, bint preserve_stores=*)
+cdef Liveness retry_minimal_liveness(Func func)
 
 
 # --------------------------------------------------------------------------

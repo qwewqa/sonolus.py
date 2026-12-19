@@ -227,6 +227,100 @@ def test_minimal_packing_protects_unwritten_array_elements():
     assert _interpret(cfg)[1] == [9, -1]
 
 
+def test_minimal_reuses_an_array_after_its_last_read_in_an_overwrite():
+    a, b = TempBlock("a", 4095), TempBlock("b", 2)
+    entry = BasicBlock(
+        statements=[
+            IRSet(a[0], IRConst(9)),
+            IRSet(b[1], IRGet(a[0])),
+            IRSet(b[0], IRConst(7)),
+            IRInstr(Op.DebugLog, [IRGet(b[1])]),
+        ]
+    )
+    cfg = run_passes(entry, MINIMAL_PASSES)
+    assert _interpret(cfg)[1] == [9]
+
+    # Moving the read past the first store makes the two arrays overlap.
+    entry.statements[1], entry.statements[2] = entry.statements[2], entry.statements[1]
+    with pytest.raises(ValueError, match="Temporary memory limit exceeded"):
+        run_passes(entry, MINIMAL_PASSES)
+
+
+@pytest.mark.parametrize("index", [1, IRGet(BlockPlace(500, 0))])
+def test_minimal_overwrite_requires_every_slot(index):
+    a, b = TempBlock("a", 4095), TempBlock("b", 2)
+    entry = BasicBlock(
+        statements=[
+            IRSet(a[0], IRConst(9)),
+            IRSet(b[1], IRConst(3)),
+            IRSet(b[index], IRConst(7)),
+            IRInstr(Op.DebugLog, [IRGet(b[0])]),
+        ]
+    )
+    with pytest.raises(ValueError, match="Temporary memory limit exceeded"):
+        run_passes(entry, MINIMAL_PASSES)
+
+
+def test_minimal_overwrite_keeps_reads_of_old_elements_live():
+    a, b, c = TempBlock("a", 4094), TempBlock("b", 2), TempBlock("c", 2)
+    entry = BasicBlock(
+        statements=[
+            IRSet(a[1], IRConst(9)),
+            IRSet(b[0], IRConst(3)),
+            IRSet(b[1], IRGet(b[1])),
+            IRInstr(Op.DebugLog, [IRGet(b[1])]),
+            IRSet(c[0], IRConst(0)),
+            IRSet(c[1], IRConst(1)),
+            IRInstr(Op.DebugLog, [IRGet(c[0])]),
+        ]
+    )
+    cfg = run_passes(entry, MINIMAL_PASSES)
+    assert _interpret(cfg)[1] == [-1, 0]
+
+
+def test_minimal_overwrite_cannot_span_another_store():
+    a, b, c = TempBlock("a", 4094), TempBlock("b", 2), TempBlock("c", 2)
+    entry = BasicBlock(
+        statements=[
+            IRSet(a[0], IRConst(1)),
+            IRSet(b[0], IRConst(9)),
+            IRSet(_sc("dead"), IRConst(7)),
+            IRSet(b[1], IRConst(3)),
+            IRInstr(Op.DebugLog, [IRGet(b[0])]),
+            IRSet(c[0], IRConst(0)),
+            IRSet(c[1], IRConst(1)),
+            IRInstr(Op.DebugLog, [IRGet(c[0])]),
+        ]
+    )
+    cfg = run_passes(entry, MINIMAL_PASSES)
+    assert _interpret(cfg)[1] == [9, 0]
+
+
+def test_minimal_keeps_a_successful_first_fit_before_relaxing_array_lifetimes():
+    # The edges ac, bd, cd, ab pack into two slots of 2048. Removing ab
+    # lets first-fit put a and b together, leaving no room for d.
+    a, b, c, d = (TempBlock(name, 2048) for name in "abcd")
+    entry = BasicBlock(
+        statements=[IRInstr(Op.DebugLog, [IRGet(t[0])]) for t in (a, b, c, d)],
+        test=IRGet(BlockPlace(500, 0)),
+    )
+    for i, (x, y) in enumerate(((a, c), (b, d), (c, d))):
+        arm = BasicBlock(
+            statements=[IRSet(x[0], IRConst(1)), IRSet(y[0], IRConst(2)), IRInstr(Op.DebugLog, [IRGet(x[0])])]
+        )
+        entry.connect_to(arm, i)
+    overwrite = BasicBlock(
+        statements=[
+            IRSet(a[0], IRConst(1)),
+            *(IRSet(b[i], IRConst(0)) for i in range(b.size)),
+            IRInstr(Op.DebugLog, [IRGet(b[0])]),
+        ]
+    )
+    entry.connect_to(overwrite, None)
+    cfg = lower.run_allocate(entry, strategy="minimal")
+    assert _interpret(cfg, {500: [3]})[1] == [-1, -1, -1, -1, 0]
+
+
 def test_minimal_packing_protects_an_unwritten_scalar_across_a_join():
     x = _sc("x")
     entry = BasicBlock(test=IRGet(BlockPlace(500, 0, 0)))
