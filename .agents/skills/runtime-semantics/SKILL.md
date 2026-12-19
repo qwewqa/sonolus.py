@@ -63,7 +63,7 @@ The ones that surprise people, all verified against the oracle:
   different op.
 - **`Mod`** is Python's `%`, taking the sign of the **divisor**, with a zero remainder becoming
   `copysign(0.0, b)`. `Rem` and `Mod` are both real ops and are not interchangeable.
-- **`Round`** is Python's `round`, so half-to-even (banker's rounding), not half-away-from-zero.
+- **`Round`** breaks ties to even. `Round`, `Floor`, `Ceil` and `Trunc` preserve infinity.
 - **`Sign`** is JS `Math.sign`: `0`, `-0`, and NaN map to themselves, everything else to `+/-1`.
 - **`Power`** is `float(base) ** float(exponent)`, deliberately going through the float machine rather than
   Python's exact integers. A negative base with a fractional exponent would be complex, so it does not fold.
@@ -75,9 +75,8 @@ The ones that surprise people, all verified against the oracle:
 - **`Remap`/`Unlerp`** do not clamp; `RemapClamped`/`UnlerpClamped` clamp the interpolant to `[0, 1]`, and NaN
   clamps to 1.0 by the `max(0, min(1, x))` ordering.
 
-Domain errors do not fold: if the oracle would raise `ZeroDivisionError`, a `ValueError` from `Log`/`Arcsin`, an
-`OverflowError` from `sinh`, or a `ceil`/`round` of inf or NaN, `fold_op` returns `FOLD_NOT_CONSTANT` instead of
-trapping or inventing a value.
+`fold_op` returns `FOLD_NOT_CONSTANT` when the oracle would raise. Examples include division by zero,
+out-of-domain inputs to `Log` or `Arcsin`, and overflow in `Sinh`.
 
 ## The node cost model
 

@@ -57,22 +57,22 @@ def _tanh(x: float) -> float:
 
 @native_function(Op.Floor, const_eval=True)
 def _floor(x: float) -> float:
-    return math.floor(x)
+    return math.floor(x) if math.isfinite(x) else x
 
 
 @native_function(Op.Ceil, const_eval=True)
 def _ceil(x: float) -> float:
-    return math.ceil(x)
+    return math.ceil(x) if math.isfinite(x) else x
 
 
 @native_function(Op.Trunc, const_eval=True)
 def _trunc(x: float) -> float:
-    return math.trunc(x)
+    return math.trunc(x) if math.isfinite(x) else x
 
 
 @native_function(Op.Round, const_eval=True)
 def __round(x: float) -> float:
-    return round(x)
+    return round(x) if math.isfinite(x) else x
 
 
 def _round(number: float, ndigits: int | None = 0) -> float:

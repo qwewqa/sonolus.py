@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import operator
 from collections.abc import Callable, Iterable
+from math import isfinite
 from typing import TYPE_CHECKING, Any, Self, TypeGuard, final, runtime_checkable
 
 from sonolus.backend.blocks import BlockData
@@ -405,6 +406,10 @@ class _Num(Value, metaclass=_NumMeta):
             if a_py is not None and b_py is not None:
                 if b_py == 0:
                     return None
+                # Python adjusts the quotient using the remainder, which
+                # can be NaN even for inf // 2. Sonolus floors the quotient.
+                if not (isfinite(a_py) and isfinite(b_py)):
+                    return Num(a_py / b_py)
                 return Num(a_py // b_py)
             if b_py == 1:
                 return a

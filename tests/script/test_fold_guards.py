@@ -42,18 +42,6 @@ def _sinh_overflow():
     return 1.0
 
 
-def _floor_of_infinity():
-    if not black_box():
-        return math.floor(math.inf)
-    return 1.0
-
-
-def _int_of_infinity():
-    if not black_box():
-        return int(math.inf)
-    return 1.0
-
-
 @pytest.mark.parametrize(
     "fn",
     [
@@ -61,10 +49,8 @@ def _int_of_infinity():
         _log_of_zero_with_base,
         _asin_out_of_domain,
         _sinh_overflow,
-        _floor_of_infinity,
-        _int_of_infinity,
     ],
-    ids=["log-negative", "log-zero-with-base", "asin", "sinh", "floor-inf", "int-inf"],
+    ids=["log-negative", "log-zero-with-base", "asin", "sinh"],
 )
 def test_out_of_domain_constant_on_a_runtime_branch_does_not_abort_the_compile(fn):
     assert run_and_validate(fn) == 1.0

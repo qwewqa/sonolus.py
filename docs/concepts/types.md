@@ -19,8 +19,12 @@ The Sonolus app uses 32-bit floating-point numbers for all numeric values, so pr
 when running within Sonolus.
 
 Finite numbers must be within the 32-bit floating-point range. You can use `math.inf` and `-math.inf` as bounds.
-An infinite result is supported only when at least one operand is infinite, as in `math.inf / 2`. Division by
-zero and NaN inputs or results such as `0 * math.inf` are unsupported.
+An infinite result is supported if and only if at least one operand is infinite, as in `math.inf / 2`.
+Division by zero, overflow of finite operands, and NaN inputs or results such as `0 * math.inf` are unsupported.
+
+In compiled code, `int`, `round`, `math.trunc`, `math.floor` and `math.ceil` preserve infinity because the
+result is still a floating-point number. With an infinite operand, `//` rounds the quotient down. For example,
+`-1 // math.inf` is zero and `math.inf // 2` is infinite. Python gives different results in these cases.
 
 Algebraic simplifications can change the sign of zero. Avoid relying on that sign, for example in `math.atan2`.
 

@@ -502,32 +502,24 @@ cdef int fold_op(uint16_t op, const double* a, int n, double* out) noexcept nogi
         if n != 1:
             return FOLD_NOT_CONSTANT
         x = a[0]
-        if isnan(x) or isinf(x):
-            return FOLD_NOT_CONSTANT  # math.ceil(inf/nan) raises
         out[0] = ceil(x) + 0.0       # +0.0: oracle returns a Python int (no -0.0)
         return FOLD_OK
     if op == OP_Floor:
         if n != 1:
             return FOLD_NOT_CONSTANT
         x = a[0]
-        if isnan(x) or isinf(x):
-            return FOLD_NOT_CONSTANT
         out[0] = floor(x) + 0.0
         return FOLD_OK
     if op == OP_Trunc:
         if n != 1:
             return FOLD_NOT_CONSTANT
         x = a[0]
-        if isnan(x) or isinf(x):
-            return FOLD_NOT_CONSTANT
         out[0] = c_trunc(x) + 0.0
         return FOLD_OK
     if op == OP_Round:
         if n != 1:
             return FOLD_NOT_CONSTANT
         x = a[0]
-        if isnan(x) or isinf(x):
-            return FOLD_NOT_CONSTANT
         # CPython float.__round__(None): round-half-away then fix up ties to even.
         r = c_round(x)
         if fabs(x - r) == 0.5:
