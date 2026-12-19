@@ -73,6 +73,7 @@ from sonolus.backend.ops import Op as _Op
 
 # Runtime op id -> Op member (ops.py declaration order == id order).
 _ID_TO_OP = list(_Op)
+_OP_NAMES = {op: op.value for op in _Op}
 
 # Op members referenced directly by the terminator / place / wrapper builders.
 _OP_IF = _Op.If
@@ -564,3 +565,60 @@ def emit_cfg(entry, mode=None, callback=None):
     cdef Func func = Func()
     func._marshal(entry, mode, callback)
     return emit_func(func)
+
+
+cdef object _add_value(object value, list nodes, dict indexes):
+    if not isinstance(value, (int, float)):
+        raise TypeError("Expected a numeric engine node")
+    index = indexes.get(value)
+    if index is None:
+        index = len(nodes)
+        nodes.append({"value": value})
+        indexes[value] = index
+    return index
+
+
+def add_output_node(root, list nodes, dict indexes):
+    """Intern one callback in postorder without hashing or comparing recursive tuples.
+
+    The root keeps every child alive for this walk. Use identity within the callback
+    to visit shared nodes once. Across callbacks compare operators and child indexes
+    so equal but independently built subtrees still share an output node.
+    """
+    if type(root) is not FunctionNode:
+        return _add_value(root, nodes, indexes)
+
+    cdef dict memo = {}
+    cdef list stack = []
+    cdef list args = []
+    cdef tuple children
+    current = root
+    while True:
+        operands = current.args
+        if not isinstance(operands, tuple):
+            raise TypeError("Expected a tuple of engine node arguments")
+        children = <tuple>operands
+        while len(args) < len(children):
+            child = children[len(args)]
+            if type(child) is not FunctionNode:
+                args.append(_add_value(child, nodes, indexes))
+            else:
+                index = memo.get(id(child))
+                if index is None:
+                    stack.append((current, args))
+                    current = child
+                    args = []
+                    break
+                args.append(index)
+        else:
+            key = (current.func, *args)
+            index = indexes.get(key)
+            if index is None:
+                index = len(nodes)
+                nodes.append({"func": _OP_NAMES[current.func], "args": args})
+                indexes[key] = index
+            if not stack:
+                return index
+            memo[id(current)] = index
+            current, args = stack.pop()
+            args.append(index)
