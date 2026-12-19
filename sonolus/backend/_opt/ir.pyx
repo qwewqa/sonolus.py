@@ -794,26 +794,49 @@ cdef class Func:
                 memo[current] = False
         return <bint>memo[vid]
 
-    cdef bint _can_flatten_left(self, uint16_t op, list operands, dict memo) except -1:
+    cdef bint _can_flatten_left(self, int32_t vid, dict memo) except -1:
+        cdef uint16_t op = self.instrs[vid].op
+        cdef int32_t start = self.instrs[vid].arg_start
+        cdef int32_t count = self.instrs[vid].nargs
         cdef int32_t first, k, child
-        if not left_fold_op(op) or not operands:
+        if not left_fold_op(op) or count == 0:
             return False
-        first = <int32_t>operands[0]
+        first = self.args[start]
         if self.instrs[first].op != op or self.instrs[first].nargs == 0:
             return False
         if op in (OP_Divide, OP_Power):
             # Flattening evaluates the tail before the inner arithmetic. Literals
             # preserve observable ordering even when the inner operation raises.
-            for k in range(1, len(operands)):
-                if self.instrs[<int32_t>operands[k]].op != OPX_CONST:
+            for k in range(1, count):
+                if self.instrs[self.args[start + k]].op != OPX_CONST:
                     return False
         if not self._flatten_is_rtc(first, memo):
             return True
-        for k in range(1, len(operands)):
-            child = <int32_t>operands[k]
+        for k in range(1, count):
+            child = self.args[start + k]
             if not self._flatten_is_rtc(child, memo):
                 return False
         return True
+
+    cdef list _flattened_args(self, int32_t vid, dict memo):
+        # Collect only the left spine. Each tail stays in evaluation order
+        # and we never construct the overlapping prefixes.
+        if not self._can_flatten_left(vid, memo):
+            return None
+        cdef list args = []
+        cdef int32_t k, start
+        while True:
+            start = self.instrs[vid].arg_start
+            for k in range(self.instrs[vid].nargs - 1, 0, -1):
+                args.append(<int32_t>self.args[start + k])
+            vid = self.args[start]
+            if not self._can_flatten_left(vid, memo):
+                break
+        start = self.instrs[vid].arg_start
+        for k in range(self.instrs[vid].nargs - 1, -1, -1):
+            args.append(<int32_t>self.args[start + k])
+        args.reverse()
+        return args
 
     cdef int32_t _emit_const(self, object value, int32_t block_id) except -1:
         cdef uint8_t flags = FLAG_PURE

@@ -137,6 +137,16 @@ def test_nary_input_and_left_nested_input_emit_identically(level, op):
     assert _both_paths(_log_cfg(nested), level)[0] == _both_paths(_log_cfg(nary), level)[0]
 
 
+@pytest.mark.parametrize("level", _LEVELS)
+def test_division_flattens_literal_runs_on_both_sides_of_a_read(level):
+    expr = IRPureInstr(Op.Divide, [_read(0), IRConst(2), IRConst(3), _read(1), IRConst(4), IRConst(5)])
+    node, _ = _both_paths(_log_cfg(expr), level)
+    prefix = FunctionNode(Op.Divide, (FunctionNode(Op.Get, (_INPUT, 0)), 2, 3))
+    assert _find(node, Op.DebugLog)[0].args[0] == FunctionNode(
+        Op.Divide, (prefix, FunctionNode(Op.Get, (_INPUT, 1)), 4, 5)
+    )
+
+
 @pytest.mark.parametrize(
     ("op", "expected"),
     [(Op.Add, 3), (Op.Subtract, -3), (Op.Multiply, 0), (Op.Divide, 0), (Op.Power, 0), (Op.Mod, 0), (Op.Rem, 0)],

@@ -1812,11 +1812,8 @@ cdef bint _should_fold(
 
 
 cdef class _Lower(_UnSSA):
-    cdef dict emit_rtc_memo
-
     def __cinit__(self, Func src):
         self.bake_indices = True
-        self.emit_rtc_memo = {}
 
     cdef void _analyze(self) except *:
         cdef Func src = self.src
@@ -1864,15 +1861,10 @@ cdef class _Lower(_UnSSA):
 
     cdef int32_t _emit_op(self, int32_t op, int32_t flags, list args, int32_t block) except -1:
         cdef Func dst = self.dst
-        cdef int32_t a0, k, na
         cdef list rest
         # Every empty left fold evaluates to zero, including Multiply.
         if not args:
             return dst._emit(op, flags, block, -1, args)
-        if dst._can_flatten_left(<uint16_t>op, args, self.emit_rtc_memo):
-            a0 = <int32_t>args[0]
-            na = dst.instrs[a0].nargs
-            args = [<int32_t>dst.args[dst.instrs[a0].arg_start + k] for k in range(na)] + args[1:]
         if op == OP_Add:
             args = [a for a in args if not self._is_dst_const(<int32_t>a, 0.0)]
             if len(args) == 1:
@@ -2238,7 +2230,7 @@ cdef Func lower_from_ssa(Func func):
     """
     cdef Func lowered = _Lower(func).build()
     _coalesce(lowered)
-    cdef Func cleaned = cfg_cleanup(lowered, True)
+    cdef Func cleaned = cfg_cleanup(lowered, True, flatten=True)
     _normalize_switch(cleaned)
     return cleaned
 

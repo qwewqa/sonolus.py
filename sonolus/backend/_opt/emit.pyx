@@ -54,7 +54,6 @@ from libc.math cimport isfinite, isinf, isnan
 
 from sonolus.backend._opt.ir cimport (
     Func,
-    left_fold_op,
     shifted_store_op,
     FLAG_STMT_ROOT,
     PLACE_REAL_BLOCK,
@@ -213,35 +212,16 @@ cdef class _Emitter:
         self._val_cache[vid] = result
         return result
 
-    cdef object _flatten_left_spine(self, object op_member, bint flattenable, list children):
-        # Re-flatten the selected left-fold operation's left spine.
-        # ``children[0]`` was already emitted (hence already flattened), so a
-        # single splice fully flattens; right-nested trees (``Add(a, Add(b,c))``)
-        # are left intact, preserving left-to-right FP evaluation order.
-        cdef object first
-        if flattenable and len(children) > 0:
-            first = children[0]
-            if type(first) is FunctionNode and first.func == op_member and first.args:
-                children = list(first.args) + children[1:]
-        return self._intern_fn(op_member, children)
-
     cdef object _emit_op(self, int32_t vid, uint16_t op):
-        cdef int32_t astart = self.func.instrs[vid].arg_start
-        cdef int32_t nargs = self.func.instrs[vid].nargs
+        cdef int32_t start = self.func.instrs[vid].arg_start
         cdef int32_t k
-        cdef bint flatten = False
-        cdef list children = []
-        for k in range(nargs):
-            children.append(self._emit_value(<int32_t>self.func.args[astart + k]))
-        if (
-            nargs > 0
-            and left_fold_op(op)
-            and self.func.instrs[<int32_t>self.func.args[astart]].op == op
-        ):
-            flatten = self.func._can_flatten_left(
-                op, [<int32_t>self.func.args[astart + k] for k in range(nargs)], self._flatten_rtc_memo
-            )
-        return self._flatten_left_spine(_ID_TO_OP[op], flatten, children)
+        cdef list args = self.func._flattened_args(vid, self._flatten_rtc_memo)
+        cdef list children
+        if args is None:
+            children = [self._emit_value(self.func.args[start + k]) for k in range(self.func.instrs[vid].nargs)]
+        else:
+            children = [self._emit_value(k) for k in args]
+        return self._intern_fn(_ID_TO_OP[op], children)
 
     # -- places ------------------------------------------------------------
 
@@ -323,12 +303,12 @@ cdef class _Emitter:
         elif offset == 0:
             index_node = self._emit_value(index_val)
         else:
-            # ``Add(index, offset)``: re-flatten its left spine too when ``index``
-            # is itself a sum, so address arithmetic is flattened uniformly with
-            # value expressions.
-            index_node = self._flatten_left_spine(
-                _OP_ADD, True, [self._emit_value(index_val), self._emit_numeric(<double>offset)]
-            )
+            # The index was already emitted as a flat sum if possible.
+            index_node = self._emit_value(index_val)
+            if type(index_node) is FunctionNode and index_node.func == _OP_ADD and index_node.args:
+                index_node = self._intern_fn(_OP_ADD, [*index_node.args, self._emit_numeric(<double>offset)])
+            else:
+                index_node = self._intern_fn(_OP_ADD, [index_node, self._emit_numeric(<double>offset)])
         return (block_node, index_node)
 
     # -- statements --------------------------------------------------------
