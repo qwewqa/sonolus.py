@@ -360,17 +360,16 @@ def run_server(
             )
             input_thread.start()
 
-            prompt_event.set()
-
             try:
                 while True:
+                    # Automatic GC is off by default. Failed builds also leave cycles behind.
+                    gc.collect()
+                    prompt_event.set()
                     cmd = command_queue.get()
                     try:
                         cmd.execute(server_state)
-                        gc.collect()
                     except Exception:
                         print(f"{traceback.format_exc()}\n")
-                    prompt_event.set()
             except KeyboardInterrupt:
                 print("Exiting...")
                 sys.exit(0)
