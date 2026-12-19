@@ -1509,12 +1509,21 @@ cdef class Func:
         return True
 
     def stats(self):
-        """Return arena element counts (for tests / marshal_stats)."""
+        """Return element counts and the reserved size of the arena buffers."""
         cdef int32_t i
         cdef int32_t nphi = 0
+        cdef int32_t roots = 0
         for i in range(self.n_instrs):
             if self.instrs[i].op == OPX_PHI:
                 nphi += 1
+            if self.instrs[i].flags & FLAG_STMT_ROOT:
+                roots += 1
+        cdef uint64_t buffer_bytes = (
+            <uint64_t>self.cap_instrs * sizeof(Instr) + self.cap_args * sizeof(uint32_t)
+            + self.cap_blocks * sizeof(BlockInfo) + self.cap_edges * sizeof(Edge)
+            + self.cap_consts * sizeof(double) + self.cap_places * sizeof(PlaceInfo)
+            + self.cap_temps * sizeof(TempInfo)
+        )
         return {
             "instrs": self.n_instrs,
             "blocks": self.n_blocks,
@@ -1524,6 +1533,8 @@ cdef class Func:
             "temps": self.n_temps,
             "args": self.n_args,
             "phis": nphi,
+            "statement_roots": roots,
+            "buffer_bytes": buffer_bytes,
         }
 
     def intern_const(self, value):

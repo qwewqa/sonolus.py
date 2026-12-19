@@ -24,7 +24,7 @@ cdef enum:
 
 
 # Only fast and standard builds can eliminate dead stores.
-cdef void allocate_func(Func func, int32_t strategy) except *
+cdef void allocate_func(Func func, int32_t strategy, int32_t* temp_slots=*) except *
 
 
 # Fused read-modify-write peephole (place-based), plus the self-copy drop.

@@ -15,7 +15,7 @@ from sonolus.backend._opt import ir, lower  # ruff: ignore[import-private-name]
 from sonolus.backend.interpret import Interpreter
 from sonolus.backend.ir import IRConst, IRGet, IRInstr, IRPureInstr, IRSet
 from sonolus.backend.ops import Op
-from sonolus.backend.optimize import MINIMAL_PASSES, cfg_to_engine_node, run_passes
+from sonolus.backend.optimize import MINIMAL_PASSES, cfg_to_engine_node, profiling, run_passes
 from sonolus.backend.optimize.flow import BasicBlock, cfg_to_text, traverse_cfg_reverse_postorder
 from sonolus.backend.place import BlockPlace, TempBlock
 
@@ -155,6 +155,16 @@ def test_packing_rejects_too_many_simultaneously_live_scalars():
         lower.run_allocate(entry, strategy="packing")
     with pytest.raises(ValueError, match="Temporary memory limit exceeded"):
         run_passes(entry, MINIMAL_PASSES)
+
+
+@pytest.mark.parametrize(("sizes", "expected"), [((), 0), ((7,), 7), ((7, 11), 18), ((4096, 11), 4096)])
+def test_profile_counts_allocated_slots_including_unused_array_elements(sizes, expected):
+    entry = BasicBlock(statements=[IRSet(TempBlock(str(i), size)[0], IRConst(1)) for i, size in enumerate(sizes)])
+    with profiling.collect(callbacks=True):
+        with profiling.callback("PLAY", None, "preprocess"):
+            run_passes(entry, MINIMAL_PASSES)
+        (row,) = profiling.summary()["callbacks"]
+    assert row["ir"]["allocate"]["temp_slots"] == expected
 
 
 def test_minimal_reuses_slots_without_dropping_stores_or_nested_effects():
