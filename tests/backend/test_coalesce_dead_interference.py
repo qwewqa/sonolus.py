@@ -156,3 +156,28 @@ def test_copy_cycles_keep_simultaneously_live_values_distinct(rotations):
     for _ in range(rotations):
         expected = [expected[1], expected[2], expected[0]]
     assert _run(cfg, {A: [rotations]}).log == expected
+
+
+def test_conflict_between_non_root_members_prevents_merging_copy_webs():
+    a, b, c, d, e, f = [TempBlock(name)[0] for name in "abcdef"]
+    statements = []
+    for place in (a, b, c, d, e, f):
+        statements.extend([IRSet(place, IRConst(0)), IRInstr(Op.DebugLog, [IRGet(place)])])
+    statements.extend(
+        [
+            IRSet(c, IRConst(11)),
+            IRSet(d, IRConst(13)),
+            IRInstr(Op.DebugLog, [IRGet(c)]),
+            IRInstr(Op.DebugLog, [IRGet(d)]),
+        ]
+    )
+    # Temp ids follow first use. Sorted pairs form {a, c, e} and {b, d, f}
+    # before trying e <- f. Only c and d interfere.
+    for dst, src in ((e, f), (b, f), (b, d), (a, e), (a, c)):
+        statements.extend([IRSet(src, IRConst(7)), IRSet(dst, IRGet(src)), IRInstr(Op.DebugLog, [IRGet(dst)])])
+
+    cfg = run_coalesce(BasicBlock(statements=statements))
+    (copy,) = _copies(cfg)
+    logged = [stmt.args[0].place for stmt in cfg.statements if isinstance(stmt, IRInstr)]
+    assert logged[:6] == [copy.place, copy.value.place] * 3
+    assert _run(cfg).log == [0] * 6 + [11, 13] + [7] * 5

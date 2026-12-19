@@ -491,7 +491,7 @@ cdef void _allocation_copy_edges(Func func, vector[uint64_t]& edges) except *:
         _sorted_copy_edges(destinations, edges)
 
 
-cdef int32_t _allocation_group(vector[int32_t]& parent, int32_t t) noexcept:
+cdef int32_t _find_root(vector[int32_t]& parent, int32_t t) noexcept:
     cdef int32_t root = t
     cdef int32_t next_t
     while parent[root] != root:
@@ -538,8 +538,8 @@ cdef bint _copy_allocation_candidate(Func func, int32_t nw, uint64_t* adj,
         key = weighted[j].second
         a = <int32_t>(key >> 32)
         b = <int32_t><uint32_t>key
-        ga = _allocation_group(parent, a)
-        gb = _allocation_group(parent, b)
+        ga = _find_root(parent, a)
+        gb = _find_root(parent, b)
         if ga == gb or tail[ga] != a or head[gb] != b:
             continue
         if length[ga] > TEMP_SIZE - length[gb]:
@@ -563,7 +563,7 @@ cdef bint _copy_allocation_candidate(Func func, int32_t nw, uint64_t* adj,
     for t in range(nt):
         if func.temps[t].size != 1:
             continue
-        root = _allocation_group(parent, t)
+        root = _find_root(parent, t)
         if minimum[root] != t:
             continue
         span = length[root]
@@ -2629,11 +2629,54 @@ cdef class _Lower:
 # Coalescing on the final schedule.
 # --------------------------------------------------------------------------
 
-cdef inline int32_t _uf_find(int32_t* parent, int32_t x) noexcept nogil:
-    while parent[x] != x:
-        parent[x] = parent[parent[x]]
-        x = parent[x]
-    return x
+cdef void _merge_copies(Func func, set copy_pairs, uint64_t* adj, int32_t nw) except *:
+    """Coalesce noninterfering webs in sorted pair order, using the minimum temp id for each web."""
+    cdef int32_t nt = func.n_temps
+    cdef vector[int32_t] parent = vector[int32_t](nt)
+    cdef vector[int32_t] minimum = vector[int32_t](nt)
+    cdef vector[int32_t] size = vector[int32_t](nt, 1)
+    cdef vector[int32_t] tail = vector[int32_t](nt)
+    cdef vector[int32_t] next_temp = vector[int32_t](nt, -1)
+    cdef int32_t t, s, a, b, member, w, pid
+    cdef uint64_t* row
+
+    for t in range(nt):
+        parent[t] = minimum[t] = tail[t] = t
+
+    for t, s in sorted(copy_pairs):
+        a = _find_root(parent, t)
+        b = _find_root(parent, s)
+        if a == b:
+            continue
+        if size[a] < size[b]:
+            a, b = b, a
+
+        # Each root's row contains all original neighbors of its members.
+        # Interference is symmetric, so testing the smaller web's members
+        # against the larger web's row checks every cross-web conflict.
+        row = &adj[a * nw]
+        member = b
+        while member >= 0 and not bs_get(row, member):
+            member = next_temp[member]
+        if member >= 0:
+            # Later pairs can name the same webs. Cache the conflict at
+            # both roots, which remain members even after further unions.
+            bs_set(row, b)
+            bs_set(&adj[b * nw], a)
+            continue
+
+        parent[b] = a
+        minimum[a] = min(minimum[a], minimum[b])
+        size[a] += size[b]
+        next_temp[tail[a]] = b
+        tail[a] = tail[b]
+        for w in range(nw):
+            row[w] |= adj[b * nw + w]
+
+    for pid in range(func.n_places):
+        if func.places[pid].kind == PLACE_TEMP_SCALAR:
+            t = func.places[pid].block_ref
+            func.places[pid].block_ref = minimum[_find_root(parent, t)]
 
 
 cdef void _coalesce(Func func) except *:
@@ -2660,33 +2703,12 @@ cdef void _coalesce(Func func) except *:
         free(scalar_mask); free(adj); free(work)
         raise MemoryError()
 
-    cdef int32_t i, t, u, w, rs, pid, vid, spid, s, dsc, dead_target
+    cdef int32_t i, t, w, kk, rs, pid, vid, spid, s, dsc, dead_target
     cdef uint64_t* rl
     cdef uint64_t* blo
     cdef uint64_t* rowp
     cdef uint64_t word
 
-    # Coalescer union-find + dense-bitset interference (see the merge section).
-    cdef int32_t ne = 0, ew = 0, d, du, td, sd, rt0, rs0, wroot, wother, pd, rp, kk
-    cdef int32_t ak, active_count
-    cdef int64_t Ggen = 0
-    cdef bint et_valid, es_valid
-    cdef int32_t* eidx = NULL
-    cdef int32_t* elist = NULL
-    cdef int32_t* uf_parent = NULL
-    cdef int32_t* uf_size = NULL
-    cdef int32_t* uf_wmin = NULL
-    cdef int64_t* wgen = NULL
-    cdef int64_t* xgen = NULL
-    cdef uint64_t* pbase = NULL
-    cdef uint64_t* pextra = NULL
-    cdef uint64_t* pmemb = NULL
-    cdef uint64_t* brow
-    cdef uint64_t* orow
-    cdef uint64_t* xrow
-    cdef uint64_t* mrow
-    cdef uint64_t* erow
-    cdef vector[int32_t] active_mwords
     try:
         for t in range(n_temps):
             if func.temps[t].size == 1:
@@ -2782,163 +2804,7 @@ cdef void _coalesce(Func func) except *:
         if not copy_pairs:
             return
 
-        # Union non-interfering copy-related webs (min-canonical) with an arena
-        # union-find over the dense endpoint index [0, ne). Neighbour sets are
-        # only ever consulted at copy-pair endpoints, so they hold endpoints
-        # only. The merge semantics below are load-bearing for output stability
-        # (emitted temp numbering depends on which pairs are accepted); in
-        # particular, a plain union-find with one fully-shared neighbour set
-        # per root is NOT equivalent -- it over-preserves neighbours:
-        # - ``pbase[root]`` is the web's shared neighbour bitset. An accepted
-        #   merge combines the two webs' bases plus the two PAIR ENDPOINTS'
-        #   currently-valid extras, then invalidates every member's extras.
-        # - ``pextra[endpoint]`` holds the neighbour-side updates an endpoint
-        #   receives when a web it interferes with merges (that web's
-        #   membership is added to each of its neighbours). An endpoint's
-        #   extras remain valid only until its own web next merges: each merge
-        #   stamps the root's ``wgen`` with a fresh global generation, and
-        #   validity is ``xgen[endpoint] == wgen[root]``, so invalidating all
-        #   members' extras is a single counter bump.
-        # ``pmemb[root]`` is the web's membership bitset (the neighbour-side
-        # update payload); ``uf_wmin`` tracks the min temp id per web for the
-        # canonical id.
-
-        # Dense endpoint index in ascending temp-id order.
-        endpoints = set()
-        for pair in copy_pairs:
-            endpoints.add(pair[0])
-            endpoints.add(pair[1])
-        ep_sorted = sorted(endpoints)
-        ne = <int32_t>len(ep_sorted)
-        ew = (ne + 63) >> 6
-        active_mwords.reserve(ew)
-
-        eidx = <int32_t*>malloc(<size_t>n_temps * sizeof(int32_t))
-        elist = <int32_t*>malloc(<size_t>ne * sizeof(int32_t))
-        uf_parent = <int32_t*>malloc(<size_t>ne * sizeof(int32_t))
-        uf_size = <int32_t*>malloc(<size_t>ne * sizeof(int32_t))
-        uf_wmin = <int32_t*>malloc(<size_t>ne * sizeof(int32_t))
-        wgen = <int64_t*>malloc(<size_t>ne * sizeof(int64_t))
-        xgen = <int64_t*>malloc(<size_t>ne * sizeof(int64_t))
-        pbase = <uint64_t*>calloc(<size_t>(<int64_t>ne * ew), sizeof(uint64_t))
-        pextra = <uint64_t*>calloc(<size_t>(<int64_t>ne * ew), sizeof(uint64_t))
-        pmemb = <uint64_t*>calloc(<size_t>(<int64_t>ne * ew), sizeof(uint64_t))
-        if (eidx == NULL or elist == NULL or uf_parent == NULL or uf_size == NULL
-                or uf_wmin == NULL or wgen == NULL or xgen == NULL
-                or pbase == NULL or pextra == NULL or pmemb == NULL):
-            raise MemoryError()
-
-        for t in range(n_temps):
-            eidx[t] = -1
-        for d in range(ne):
-            t = <int32_t>ep_sorted[d]
-            elist[d] = t
-            eidx[t] = d
-        for d in range(ne):
-            uf_parent[d] = d
-            uf_size[d] = 1
-            uf_wmin[d] = elist[d]
-            wgen[d] = 0
-            xgen[d] = 0
-            bs_set(&pmemb[<int64_t>d * ew], d)
-            # base = endpoint-restricted interference row of temp elist[d].
-            t = elist[d]
-            brow = &pbase[<int64_t>d * ew]
-            rowp = &adj[<int64_t>t * nw]
-            for w in range(nw):
-                word = rowp[w]
-                while word != 0:
-                    u = (w << 6) + _sonolus_ctz64(word)
-                    word &= word - 1
-                    if u != t:
-                        du = eidx[u]
-                        if du >= 0:
-                            bs_set(brow, du)
-
-        for pair in sorted(copy_pairs):
-            t = <int32_t>pair[0]
-            s = <int32_t>pair[1]
-            td = eidx[t]
-            sd = eidx[s]
-            rt0 = _uf_find(uf_parent, td)
-            # Accept test: does source interfere with target's web
-            # (base | target's currently-valid extras)?
-            if bs_get(&pbase[<int64_t>rt0 * ew], sd) or (
-                    xgen[td] == wgen[rt0] and bs_get(&pextra[<int64_t>td * ew], sd)):
-                continue
-            rs0 = _uf_find(uf_parent, sd)
-            et_valid = xgen[td] == wgen[rt0]
-            es_valid = xgen[sd] == wgen[rs0]
-            if rt0 == rs0:
-                wroot = rt0
-                wother = -1
-            else:
-                if uf_size[rt0] >= uf_size[rs0]:
-                    wroot = rt0
-                    wother = rs0
-                else:
-                    wroot = rs0
-                    wother = rt0
-                uf_parent[wother] = wroot
-                uf_size[wroot] += uf_size[wother]
-                if uf_wmin[wother] < uf_wmin[wroot]:
-                    uf_wmin[wroot] = uf_wmin[wother]
-                mrow = &pmemb[<int64_t>wroot * ew]
-                orow = &pmemb[<int64_t>wother * ew]
-                for kk in range(ew):
-                    mrow[kk] |= orow[kk]
-            # Merged base = base(rt0) | base(rs0) | both endpoints' valid extras,
-            # accumulated in pbase[wroot].
-            brow = &pbase[<int64_t>wroot * ew]
-            if wother >= 0:
-                orow = &pbase[<int64_t>wother * ew]
-                for kk in range(ew):
-                    brow[kk] |= orow[kk]
-            if et_valid:
-                xrow = &pextra[<int64_t>td * ew]
-                for kk in range(ew):
-                    brow[kk] |= xrow[kk]
-            if es_valid:
-                xrow = &pextra[<int64_t>sd * ew]
-                for kk in range(ew):
-                    brow[kk] |= xrow[kk]
-            Ggen += 1
-            wgen[wroot] = Ggen
-            # Add the merged web's membership to every neighbour's extras.
-            mrow = &pmemb[<int64_t>wroot * ew]
-            active_mwords.clear()
-            for kk in range(ew):
-                if mrow[kk] != 0:
-                    active_mwords.push_back(kk)
-            active_count = <int32_t>active_mwords.size()
-            for w in range(ew):
-                word = brow[w]
-                while word != 0:
-                    pd = (w << 6) + _sonolus_ctz64(word)
-                    word &= word - 1
-                    rp = _uf_find(uf_parent, pd)
-                    erow = &pextra[<int64_t>pd * ew]
-                    if xgen[pd] != wgen[rp]:
-                        for kk in range(ew):
-                            erow[kk] = 0
-                        xgen[pd] = wgen[rp]
-                    for ak in range(active_count):
-                        kk = active_mwords[ak]
-                        erow[kk] |= mrow[kk]
-
-        # canonical: temp id -> canonical (min) temp id, for multi-member webs only.
-        canonical = {}
-        for d in range(ne):
-            wroot = _uf_find(uf_parent, d)
-            if uf_size[wroot] >= 2:
-                canonical[elist[d]] = uf_wmin[wroot]
-
-        # Apply: rewrite scalar-temp place block_refs to their canonical temp.
-        for pid in range(func.n_places):
-            if places[pid].kind == PLACE_TEMP_SCALAR:
-                t = places[pid].block_ref
-                if t in canonical:
-                    places[pid].block_ref = <int32_t>canonical[t]
+        _merge_copies(func, copy_pairs, adj, nw)
 
         # Delete self-copies exposed by coalescing (SET(t) = GET(t)).
         for i in range(ni):
@@ -2958,16 +2824,6 @@ cdef void _coalesce(Func func) except *:
         free(scalar_mask)
         free(adj)
         free(work)
-        free(eidx)
-        free(elist)
-        free(uf_parent)
-        free(uf_size)
-        free(uf_wmin)
-        free(wgen)
-        free(xgen)
-        free(pbase)
-        free(pextra)
-        free(pmemb)
 
 
 # --------------------------------------------------------------------------
