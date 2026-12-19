@@ -1,5 +1,5 @@
 # cython: language_level=3
-"""Optimizer driver: level dispatch and the from-Func pipeline.
+"""Optimizer driver: level dispatch and the per-callback pipeline.
 
 Keeps the toolchain-proof helpers (``compiled`` / ``nogil_sum``) that
 ``tests/backend/test_opt_toolchain.py`` exercises, and wires the optimization
@@ -101,8 +101,8 @@ cdef int _level_code(object level) except -1:
     )
 
 
-cdef Func _pipeline(Func func, int level, bint allocate):
-    """Run the level-``level`` pipeline over ``func``, returning a fresh arena.
+cdef Func _pipeline(object entry, int level, object mode, object callback, bint allocate, bint from_context):
+    """Marshal the graph and run the selected pipeline, returning a fresh arena.
 
     Single authoritative description of what each level runs:
 
@@ -130,93 +130,75 @@ cdef Func _pipeline(Func func, int level, bint allocate):
     ``fuse_store_results`` embeds stores in subsequent reads that can use their
     returned values without changing evaluation order.
 
-    Midend and lowering stages return fresh arenas. Allocation and fusion
-    rewrite the final arena in place.
+    Midend passes can return their input or build a new arena. Allocation and
+    fusion rewrite the final arena in place.
 
     ``allocate=False`` returns the pre-allocation form: post-cfg_cleanup for
     minimal, post-lower_from_ssa (temps unallocated) for fast/standard.
     """
-    cdef Func cleaned
-    cdef Func ssa
-    cdef Func opt
-    cdef Func conv
-    cdef Func lowered
-    # Read the stage-timing flag once per pipeline run so later changes affect only the next run.
     cdef bint prof = _prof.enabled
     cdef long long t0 = 0
-
-    if level == LEVEL_MINIMAL:
-        if prof: t0 = _prof.now_ns()
-        cleaned = cfg_cleanup(func, False)
-        if prof: _prof.record("cfg_cleanup", _prof.now_ns() - t0)
-        if _TRACE:
-            _trace_dump(cleaned, "cfg_cleanup")
-        if allocate:
-            if prof: t0 = _prof.now_ns()
-            allocate_func(cleaned, ALLOC_BUMP)
-            if prof: _prof.record("allocate", _prof.now_ns() - t0)
-            if _TRACE:
-                _trace_dump(cleaned, "allocate(bump)")
-        return cleaned
+    # Reuse one local so a replaced arena can be reclaimed immediately.
+    cdef Func func
+    if prof: t0 = _prof.now_ns()
+    if from_context:
+        func = <Func>marshal_context(entry, mode, callback)
+    else:
+        func = <Func>marshal_in(entry, mode, callback)
+    if prof: _prof.record("marshal_in", _prof.now_ns() - t0)
 
     if prof: t0 = _prof.now_ns()
-    cleaned = cfg_cleanup(func, False)
+    func = cfg_cleanup(func, False)
     if prof: _prof.record("cfg_cleanup", _prof.now_ns() - t0)
     if _TRACE:
-        _trace_dump(cleaned, "cfg_cleanup")
-    if prof: t0 = _prof.now_ns()
-    ssa = build_ssa(cleaned)
-    if prof: _prof.record("build_ssa", _prof.now_ns() - t0)
-    if _TRACE:
-        _trace_dump(ssa, "build_ssa")
-
-    if level == LEVEL_FAST:
-        if prof: t0 = _prof.now_ns()
-        opt = midend_round(ssa, False)
-        if prof: _prof.record("midend", _prof.now_ns() - t0)
-        if _TRACE:
-            _trace_dump(opt, "midend_round")
-        if prof: t0 = _prof.now_ns()
-        lowered = lower_from_ssa(opt)
-        if prof: _prof.record("lower", _prof.now_ns() - t0)
-        if _TRACE:
-            _trace_dump(lowered, "lower_from_ssa")
+        _trace_dump(func, "cfg_cleanup")
+    if level == LEVEL_MINIMAL:
         if allocate:
             if prof: t0 = _prof.now_ns()
-            allocate_func(lowered, ALLOC_TRY_BUMP)
-            fuse_rmw(lowered)
-            fuse_copy(lowered)
-            fuse_store_results(lowered)
+            allocate_func(func, ALLOC_BUMP)
             if prof: _prof.record("allocate", _prof.now_ns() - t0)
             if _TRACE:
-                _trace_dump(lowered, "allocate(try_bump)+fuse_rmw+fuse_copy+fuse_store_results")
-        return lowered
+                _trace_dump(func, "allocate(bump)")
+        return func
 
     if prof: t0 = _prof.now_ns()
-    opt = midend_standard(ssa)
+    func = build_ssa(func)
+    if prof: _prof.record("build_ssa", _prof.now_ns() - t0)
+    if _TRACE:
+        _trace_dump(func, "build_ssa")
+
+    if prof: t0 = _prof.now_ns()
+    if level == LEVEL_FAST:
+        func = midend_round(func, False)
+    else:
+        func = midend_standard(func)
     if prof: _prof.record("midend", _prof.now_ns() - t0)
     if _TRACE:
-        _trace_dump(opt, "midend_standard")
+        _trace_dump(func, "midend_round" if level == LEVEL_FAST else "midend_standard")
+
+    if level == LEVEL_STANDARD:
+        if prof: t0 = _prof.now_ns()
+        func = if_convert(func)
+        if prof: _prof.record("if_convert", _prof.now_ns() - t0)
+        if _TRACE:
+            _trace_dump(func, "if_convert")
+
     if prof: t0 = _prof.now_ns()
-    conv = if_convert(opt)
-    if prof: _prof.record("if_convert", _prof.now_ns() - t0)
-    if _TRACE:
-        _trace_dump(conv, "if_convert")
-    if prof: t0 = _prof.now_ns()
-    lowered = lower_from_ssa(conv)
+    func = lower_from_ssa(func)
     if prof: _prof.record("lower", _prof.now_ns() - t0)
     if _TRACE:
-        _trace_dump(lowered, "lower_from_ssa")
+        _trace_dump(func, "lower_from_ssa")
     if allocate:
         if prof: t0 = _prof.now_ns()
-        allocate_func(lowered, ALLOC_PACKING)
-        fuse_rmw(lowered)
-        fuse_copy(lowered)
-        fuse_store_results(lowered)
+        allocate_func(func, ALLOC_TRY_BUMP if level == LEVEL_FAST else ALLOC_PACKING)
+        fuse_rmw(func)
+        fuse_copy(func)
+        fuse_store_results(func)
         if prof: _prof.record("allocate", _prof.now_ns() - t0)
         if _TRACE:
-            _trace_dump(lowered, "allocate(packing)+fuse_rmw+fuse_copy+fuse_store_results")
-    return lowered
+            strategy = "try_bump" if level == LEVEL_FAST else "packing"
+            _trace_dump(func, f"allocate({strategy})+fuse_rmw+fuse_copy+fuse_store_results")
+    return func
 
 
 # --------------------------------------------------------------------------
@@ -233,10 +215,7 @@ def run_pipeline_cfg(entry, level, mode=None, callback=None, allocate=True):
     cdef int lvl = _level_code(level)
     cdef bint prof = _prof.enabled
     cdef long long t0 = 0
-    if prof: t0 = _prof.now_ns()
-    cdef Func func = <Func>marshal_in(entry, mode, callback)
-    if prof: _prof.record("marshal_in", _prof.now_ns() - t0)
-    cdef Func result = _pipeline(func, lvl, allocate)
+    cdef Func result = _pipeline(entry, lvl, mode, callback, allocate, False)
     if prof: t0 = _prof.now_ns()
     bb = to_basic_blocks(result)
     if prof: _prof.record("marshal_out", _prof.now_ns() - t0)
@@ -248,10 +227,7 @@ def optimize_and_finalize_cfg(entry, level, mode=None, callback=None):
     cdef int lvl = _level_code(level)
     cdef bint prof = _prof.enabled
     cdef long long t0 = 0
-    if prof: t0 = _prof.now_ns()
-    cdef Func func = <Func>marshal_in(entry, mode, callback)
-    if prof: _prof.record("marshal_in", _prof.now_ns() - t0)
-    cdef Func result = _pipeline(func, lvl, True)
+    cdef Func result = _pipeline(entry, lvl, mode, callback, True, False)
     if prof: t0 = _prof.now_ns()
     node = emit_func(result)
     if prof: _prof.record("emit", _prof.now_ns() - t0)
@@ -263,10 +239,7 @@ def optimize_and_finalize_context(entry, level, mode=None, callback=None):
     cdef int lvl = _level_code(level)
     cdef bint prof = _prof.enabled
     cdef long long t0 = 0
-    if prof: t0 = _prof.now_ns()
-    cdef Func func = <Func>marshal_context(entry, mode, callback)
-    if prof: _prof.record("marshal_in", _prof.now_ns() - t0)
-    cdef Func result = _pipeline(func, lvl, True)
+    cdef Func result = _pipeline(entry, lvl, mode, callback, True, True)
     if prof: t0 = _prof.now_ns()
     node = emit_func(result)
     if prof: _prof.record("emit", _prof.now_ns() - t0)

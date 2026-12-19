@@ -7,7 +7,7 @@ optimizer passes operate on in nogil regions.
 """
 
 from libc.stdint cimport INT32_MAX, SIZE_MAX, int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
-from libc.stdlib cimport free, realloc
+from libc.stdlib cimport free, malloc, realloc
 from libc.string cimport memcpy
 from libc.math cimport isinf, isnan
 
@@ -393,6 +393,32 @@ cdef class Func:
             raise MemoryError()
         self._const_intern.vals[it] = cid
         return cid
+
+    cdef int _copy_pools(self, Func src, bint copy_temps) except -1:
+        # New arenas preserve constant ids. Lowering and out_of_ssa plan their own
+        # temporaries before copying, so leave those names and ids alone.
+        if self.consts != NULL or (copy_temps and self.temps != NULL):
+            raise RuntimeError("Cannot copy over an existing arena pool")
+        if src.n_consts > 0:
+            self.consts = <double*>malloc(<size_t>src.n_consts * sizeof(double))
+            if self.consts == NULL:
+                raise MemoryError()
+            memcpy(self.consts, src.consts, <size_t>src.n_consts * sizeof(double))
+            self.n_consts = self.cap_consts = src.n_consts
+            self._rebuild_const_intern()
+        if copy_temps:
+            if src.n_temps > 0:
+                self.temps = <TempInfo*>malloc(<size_t>src.n_temps * sizeof(TempInfo))
+                if self.temps == NULL:
+                    raise MemoryError()
+                memcpy(self.temps, src.temps, <size_t>src.n_temps * sizeof(TempInfo))
+                self.n_temps = self.cap_temps = src.n_temps
+            self.names = list(src.names)
+        self._block_enum_by_id = dict(src._block_enum_by_id)
+        self.blocks_type = src.blocks_type
+        self.callback = src.callback
+        self._block_map = dict(src._block_map)
+        return 0
 
     cdef int _rebuild_const_intern(self) except -1:
         # Rebuild the bit-pattern -> const-id map from the (already-populated)
@@ -859,6 +885,8 @@ cdef class Func:
             for e in sorted(pyb.outgoing, key=_edge_sort_key):
                 self._push_edge(bid, <int32_t>block_id[e.dst], e.cond)
             self.blocks[bid].edge_count = self.n_edges - self.blocks[bid].edge_start
+        self._temp_intern.clear()
+        self._place_intern.clear()
         return 0
 
     cdef int _marshal_context(self, object entry, object mode, object callback) except -1:
@@ -893,6 +921,8 @@ cdef class Func:
             for condition, target in _ordered_context_edges(context, _context_emit_sort_key):
                 self._push_edge(bid, <int32_t>context_id[target], condition)
             self.blocks[bid].edge_count = self.n_edges - self.blocks[bid].edge_start
+        self._temp_intern.clear()
+        self._place_intern.clear()
         return 0
 
     # -- marshal out -------------------------------------------------------

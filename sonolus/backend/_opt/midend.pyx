@@ -84,7 +84,6 @@ from sonolus.backend._opt.ir cimport (
     PLACE_TEMP_SIZE0,
     PLACE_RUNTIME_CONST,
     PLACE_WRITABLE,
-    TempInfo,
     _next_capacity,
 )
 from sonolus.backend._opt._ops_gen cimport (
@@ -978,31 +977,7 @@ cdef class _Cleaner:
         dst.cap_blocks = nb_out
         dst.entry_block = 0
 
-        # consts and temps carry over 1:1 so const/temp ids stay valid on copy.
-        if src.n_consts > 0:
-            dst.consts = <double*>malloc(<size_t>src.n_consts * sizeof(double))
-            if dst.consts == NULL:
-                raise MemoryError()
-            memcpy(dst.consts, src.consts, <size_t>src.n_consts * sizeof(double))
-        dst.n_consts = src.n_consts
-        dst.cap_consts = src.n_consts
-        dst._rebuild_const_intern()
-
-        if src.n_temps > 0:
-            dst.temps = <TempInfo*>malloc(<size_t>src.n_temps * sizeof(TempInfo))
-            if dst.temps == NULL:
-                raise MemoryError()
-            memcpy(dst.temps, src.temps, <size_t>src.n_temps * sizeof(TempInfo))
-        dst.n_temps = src.n_temps
-        dst.cap_temps = src.n_temps
-        dst.names = list(src.names)
-        dst._temp_intern = dict(src._temp_intern)
-
-        # boundary metadata needed by the exporter (enum block reproduction).
-        dst._block_enum_by_id = dict(src._block_enum_by_id)
-        dst.blocks_type = src.blocks_type
-        dst.callback = src.callback
-        dst._block_map = dict(src._block_map)
+        dst._copy_pools(src, True)
 
         cdef vector[int32_t] head2idx = vector[int32_t](self.nb, -1)
         for k in range(nb_out):
@@ -1718,28 +1693,7 @@ cdef class _SSABuilder:
                 iv = _mapped_ssa_index(newidx, self._resolve(iv))
             dst._add_place(<uint8_t>kind, <uint8_t>self.sp_flags[spid], br, iv, <int32_t>self.sp_offset[spid])
 
-        # consts + temps carry over 1:1 (const/temp ids stay valid).
-        if src.n_consts > 0:
-            dst.consts = <double*>malloc(<size_t>src.n_consts * sizeof(double))
-            if dst.consts == NULL:
-                raise MemoryError()
-            memcpy(dst.consts, src.consts, <size_t>src.n_consts * sizeof(double))
-        dst.n_consts = src.n_consts
-        dst.cap_consts = src.n_consts
-        dst._rebuild_const_intern()
-        if src.n_temps > 0:
-            dst.temps = <TempInfo*>malloc(<size_t>src.n_temps * sizeof(TempInfo))
-            if dst.temps == NULL:
-                raise MemoryError()
-            memcpy(dst.temps, src.temps, <size_t>src.n_temps * sizeof(TempInfo))
-        dst.n_temps = src.n_temps
-        dst.cap_temps = src.n_temps
-        dst.names = list(src.names)
-        dst._temp_intern = dict(src._temp_intern)
-        dst._block_enum_by_id = dict(src._block_enum_by_id)
-        dst.blocks_type = src.blocks_type
-        dst.callback = src.callback
-        dst._block_map = dict(src._block_map)
+        dst._copy_pools(src, True)
 
         # blocks + instrs + args.
         dst.blocks = <BlockInfo*>malloc(<size_t>(nbd if nbd > 0 else 1) * sizeof(BlockInfo))
@@ -2207,19 +2161,7 @@ cdef class _UnSSA:
         self._analyze()
         self._plan()
 
-        # consts carry over 1:1 (const ids stay valid for OPX_CONST aux).
-        if src.n_consts > 0:
-            dst.consts = <double*>malloc(<size_t>src.n_consts * sizeof(double))
-            if dst.consts == NULL:
-                raise MemoryError()
-            memcpy(dst.consts, src.consts, <size_t>src.n_consts * sizeof(double))
-        dst.n_consts = src.n_consts
-        dst.cap_consts = src.n_consts
-        dst._rebuild_const_intern()
-        dst._block_enum_by_id = dict(src._block_enum_by_id)
-        dst.blocks_type = src.blocks_type
-        dst.callback = src.callback
-        dst._block_map = dict(src._block_map)
+        dst._copy_pools(src, False)
         dst.is_ssa = False
 
         cdef int32_t n_out = self.n_out
@@ -3047,28 +2989,7 @@ def _build_compacted(Func src, list order, list keep_instr, dict const_override,
     for k in range(nb_new):
         newblk[<int32_t>order[k]] = k
 
-    # consts / temps carry over 1:1 (ids preserved); override consts interned on top.
-    if src.n_consts > 0:
-        dst.consts = <double*>malloc(<size_t>src.n_consts * sizeof(double))
-        if dst.consts == NULL:
-            raise MemoryError()
-        memcpy(dst.consts, src.consts, <size_t>src.n_consts * sizeof(double))
-    dst.n_consts = src.n_consts
-    dst.cap_consts = src.n_consts
-    dst._rebuild_const_intern()
-    if src.n_temps > 0:
-        dst.temps = <TempInfo*>malloc(<size_t>src.n_temps * sizeof(TempInfo))
-        if dst.temps == NULL:
-            raise MemoryError()
-        memcpy(dst.temps, src.temps, <size_t>src.n_temps * sizeof(TempInfo))
-    dst.n_temps = src.n_temps
-    dst.cap_temps = src.n_temps
-    dst.names = list(src.names)
-    dst._temp_intern = dict(src._temp_intern)
-    dst._block_enum_by_id = dict(src._block_enum_by_id)
-    dst.blocks_type = src.blocks_type
-    dst.callback = src.callback
-    dst._block_map = dict(src._block_map)
+    dst._copy_pools(src, True)
     dst.is_ssa = True
 
     override_cinfo = {}
@@ -4144,28 +4065,7 @@ def _emit_from_model(Func src, list pblocks, int entry_pb):
     for k in range(nb_new):
         new_bid[<int32_t>rpo[k]] = k
 
-    # --- consts / temps / names carry over 1:1 (ids preserved) ---
-    if src.n_consts > 0:
-        dst.consts = <double*>malloc(<size_t>src.n_consts * sizeof(double))
-        if dst.consts == NULL:
-            raise MemoryError()
-        memcpy(dst.consts, src.consts, <size_t>src.n_consts * sizeof(double))
-    dst.n_consts = src.n_consts
-    dst.cap_consts = src.n_consts
-    dst._rebuild_const_intern()
-    if src.n_temps > 0:
-        dst.temps = <TempInfo*>malloc(<size_t>src.n_temps * sizeof(TempInfo))
-        if dst.temps == NULL:
-            raise MemoryError()
-        memcpy(dst.temps, src.temps, <size_t>src.n_temps * sizeof(TempInfo))
-    dst.n_temps = src.n_temps
-    dst.cap_temps = src.n_temps
-    dst.names = list(src.names)
-    dst._temp_intern = dict(src._temp_intern)
-    dst._block_enum_by_id = dict(src._block_enum_by_id)
-    dst.blocks_type = src.blocks_type
-    dst.callback = src.callback
-    dst._block_map = dict(src._block_map)
+    dst._copy_pools(src, True)
     dst.is_ssa = True
 
     # --- edges (block-by-block in RPO) + per-dst incoming (new-edge-index order) ---
@@ -5175,6 +5075,7 @@ def _run_sccp(Func f):
     order, keep_instr, const_override, out_spec, changed = sc.decisions()
     if not changed:
         return (f, False)
+    sc = None  # Release the lattice and use lists before allocating the new arena.
     newf = _build_compacted(f, order, keep_instr, const_override, out_spec)
     # Edge pruning can leave single-operand phis; collapse them so SCCP's SSA
     # output has no degenerate phis (the dead phi instrs are dropped by DCE).
@@ -5379,12 +5280,11 @@ def _midend_pass(Func func):
 
 
 cdef Func midend_round(Func func, bint allow_repeat):
-    res = _midend_pass(func)
-    cdef Func cur = <Func>res[0]
-    cdef bint ch = <bint>res[1]
+    cdef Func cur
+    cdef bint ch
+    cur, ch = _midend_pass(func)
     if allow_repeat and ch:
-        res = _midend_pass(cur)
-        cur = <Func>res[0]
+        cur, ch = _midend_pass(cur)
     return cur
 
 
@@ -5392,18 +5292,13 @@ cdef Func midend_standard(Func func):
     # Standard (-O2) mid-end round: core (SCCP -> GVN -> DCE) -> LICM ->
     # rewrite_switch, then repeat the core ONCE if the core, LICM, or
     # rewrite_switch changed anything. LICM and rewrite_switch themselves run once.
-    res = _midend_pass(func)
-    cdef Func cur = <Func>res[0]
-    cdef bint ch = <bint>res[1]
-    lres = _run_licm(cur)
-    cur = <Func>lres[0]
-    cdef bint lch = <bint>lres[1]
-    rres = _run_rewrite_switch(cur)
-    cur = <Func>rres[0]
-    cdef bint rch = <bint>rres[1]
+    cdef Func cur
+    cdef bint ch, lch, rch
+    cur, ch = _midend_pass(func)
+    cur, lch = _run_licm(cur)
+    cur, rch = _run_rewrite_switch(cur)
     if ch or lch or rch:
-        res = _midend_pass(cur)
-        cur = <Func>res[0]
+        cur, ch = _midend_pass(cur)
     return cur
 
 

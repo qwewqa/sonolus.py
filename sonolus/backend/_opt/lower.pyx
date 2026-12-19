@@ -60,7 +60,6 @@ from sonolus.backend._opt.ir cimport (
     PLACE_TEMP_SIZE0,
     PLACE_WRITABLE,
     PlaceInfo,
-    TempInfo,
 )
 from sonolus.backend._opt._ops_gen cimport (
     OP_Add,
@@ -1301,7 +1300,6 @@ cdef void fuse_copy(Func func) except *:
             func.places[i].index_val = remap[func.places[i].index_val]
         if func.places[i].kind == PLACE_DYNAMIC_BLOCK:
             func.places[i].block_ref = remap[func.places[i].block_ref]
-    func._place_intern.clear()
 
 
 cdef int32_t _store_result_get_op(uint16_t op) noexcept nogil:
@@ -2536,18 +2534,7 @@ cdef class _Lower:
         self._analyze()
         self._plan()
 
-        if src.n_consts > 0:
-            dst.consts = <double*>malloc(<size_t>src.n_consts * sizeof(double))
-            if dst.consts == NULL:
-                raise MemoryError()
-            memcpy(dst.consts, src.consts, <size_t>src.n_consts * sizeof(double))
-        dst.n_consts = src.n_consts
-        dst.cap_consts = src.n_consts
-        dst._rebuild_const_intern()  # rebuild the bits->id map from the copied pool
-        dst._block_enum_by_id = dict(src._block_enum_by_id)
-        dst.blocks_type = src.blocks_type
-        dst.callback = src.callback
-        dst._block_map = dict(src._block_map)
+        dst._copy_pools(src, False)
         dst.is_ssa = False
 
         cdef int32_t n_out = self.n_out
@@ -2969,8 +2956,7 @@ cdef Func lower_from_ssa(Func func):
     emission (``_Lower``), then final-schedule coalescing, phi-free cfg_cleanup
     (RPO layout), and normalize_switch. Ready for ``allocate_func`` + emission.
     """
-    cdef _Lower lo = _Lower(func)
-    cdef Func lowered = <Func>lo.build()
+    cdef Func lowered = <Func>_Lower(func).build()
     _coalesce(lowered)
     cdef Func cleaned = cfg_cleanup(lowered, True)
     _normalize_switch(cleaned)
@@ -3346,28 +3332,7 @@ cdef class _IfConv:
         for k in range(nb_new):
             newblk[<int32_t>new_order[k]] = k
 
-        # consts / temps / meta carry over 1:1 (ids preserved).
-        if src.n_consts > 0:
-            dst.consts = <double*>malloc(<size_t>src.n_consts * sizeof(double))
-            if dst.consts == NULL:
-                raise MemoryError()
-            memcpy(dst.consts, src.consts, <size_t>src.n_consts * sizeof(double))
-        dst.n_consts = src.n_consts
-        dst.cap_consts = src.n_consts
-        dst._rebuild_const_intern()  # rebuild the bits->id map from the copied pool
-        if src.n_temps > 0:
-            dst.temps = <TempInfo*>malloc(<size_t>src.n_temps * sizeof(TempInfo))
-            if dst.temps == NULL:
-                raise MemoryError()
-            memcpy(dst.temps, src.temps, <size_t>src.n_temps * sizeof(TempInfo))
-        dst.n_temps = src.n_temps
-        dst.cap_temps = src.n_temps
-        dst.names = list(src.names)
-        dst._temp_intern = dict(src._temp_intern)
-        dst._block_enum_by_id = dict(src._block_enum_by_id)
-        dst.blocks_type = src.blocks_type
-        dst.callback = src.callback
-        dst._block_map = dict(src._block_map)
+        dst._copy_pools(src, True)
         dst.is_ssa = True
 
         # Intern each equality-form C into the fresh const pool.

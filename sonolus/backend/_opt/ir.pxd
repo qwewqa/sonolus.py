@@ -327,6 +327,7 @@ cdef class Func:
     cdef int32_t _alloc_instr(self) except -1
     cdef int32_t _emit(self, uint16_t op, uint8_t flags, int32_t block, int32_t aux, list arg_vids) except -1
     cdef int32_t _intern_const(self, double d) except -1
+    cdef int _copy_pools(self, Func src, bint copy_temps) except -1
     cdef int _rebuild_const_intern(self) except -1
     cdef int32_t _add_temp(self, object name, int32_t size) except -1
     cdef int32_t _add_place(self, uint8_t kind, uint8_t flags, int32_t block_ref,
