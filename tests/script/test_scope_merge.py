@@ -19,7 +19,7 @@ from sonolus.script.internal.context import (
     ProjectContextState,
     Scope,
     ValueBinding,
-    _binding_was_read,
+    _unread_binding_ids,
     ctx,
     using_ctx,
 )
@@ -213,13 +213,14 @@ def test_distinct_bindings_of_same_reference_get_fresh_directed_read_tracking():
     assert first.scope.get_value("item") is value
     assert first_binding.read_count == 1
     assert merged.read_count == 0
-    assert not _binding_was_read(merged)
+    assert _unread_binding_ids(merged) == {id(merged)}
+    assert _unread_binding_ids(second_binding) == {id(second_binding), id(merged)}
 
     assert target.scope.get_value("item") is value
     assert merged.read_count == 1
     assert first_binding.read_count == 1
     assert second_binding.read_count == 0
-    assert _binding_was_read(second_binding)
+    assert _unread_binding_ids(second_binding) is None
 
 
 def test_merge_hook_uses_snapshot_key_order_and_observes_mutated_later_binding():
