@@ -27,22 +27,19 @@ and test trees with no shared sub-values. That makes the pass structure-only:
 it never rewrites instructions, it reorganizes the *block/edge graph* and records
 which source blocks' statement trees feed each output block (a "chain").
 
-A logical graph is built over the source block ids:
+The logical graph uses source block ids.
 
-* ``alive``/``is_head`` -- a live output block is a "head"; a source block merged
-  into another head (single-pred/succ chain merge) is killed.
-* per head, a *chain* of source block ids (linked-list node pool): the output
-  block's statements are the concatenation of the chain members' statements and
-  its test/edges come from the chain *tail*.
-* a flat array of logical edges ``(src_head, dst_head, cond)``; parallel edges
-  between a head pair are legal (see the edge-shape contract in ir.pxd).
+* A live output block is a "head". When a block is merged into its predecessor,
+  only the predecessor stays live.
+* A chain of source block ids supplies the statements in order. The last
+  member supplies the test.
+* Each head owns a contiguous slice of outgoing edges. Parallel edges are
+  legal (see the edge-shape contract in ir.pxd).
 
-Transformations run to a fixpoint (each is monotone or bounded, so the pass
-terminates and is deterministic -- everything iterates ids in order, no set
-iteration):
+The following transformations run to a fixpoint.
 
 * constant-test fold (pick the edge a constant test selects),
-* parallel-edge dedup (dict-keyed-by-cond model),
+* parallel-edge deduplication by condition,
 * empty-block threading (forwarder elimination),
 * single-pred/single-succ chain merge,
 * bounded tail-duplication of <=1-statement blocks into single-uncond preds
@@ -85,7 +82,6 @@ from sonolus.backend._opt.ir cimport (
     PLACE_TEMP_SIZE0,
     PLACE_RUNTIME_CONST,
     PLACE_WRITABLE,
-    _next_capacity,
 )
 from sonolus.backend._opt._ops_gen cimport (
     OPX_CONST,
@@ -200,69 +196,47 @@ cdef inline bint _bake_const_index(Func src, int32_t* off, int32_t* iv) noexcept
     return _bake_index_value(src.consts[src.instrs[iv[0]].aux], off, iv)
 
 
+cdef struct _ChainNode:
+    int32_t block
+    int32_t next
+
+
+cdef struct _Successor:
+    int32_t dst
+    uint8_t kind
+    uint8_t is_int
+    double cond
+
+
+cdef struct _CleanupBlock:
+    int32_t tail
+    int32_t edge_start
+    int32_t edge_count
+    int32_t redirect
+    uint8_t alive
+    uint8_t statements  # saturated at two for threading and tail duplication
+    uint8_t incoming  # saturated at two for single-predecessor merges
+
+
 cdef class _Cleaner:
-    """Logical-graph CFG-cleanup working state over one source ``Func``."""
+    """Logical graph over source block ids.
+
+    Each chain starts at its head's block id. A merge takes over the
+    successor's edge slice. Tail duplication appends a copy to the pool.
+    """
 
     cdef Func src
     cdef bint phi_safe
-    cdef int32_t nb                 # source block count
-
-    cdef uint8_t* alive             # [nb]  block still live
-    cdef uint8_t* is_head           # [nb]  block is a chain head (an output block)
-    cdef int32_t* nstmt             # [nb]  statement (FLAG_STMT_ROOT) count per source block
-
-    # chain-node pool: node k -> (source block cn_src[k], next node cn_next[k]).
-    cdef int32_t* cn_src
-    cdef int32_t* cn_next
-    cdef int32_t n_cn
-    cdef int32_t cap_cn
-    cdef int32_t* chain_head        # [nb]  first chain node of a head
-    cdef int32_t* chain_tail        # [nb]  last chain node of a head
-
-    # flat logical-edge arrays.
-    cdef int32_t* e_src
-    cdef int32_t* e_dst
-    cdef uint8_t* e_ck              # EDGE_COND_NONE / EDGE_COND_VALUE
-    cdef uint8_t* e_ci              # cond-is-int display bit
-    cdef double* e_cond
-    cdef uint8_t* e_alive
-    cdef int32_t n_e
-    cdef int32_t cap_e
-
-    # Per-head edge adjacency (append-only intrusive lists into one node pool), so
-    # every transform iterates a head's own edges instead of rescanning all n_e,
-    # making one iteration O(nb + ne) rather than a naive O(nb * ne) rescan.
-    # out_first/out_last bucket alive+stale edge ids by e_src; in_first/in_last by
-    # e_dst. Entries are never removed: a kill (e_alive=0) or a redirect (e_src/e_dst
-    # rewritten, with a fresh node appended to the new head's list) just leaves a
-    # stale node behind, which consumers skip by re-checking e_alive and
-    # e_src/e_dst == h. Appending at the tail keeps each head's live edges in
-    # ascending edge-index order (merge/taildup only ever add edges to a
-    # single-successor head, so a multi-edge switch head keeps its original order).
-    cdef int32_t* adj_edge          # node -> edge id
-    cdef int32_t* adj_next          # node -> next node (-1 = end of list)
-    cdef int32_t n_adj
-    cdef int32_t cap_adj
-    cdef int32_t* out_first         # [nb]  first out-adjacency node of a head (by e_src)
-    cdef int32_t* out_last          # [nb]
-    cdef int32_t* in_first          # [nb]  first in-adjacency node of a head (by e_dst)
-    cdef int32_t* in_last           # [nb]
-
+    cdef int32_t nb
     cdef int32_t entry_head
-    # (head,target) pairs already tail-duped, keyed h*nb + c as a uint64 (nb*nb
-    # overflows int32 at nb >= ~46341). A khash set rather than a dense nb*nb byte
-    # matrix: the fired pairs are bounded by tail-dups actually performed, so the
-    # dense form paid quadratic commit charge for a sparse membership set. Lookups
-    # only, never iterated.
-    cdef kh_i64i32_t* tailduped
+    cdef vector[_CleanupBlock] blocks
+    cdef vector[_ChainNode] chain
+    cdef vector[_Successor] edges
+    cdef kh_i64i32_t* tailduped  # (head, target) pairs already duplicated
 
-    # Cached raw C pointers into the (read-only) source arena, so the nogil
-    # transform passes never touch the ``self.src`` Python object attribute.
     cdef Instr* src_instrs
     cdef BlockInfo* src_blocks
     cdef double* src_consts
-
-    # ---- construction ------------------------------------------------------
 
     def __cinit__(self, Func src, bint phi_safe):
         self.src = src
@@ -271,605 +245,319 @@ cdef class _Cleaner:
         self.src_consts = src.consts
         self.phi_safe = phi_safe
         self.nb = src.n_blocks
-        self.alive = NULL
-        self.is_head = NULL
-        self.nstmt = NULL
-        self.cn_src = NULL
-        self.cn_next = NULL
-        self.n_cn = 0
-        self.cap_cn = 0
-        self.chain_head = NULL
-        self.chain_tail = NULL
-        self.e_src = NULL
-        self.e_dst = NULL
-        self.e_ck = NULL
-        self.e_ci = NULL
-        self.e_cond = NULL
-        self.e_alive = NULL
-        self.n_e = 0
-        self.cap_e = 0
-        self.adj_edge = NULL
-        self.adj_next = NULL
-        self.n_adj = 0
-        self.cap_adj = 0
-        self.out_first = NULL
-        self.out_last = NULL
-        self.in_first = NULL
-        self.in_last = NULL
         self.entry_head = src.entry_block
-        self.tailduped = NULL
-        self._build()
-
-    def __dealloc__(self):
-        free(self.alive)
-        free(self.is_head)
-        free(self.nstmt)
-        free(self.cn_src)
-        free(self.cn_next)
-        free(self.chain_head)
-        free(self.chain_tail)
-        free(self.e_src)
-        free(self.e_dst)
-        free(self.e_ck)
-        free(self.e_ci)
-        free(self.e_cond)
-        free(self.e_alive)
-        free(self.adj_edge)
-        free(self.adj_next)
-        free(self.out_first)
-        free(self.out_last)
-        free(self.in_first)
-        free(self.in_last)
-        kh_destroy_i64i32(self.tailduped)  # NULL-safe
-
-    cdef int32_t _ensure_edge_cap(self, int32_t need) except -1 nogil:
-        # The edge arrays share cap_e and must grow together.
-        if need <= self.cap_e:
-            return 0
-        cdef int32_t nc = _next_capacity(self.cap_e, need, sizeof(double))
-        cdef int32_t* p_i32
-        cdef uint8_t* p_u8
-        cdef double* p_dbl
-        # realloc into a temporary and only publish the field on success, so a
-        # failing realloc leaves the field pointing at the still-owned old buffer
-        # (rather than the ``p = realloc(p, ...)`` anti-pattern that leaks it).
-        p_i32 = <int32_t*>realloc(self.e_src, <size_t>nc * sizeof(int32_t))
-        if p_i32 == NULL:
-            with gil:
-                raise MemoryError()
-        self.e_src = p_i32
-        p_i32 = <int32_t*>realloc(self.e_dst, <size_t>nc * sizeof(int32_t))
-        if p_i32 == NULL:
-            with gil:
-                raise MemoryError()
-        self.e_dst = p_i32
-        p_u8 = <uint8_t*>realloc(self.e_ck, <size_t>nc * sizeof(uint8_t))
-        if p_u8 == NULL:
-            with gil:
-                raise MemoryError()
-        self.e_ck = p_u8
-        p_u8 = <uint8_t*>realloc(self.e_ci, <size_t>nc * sizeof(uint8_t))
-        if p_u8 == NULL:
-            with gil:
-                raise MemoryError()
-        self.e_ci = p_u8
-        p_dbl = <double*>realloc(self.e_cond, <size_t>nc * sizeof(double))
-        if p_dbl == NULL:
-            with gil:
-                raise MemoryError()
-        self.e_cond = p_dbl
-        p_u8 = <uint8_t*>realloc(self.e_alive, <size_t>nc * sizeof(uint8_t))
-        if p_u8 == NULL:
-            with gil:
-                raise MemoryError()
-        self.e_alive = p_u8
-        self.cap_e = nc
-        return 0
-
-    cdef int32_t _add_edge(self, int32_t s, int32_t d, uint8_t ck, uint8_t ci, double cond) except -1 nogil:
-        cdef int32_t k = self.n_e
-        self._ensure_edge_cap(k + 1)
-        self.e_src[k] = s
-        self.e_dst[k] = d
-        self.e_ck[k] = ck
-        self.e_ci[k] = ci
-        self.e_cond[k] = cond
-        self.e_alive[k] = 1
-        self.n_e = k + 1
-        self._push_out(s, k)
-        self._push_in(d, k)
-        return 0
-
-    # ---- adjacency-list pool (append-only; see the field comment) --------------
-
-    cdef int32_t _adj_alloc(self, int32_t edge) except -1 nogil:
-        cdef int32_t k = self.n_adj
-        cdef int32_t nc
-        cdef int32_t* p
-        if k + 1 > self.cap_adj:
-            nc = _next_capacity(self.cap_adj, k + 1, sizeof(int32_t))
-            p = <int32_t*>realloc(self.adj_edge, <size_t>nc * sizeof(int32_t))
-            if p == NULL:
-                with gil:
-                    raise MemoryError()
-            self.adj_edge = p
-            p = <int32_t*>realloc(self.adj_next, <size_t>nc * sizeof(int32_t))
-            if p == NULL:
-                with gil:
-                    raise MemoryError()
-            self.adj_next = p
-            self.cap_adj = nc
-        self.adj_edge[k] = edge
-        self.adj_next[k] = -1
-        self.n_adj = k + 1
-        return k
-
-    cdef int32_t _push_out(self, int32_t h, int32_t edge) except -1 nogil:
-        cdef int32_t node = self._adj_alloc(edge)
-        if self.out_first[h] == -1:
-            self.out_first[h] = node
-        else:
-            self.adj_next[self.out_last[h]] = node
-        self.out_last[h] = node
-        return 0
-
-    cdef int32_t _push_in(self, int32_t d, int32_t edge) except -1 nogil:
-        cdef int32_t node = self._adj_alloc(edge)
-        if self.in_first[d] == -1:
-            self.in_first[d] = node
-        else:
-            self.adj_next[self.in_last[d]] = node
-        self.in_last[d] = node
-        return 0
-
-    cdef int32_t _new_cn(self, int32_t src_block) except -1 nogil:
-        cdef int32_t k = self.n_cn
-        cdef int32_t nc
-        cdef int32_t* p_i32
-        if k + 1 > self.cap_cn:
-            nc = _next_capacity(self.cap_cn, k + 1, sizeof(int32_t))
-            p_i32 = <int32_t*>realloc(self.cn_src, <size_t>nc * sizeof(int32_t))
-            if p_i32 == NULL:
-                with gil:
-                    raise MemoryError()
-            self.cn_src = p_i32
-            p_i32 = <int32_t*>realloc(self.cn_next, <size_t>nc * sizeof(int32_t))
-            if p_i32 == NULL:
-                with gil:
-                    raise MemoryError()
-            self.cn_next = p_i32
-            self.cap_cn = nc
-        self.cn_src[k] = src_block
-        self.cn_next[k] = -1
-        self.n_cn = k + 1
-        return k
-
-    cdef void _build(self) except *:
-        cdef Func src = self.src
-        cdef int32_t nb = self.nb
-        cdef int32_t b, i, node
-
-        self.alive = <uint8_t*>calloc(nb, sizeof(uint8_t))
-        self.is_head = <uint8_t*>calloc(nb, sizeof(uint8_t))
-        self.nstmt = <int32_t*>calloc(nb, sizeof(int32_t))
-        self.chain_head = <int32_t*>malloc(<size_t>nb * sizeof(int32_t))
-        self.chain_tail = <int32_t*>malloc(<size_t>nb * sizeof(int32_t))
-        self.out_first = <int32_t*>malloc(<size_t>nb * sizeof(int32_t))
-        self.out_last = <int32_t*>malloc(<size_t>nb * sizeof(int32_t))
-        self.in_first = <int32_t*>malloc(<size_t>nb * sizeof(int32_t))
-        self.in_last = <int32_t*>malloc(<size_t>nb * sizeof(int32_t))
-        # The tail-dup firing set is only read by _taildup, which is skipped
-        # entirely when phi_safe -- so allocate it lazily and never pay for it on
-        # the phi_safe path (e.g. lower_from_ssa).
+        if self.entry_head < 0 or self.entry_head >= self.nb:
+            raise ValueError("Invalid entry block")
         if not self.phi_safe:
             self.tailduped = kh_init_i64i32()
             if self.tailduped == NULL:
                 raise MemoryError()
-        if (self.alive == NULL or self.is_head == NULL or self.nstmt == NULL
-                or self.chain_head == NULL or self.chain_tail == NULL
-                or self.out_first == NULL or self.out_last == NULL
-                or self.in_first == NULL or self.in_last == NULL):
-            raise MemoryError()
 
-        # statement counts + one-element chain + empty adjacency lists per block.
-        for b in range(nb):
-            self.nstmt[b] = 0
+        cdef int32_t b, i
+        cdef Edge edge
+        cdef _CleanupBlock* block
+        self.blocks.resize(self.nb)
+        self.chain.resize(self.nb)
+        self.edges.resize(src.n_edges)
+        for b in range(self.nb):
+            block = &self.blocks[b]
+            block.alive = 1
+            block.redirect = b
+            block.tail = b
+            self.chain[b] = _ChainNode(b, -1)
+            block.edge_start = src.blocks[b].edge_start
+            block.edge_count = src.blocks[b].edge_count
+            block.statements = 0
             for i in range(src.blocks[b].instr_start, src.blocks[b].instr_start + src.blocks[b].instr_count):
                 if src.instrs[i].flags & FLAG_STMT_ROOT:
-                    self.nstmt[b] += 1
-            node = self._new_cn(b)
-            self.chain_head[b] = node
-            self.chain_tail[b] = node
-            self.out_first[b] = -1
-            self.out_last[b] = -1
-            self.in_first[b] = -1
-            self.in_last[b] = -1
-
-        # reachability from entry over source edges.
-        cdef int32_t* stack = <int32_t*>malloc(<size_t>nb * sizeof(int32_t))
-        if stack == NULL:
-            raise MemoryError()
-        cdef int32_t sp = 0
-        cdef int32_t cur, d
-        self.alive[self.entry_head] = 1
-        stack[sp] = self.entry_head
-        sp += 1
-        while sp > 0:
-            sp -= 1
-            cur = stack[sp]
-            for i in range(src.blocks[cur].edge_start, src.blocks[cur].edge_start + src.blocks[cur].edge_count):
-                d = src.edges[i].dst
-                if not self.alive[d]:
-                    self.alive[d] = 1
-                    stack[sp] = d
-                    sp += 1
-        free(stack)
-
-        for b in range(nb):
-            self.is_head[b] = self.alive[b]
-
-        # copy source edges between reachable blocks into the logical-edge array.
+                    block.statements += 1
+                    if block.statements == 2:
+                        break
         for i in range(src.n_edges):
-            b = src.edges[i].src
-            d = src.edges[i].dst
-            if self.alive[b] and self.alive[d]:
-                self._add_edge(b, d, src.edges[i].cond_kind, src.edges[i].cond_is_int, src.edges[i].cond)
+            edge = src.edges[i]
+            self.edges[i] = _Successor(edge.dst, edge.cond_kind, edge.cond_is_int, edge.cond)
+        self._prune_unreachable()
 
-    # ---- chain helpers -----------------------------------------------------
-
-    cdef int32_t _chain_nstmt(self, int32_t head) noexcept nogil:
-        cdef int32_t total = 0
-        cdef int32_t node = self.chain_head[head]
-        while node != -1:
-            total += self.nstmt[self.cn_src[node]]
-            node = self.cn_next[node]
-        return total
-
-    cdef void _append_chain_transfer(self, int32_t a, int32_t b) noexcept nogil:
-        # Splice b's chain onto a (b is about to be killed; reuse its nodes).
-        self.cn_next[self.chain_tail[a]] = self.chain_head[b]
-        self.chain_tail[a] = self.chain_tail[b]
-
-    cdef int32_t _append_chain_copy(self, int32_t a, int32_t b) except -1 nogil:
-        # Append a fresh copy of b's chain onto a (b stays live -- tail-dup).
-        cdef int32_t node = self.chain_head[b]
-        cdef int32_t nn
-        while node != -1:
-            nn = self._new_cn(self.cn_src[node])
-            self.cn_next[self.chain_tail[a]] = nn
-            self.chain_tail[a] = nn
-            node = self.cn_next[node]
-        return 0
-
-    # ---- edge helpers ------------------------------------------------------
+    def __dealloc__(self):
+        kh_destroy_i64i32(self.tailduped)
 
     cdef bint _has_value_edge(self, int32_t h) noexcept nogil:
-        cdef int32_t node = self.out_first[h]
-        cdef int32_t i
-        while node != -1:
-            i = self.adj_edge[node]
-            if self.e_alive[i] and self.e_src[i] == h and self.e_ck[i] == EDGE_COND_VALUE:
+        cdef int32_t start = self.blocks[h].edge_start
+        cdef int32_t e
+        for e in range(start, start + self.blocks[h].edge_count):
+            if self.edges[e].kind == EDGE_COND_VALUE:
                 return True
-            node = self.adj_next[node]
         return False
 
-    cdef int32_t _single_none_succ(self, int32_t h, int32_t* edge_out) noexcept nogil:
-        # If h has exactly one alive out-edge and it is unconditional, return the
-        # target head and set *edge_out to the edge index; else return -1.
-        cdef int32_t node = self.out_first[h]
-        cdef int32_t i
-        cdef int32_t cnt = 0
-        cdef int32_t the = -1
-        while node != -1:
-            i = self.adj_edge[node]
-            if self.e_alive[i] and self.e_src[i] == h:
-                cnt += 1
-                the = i
-            node = self.adj_next[node]
-        if cnt != 1 or self.e_ck[the] != EDGE_COND_NONE:
-            return -1
-        edge_out[0] = the
-        return self.e_dst[the]
+    cdef int32_t _single_none_succ(self, int32_t h) noexcept nogil:
+        cdef int32_t start = self.blocks[h].edge_start
+        if self.blocks[h].edge_count == 1 and self.edges[start].kind == EDGE_COND_NONE:
+            return self.edges[start].dst
+        return -1
 
-    # ---- transformations ---------------------------------------------------
-
-    cdef bint _const_fold(self) except -1 nogil:
+    cdef bint _const_fold(self) noexcept nogil:
         cdef bint changed = False
-        cdef int32_t h, i, tv, tail_block, live_edge, node
-        cdef double tval
+        cdef int32_t h, e, tv, target, start
+        cdef double test
         for h in range(self.nb):
-            if not self.alive[h] or not self.is_head[h]:
+            if not self.blocks[h].alive:
                 continue
-            if not self._has_value_edge(h):
+            tv = self.src_blocks[self.chain[self.blocks[h].tail].block].test_val
+            if tv < 0 or self.src_instrs[tv].op != OPX_CONST or not self._has_value_edge(h):
                 continue
-            tail_block = self.cn_src[self.chain_tail[h]]
-            tv = self.src_blocks[tail_block].test_val
-            if tv < 0 or self.src_instrs[tv].op != OPX_CONST:
-                continue
-            tval = self.src_consts[self.src_instrs[tv].aux]
-            # Edge selection: value edge whose cond == test, else the
-            # unconditional (default) edge, else the block becomes an exit.
-            live_edge = -1
-            node = self.out_first[h]
-            while node != -1:
-                i = self.adj_edge[node]
-                if self.e_alive[i] and self.e_src[i] == h and self.e_ck[i] == EDGE_COND_VALUE:
-                    if self.e_cond[i] == tval:  # C ==: NaN matches nothing; -0.0 == 0.0
-                        live_edge = i
-                        break
-                node = self.adj_next[node]
-            if live_edge == -1:
-                node = self.out_first[h]
-                while node != -1:
-                    i = self.adj_edge[node]
-                    if self.e_alive[i] and self.e_src[i] == h and self.e_ck[i] == EDGE_COND_NONE:
-                        live_edge = i
-                        break
-                    node = self.adj_next[node]
-            node = self.out_first[h]
-            while node != -1:
-                i = self.adj_edge[node]
-                if self.e_alive[i] and self.e_src[i] == h and i != live_edge:
-                    self.e_alive[i] = 0
-                    changed = True
-                node = self.adj_next[node]
-            if live_edge != -1 and self.e_ck[live_edge] != EDGE_COND_NONE:
-                self.e_ck[live_edge] = EDGE_COND_NONE
-                self.e_ci[live_edge] = 0
-                self.e_cond[live_edge] = 0.0
-                changed = True
+            test = self.src_consts[self.src_instrs[tv].aux]
+            start = self.blocks[h].edge_start
+            target = -1
+            for e in range(start, start + self.blocks[h].edge_count):
+                if self.edges[e].kind == EDGE_COND_NONE:
+                    if target < 0:
+                        target = self.edges[e].dst
+                elif self.edges[e].cond == test:
+                    target = self.edges[e].dst
+                    break
+            if target < 0:
+                self.blocks[h].edge_count = 0
+            else:
+                self.edges[start] = _Successor(target, EDGE_COND_NONE, 0, 0.0)
+                self.blocks[h].edge_count = 1
+            changed = True
         return changed
 
-    cdef bint _dedup_cases(self, int32_t h, int32_t default_dst) except -1 nogil:
-        # Keep the first edge per label after discarding cases covered by the
-        # default. A NaN never matches another label. Signed zeros compare equal.
+    cdef int _dedup_cases(self, int32_t h) except -1 nogil:
+        # Drop cases covered by the first default before resolving duplicate
+        # labels. A NaN never matches another label. Signed zeros compare equal.
         cdef unordered_set[double] seen
-        cdef bint changed = False
-        cdef int32_t i, node = self.out_first[h]
-        cdef double cond
-        while node != -1:
-            i = self.adj_edge[node]
-            node = self.adj_next[node]
-            if not self.e_alive[i] or self.e_src[i] != h or self.e_ck[i] != EDGE_COND_VALUE:
+        cdef int32_t start = self.blocks[h].edge_start
+        cdef int32_t end = start + self.blocks[h].edge_count
+        cdef int32_t default_dst = -1, default_edge = -1
+        cdef int32_t e, write = start
+        cdef _Successor edge
+        for e in range(start, end):
+            if self.edges[e].kind == EDGE_COND_NONE:
+                default_edge = e
+                default_dst = self.edges[e].dst
+                break
+        for e in range(start, end):
+            edge = self.edges[e]
+            if edge.kind == EDGE_COND_NONE:
+                if e != default_edge:
+                    continue
+            elif edge.dst == default_dst:
                 continue
-            cond = self.e_cond[i]
-            if self.e_dst[i] == default_dst or (not isnan(cond) and not seen.insert(cond).second):
-                self.e_alive[i] = 0
-                changed = True
-        return changed
+            elif not isnan(edge.cond) and not seen.insert(edge.cond).second:
+                continue
+            self.edges[write] = edge
+            write += 1
+        self.blocks[h].edge_count = write - start
+        return 0
 
     cdef bint _dedup(self) except -1 nogil:
         cdef bint changed = False
-        cdef int32_t h, i, node, default_dst, cases, case_edge
+        cdef int32_t h, start, count
         for h in range(self.nb):
-            if not self.alive[h] or not self.is_head[h]:
+            count = self.blocks[h].edge_count
+            if not self.blocks[h].alive or count < 2:
                 continue
-            default_dst = -1
-            cases = 0
-            case_edge = -1
-            node = self.out_first[h]
-            while node != -1:
-                i = self.adj_edge[node]
-                node = self.adj_next[node]
-                if not self.e_alive[i] or self.e_src[i] != h:
-                    continue
-                if self.e_ck[i] == EDGE_COND_VALUE:
-                    cases += 1
-                    case_edge = i
-                elif default_dst == -1:
-                    default_dst = self.e_dst[i]
-                else:
-                    self.e_alive[i] = 0
-                    changed = True
-
-            # Ordinary two-way branches need no hash table or second scan.
-            if cases == 1 and self.e_dst[case_edge] == default_dst:
-                self.e_alive[case_edge] = 0
-                changed = True
-            elif cases > 1 and self._dedup_cases(h, default_dst):
+            start = self.blocks[h].edge_start
+            # The common case of one label and a default needs no hash table.
+            if count == 2 and self.edges[start].kind != self.edges[start + 1].kind:
+                if self.edges[start].dst == self.edges[start + 1].dst:
+                    self.edges[start] = _Successor(self.edges[start].dst, EDGE_COND_NONE, 0, 0.0)
+                    self.blocks[h].edge_count = 1
+            else:
+                self._dedup_cases(h)
+            if self.blocks[h].edge_count != count:
                 changed = True
         return changed
 
-    cdef bint _thread_forwarders(self) except -1 nogil:
+    cdef int32_t _target(self, int32_t h) noexcept nogil:
+        while self.blocks[h].redirect != h:
+            self.blocks[h].redirect = self.blocks[self.blocks[h].redirect].redirect
+            h = self.blocks[h].redirect
+        return h
+
+    cdef bint _thread_forwarders(self) noexcept nogil:
+        # Resolve earlier redirects while visiting heads in order. The last
+        # member of an empty cycle sees a self-loop and stays in the graph.
         cdef bint changed = False
-        cdef int32_t h, i, the_edge, c, node
+        cdef int32_t h, c, start, e
         for h in range(self.nb):
-            if not self.alive[h] or not self.is_head[h]:
+            self.blocks[h].incoming = 0
+            if not self.blocks[h].alive or self.blocks[h].statements:
                 continue
-            if self._chain_nstmt(h) != 0:
+            c = self._single_none_succ(h)
+            if c < 0:
                 continue
-            c = self._single_none_succ(h, &the_edge)
-            if c == -1 or c == h:
+            c = self._target(c)
+            if c != h:
+                self.blocks[h].redirect = c
+                self.blocks[h].alive = 0
+                changed = True
+
+        # Rewrite each incoming edge just once even when a wide join leads
+        # into a long chain of forwarders. Merging blocks next only removes
+        # edges into retired heads, so counts for surviving heads stay valid.
+        self.entry_head = self._target(self.entry_head)
+        for h in range(self.nb):
+            if not self.blocks[h].alive:
                 continue
-            # h is a pure forwarder: redirect its predecessors straight to c.
-            node = self.in_first[h]
-            while node != -1:
-                i = self.adj_edge[node]
-                if self.e_alive[i] and self.e_dst[i] == h:
-                    self.e_dst[i] = c
-                    self._push_in(c, i)
-                node = self.adj_next[node]
-            if h == self.entry_head:
-                self.entry_head = c
-            self.e_alive[the_edge] = 0
-            self.alive[h] = 0
-            self.is_head[h] = 0
+            start = self.blocks[h].edge_start
+            for e in range(start, start + self.blocks[h].edge_count):
+                c = self._target(self.edges[e].dst)
+                self.edges[e].dst = c
+                if self.blocks[c].incoming < 2:
+                    self.blocks[c].incoming += 1
+        return changed
+
+    cdef bint _merge_single(self) noexcept nogil:
+        cdef bint changed = False
+        cdef int32_t h, c
+        for h in range(self.nb):
+            if not self.blocks[h].alive:
+                continue
+            c = self._single_none_succ(h)
+            if c < 0 or c == h or c == self.entry_head or self.blocks[c].incoming != 1:
+                continue
+            self.chain[self.blocks[h].tail].next = c
+            self.blocks[h].tail = self.blocks[c].tail
+            self.blocks[h].statements = min(2, self.blocks[h].statements + self.blocks[c].statements)
+            self.blocks[h].edge_start = self.blocks[c].edge_start
+            self.blocks[h].edge_count = self.blocks[c].edge_count
+            self.blocks[c].alive = 0
             changed = True
         return changed
 
-    cdef bint _merge_single(self) except -1 nogil:
-        cdef bint changed = False
-        cdef int32_t h, i, the_edge, c, incnt, node
-        for h in range(self.nb):
-            if not self.alive[h] or not self.is_head[h]:
-                continue
-            c = self._single_none_succ(h, &the_edge)
-            if c == -1 or c == h or c == self.entry_head:
-                continue
-            incnt = 0
-            node = self.in_first[c]
-            while node != -1:
-                i = self.adj_edge[node]
-                if self.e_alive[i] and self.e_dst[i] == c:
-                    incnt += 1
-                node = self.adj_next[node]
-            if incnt != 1:
-                continue
-            # c has h as its only predecessor: absorb c into h.
-            self.e_alive[the_edge] = 0
-            self._append_chain_transfer(h, c)
-            node = self.out_first[c]
-            while node != -1:
-                i = self.adj_edge[node]
-                if self.e_alive[i] and self.e_src[i] == c:
-                    self.e_src[i] = h
-                    self._push_out(h, i)
-                node = self.adj_next[node]
-            self.alive[c] = 0
-            self.is_head[c] = 0
-            changed = True
-        return changed
+    cdef int _copy_tail(self, int32_t h, int32_t c) except -1 nogil:
+        cdef int32_t node = c
+        cdef int32_t tail = self.blocks[h].tail, new_tail
+        cdef int32_t start = self.blocks[c].edge_start
+        cdef int32_t count = self.blocks[c].edge_count
+        cdef int32_t e
+        cdef _Successor edge
+        while node != -1:
+            if self.chain.size() >= INT32_MAX:
+                with gil:
+                    raise MemoryError()
+            new_tail = <int32_t>self.chain.size()
+            self.chain[tail].next = new_tail
+            tail = new_tail
+            self.chain.push_back(_ChainNode(self.chain[node].block, -1))
+            node = self.chain[node].next
+        self.blocks[h].tail = tail
+        self.blocks[h].statements = min(2, self.blocks[h].statements + self.blocks[c].statements)
+        if self.edges.size() > <size_t>(INT32_MAX - count):
+            with gil:
+                raise MemoryError()
+        self.blocks[h].edge_start = <int32_t>self.edges.size()
+        self.blocks[h].edge_count = count
+        for e in range(start, start + count):
+            edge = self.edges[e]
+            self.edges.push_back(edge)
+        return 0
 
     cdef bint _taildup(self) except -1 nogil:
         cdef bint changed = False
-        cdef int32_t h, i, the_edge, c, node
+        cdef int32_t h, c
         cdef uint64_t pair_key
         cdef int put_ret
         if self.phi_safe:
             return False
         for h in range(self.nb):
-            if not self.alive[h] or not self.is_head[h]:
+            if not self.blocks[h].alive:
                 continue
-            c = self._single_none_succ(h, &the_edge)
-            if c == -1 or c == h or c == self.entry_head:
-                continue
-            if self._chain_nstmt(c) > 1:
+            c = self._single_none_succ(h)
+            if c < 0 or c == h or c == self.entry_head or self.blocks[c].statements > 1:
                 continue
             pair_key = <uint64_t>h * <uint64_t>self.nb + <uint64_t>c
             if kh_get_i64i32(self.tailduped, pair_key) != self.tailduped.n_buckets:
                 continue
-            # duplicate the tiny block c into h (h unconditionally reaches c), then
-            # branch like c -- exposing threading. Bounded once per (h, c) pair. The
-            # copied edges are appended with e_src == h, so they land in out[h], not
-            # out[c]; iterating out[c] therefore never revisits them (no n_e snapshot
-            # needed).
             kh_put_i64i32(self.tailduped, pair_key, &put_ret)
             if put_ret < 0:
                 with gil:
                     raise MemoryError()
-            self.e_alive[the_edge] = 0
-            self._append_chain_copy(h, c)
-            node = self.out_first[c]
-            while node != -1:
-                i = self.adj_edge[node]
-                if self.e_alive[i] and self.e_src[i] == c:
-                    self._add_edge(h, self.e_dst[i], self.e_ck[i], self.e_ci[i], self.e_cond[i])
-                node = self.adj_next[node]
+            self._copy_tail(h, c)
             changed = True
         return changed
 
     cdef bint _prune_unreachable(self) except -1 nogil:
+        cdef vector[uint8_t] visited = vector[uint8_t](self.nb, 0)
+        cdef vector[int32_t] stack
         cdef bint changed = False
-        cdef int32_t i, cur, d, sp, node
-        cdef uint8_t* visited = <uint8_t*>calloc(self.nb, sizeof(uint8_t))
-        cdef int32_t* stack = <int32_t*>malloc(<size_t>self.nb * sizeof(int32_t))
-        if visited == NULL or stack == NULL:
-            free(visited)
-            free(stack)
-            with gil:
-                raise MemoryError()
-        sp = 0
+        cdef int32_t h, e, d, start
         visited[self.entry_head] = 1
-        stack[sp] = self.entry_head
-        sp += 1
-        while sp > 0:
-            sp -= 1
-            cur = stack[sp]
-            node = self.out_first[cur]
-            while node != -1:
-                i = self.adj_edge[node]
-                if self.e_alive[i] and self.e_src[i] == cur:
-                    d = self.e_dst[i]
-                    if not visited[d]:
-                        visited[d] = 1
-                        stack[sp] = d
-                        sp += 1
-                node = self.adj_next[node]
-        for i in range(self.nb):
-            if self.alive[i] and self.is_head[i] and not visited[i]:
-                self.alive[i] = 0
-                self.is_head[i] = 0
+        stack.push_back(self.entry_head)
+        while not stack.empty():
+            h = stack.back()
+            stack.pop_back()
+            start = self.blocks[h].edge_start
+            for e in range(start, start + self.blocks[h].edge_count):
+                d = self.edges[e].dst
+                if not visited[d]:
+                    visited[d] = 1
+                    stack.push_back(d)
+        for h in range(self.nb):
+            if self.blocks[h].alive and not visited[h]:
+                self.blocks[h].alive = 0
                 changed = True
-        for i in range(self.n_e):
-            if self.e_alive[i] and (not visited[self.e_src[i]] or not visited[self.e_dst[i]]):
-                self.e_alive[i] = 0
-                changed = True
-        free(visited)
-        free(stack)
         return changed
+
+    cdef bint _empty_exit(self, int32_t h) noexcept nogil:
+        return not self.blocks[h].edge_count and not self.blocks[h].statements
 
     cdef bint _canonicalize_exits(self) except -1:
-        # Merge all statement-less no-outgoing (empty exit) blocks into one shared
-        # exit; blocks with statements ending in exit keep their statements.
-        cdef bint changed = False
-        cdef list order = self._rpo_order()
-        cdef int32_t first_exit = -1
-        cdef int32_t h, i, node
-        cdef bint has_out
-        for h in order:
-            if not self.alive[h] or not self.is_head[h]:
-                continue
-            has_out = False
-            node = self.out_first[h]
-            while node != -1:
-                i = self.adj_edge[node]
-                if self.e_alive[i] and self.e_src[i] == h:
-                    has_out = True
+        cdef int32_t h, e, start, first_exit = -1
+        cdef bint seen = False
+        for h in range(self.nb):
+            if self.blocks[h].alive and self._empty_exit(h):
+                if seen:
                     break
-                node = self.adj_next[node]
-            if has_out or self._chain_nstmt(h) != 0:
-                continue
-            if first_exit == -1:
-                first_exit = h
-            else:
-                node = self.in_first[h]
-                while node != -1:
-                    i = self.adj_edge[node]
-                    if self.e_alive[i] and self.e_dst[i] == h:
-                        self.e_dst[i] = first_exit
-                        self._push_in(first_exit, i)
-                    node = self.adj_next[node]
-                self.alive[h] = 0
-                self.is_head[h] = 0
-                changed = True
-        return changed
+                seen = True
+        else:
+            return False
 
-    # ---- ordering ----------------------------------------------------------
-
-    cdef list _sorted_succ(self, int32_t h):
-        # dst heads of h's alive edges, sorted (unconditional last, then by cond).
-        cdef list items = []
-        cdef int32_t node = self.out_first[h]
-        cdef int32_t i
-        while node != -1:
-            i = self.adj_edge[node]
-            if self.e_alive[i] and self.e_src[i] == h:
-                if self.e_ck[i] == EDGE_COND_NONE:
-                    items.append((1, 0.0, self.e_dst[i]))
+        # Keep the first empty exit in reverse postorder.
+        for h in self._rpo_order():
+            if self._empty_exit(h):
+                if first_exit < 0:
+                    first_exit = h
                 else:
-                    items.append((0, self.e_cond[i], self.e_dst[i]))
-            node = self.adj_next[node]
+                    self.blocks[h].alive = 0
+        for h in range(self.nb):
+            if self.blocks[h].alive:
+                start = self.blocks[h].edge_start
+                for e in range(start, start + self.blocks[h].edge_count):
+                    if self._empty_exit(self.edges[e].dst):
+                        self.edges[e].dst = first_exit
+        return True
+
+    cdef list _sorted_edges(self, int32_t h, bint successors):
+        cdef list items = []
+        cdef int32_t start = self.blocks[h].edge_start
+        cdef int32_t e, key
+        cdef _Successor edge
+        if self.blocks[h].edge_count == 0:
+            return []
+        if self.blocks[h].edge_count == 1:
+            return [self.edges[start].dst if successors else start]
+        for e in range(start, start + self.blocks[h].edge_count):
+            edge = self.edges[e]
+            # Preserve the distinct tie breaks for DFS and emission.
+            key = edge.dst if successors else e
+            if edge.kind == EDGE_COND_NONE:
+                items.append((1, 0.0, key))
+            else:
+                items.append((0, edge.cond, key))
         items.sort()
         return [it[2] for it in items]
 
     cdef list _rpo_order(self):
         # Iterative postorder DFS (explicit stack) so a deep chain of blocks can
         # never overflow the C call stack. Postorder: successors visited in
-        # _sorted_succ order, node appended after all its successors.
+        # condition order, node appended after all its successors.
         cdef vector[uint8_t] visited = vector[uint8_t](self.nb, 0)
         cdef list post = []
         cdef list node_stack = [self.entry_head]
-        cdef list succ_stack = [self._sorted_succ(self.entry_head)]
+        cdef list succ_stack = [self._sorted_edges(self.entry_head, True)]
         cdef list idx_stack = [0]
         cdef int32_t depth, node, idx, d
         cdef list slist
@@ -885,7 +573,7 @@ cdef class _Cleaner:
                 if not visited[d]:
                     visited[d] = 1
                     node_stack.append(d)
-                    succ_stack.append(self._sorted_succ(d))
+                    succ_stack.append(self._sorted_edges(d, True))
                     idx_stack.append(0)
             else:
                 post.append(node)
@@ -898,21 +586,14 @@ cdef class _Cleaner:
     # ---- driver ------------------------------------------------------------
 
     cdef void run(self) except *:
-        # Fixpoint of the CFG-cleanup transforms. Each transform iterates a head's
-        # own edges through the per-head adjacency lists (see the field comment), so
-        # one iteration is O(nb + ne) rather than a naive O(nb * ne) full-edge-array
-        # rescan.
-        # The six edge/chain transforms run in a ``nogil`` region (they touch only
-        # the flat C arrays and the cached read-only source pointers; nogil is kept
-        # to document their GIL-independence). ``_canonicalize_exits`` (RPO over
-        # Python lists) stays under the GIL to keep the byte-exact exit-block
-        # ordering; the GIL is toggled once per fixpoint iteration.
+        # Each transform sees the edits made by earlier ones. Only exit
+        # canonicalization uses Python to sort successors for reverse postorder.
         cdef bint changed = True
         # 64-bit iteration cap: nb*nb overflows a 32-bit C ``long`` (Windows LLP64)
         # at nb >= ~46341, which would wrap negative and spuriously trip the
         # convergence guard on very large CFGs.
         cdef int64_t iters = 0
-        cdef int64_t cap = <int64_t>self.nb * self.nb + self.n_e + 100000
+        cdef int64_t cap = <int64_t>self.nb * self.nb + <int64_t>self.edges.size() + 100000
         while changed:
             changed = False
             with nogil:
@@ -983,14 +664,11 @@ cdef class _Cleaner:
         cdef list order = self._rpo_order()
         cdef int32_t nb_out = len(order)
         cdef int32_t k, h, node, sb, i, tail_block
-        cdef object pycond
-
-        # blocks array.
-        dst.blocks = <BlockInfo*>malloc(<size_t>nb_out * sizeof(BlockInfo))
-        if dst.blocks == NULL:
-            raise MemoryError()
-        dst.n_blocks = nb_out
-        dst.cap_blocks = nb_out
+        cdef _Successor edge
+        cdef int64_t edge_count = 0
+        for h in order:
+            edge_count += self.blocks[h].edge_count
+        dst._allocate_graph(nb_out, edge_count)
         dst.entry_block = 0
 
         dst._copy_pools(src, True)
@@ -1007,16 +685,16 @@ cdef class _Cleaner:
             dst.blocks[k].rpo = k
             dst.blocks[k].idom = -1
             # statements: all chain members, in order.
-            node = self.chain_head[h]
+            node = h
             while node != -1:
-                sb = self.cn_src[node]
+                sb = self.chain[node].block
                 for i in range(src.blocks[sb].instr_start, src.blocks[sb].instr_start + src.blocks[sb].instr_count):
                     if src.instrs[i].flags & FLAG_STMT_ROOT:
                         self._copy_stmt(dst, i, k)
-                node = self.cn_next[node]
+                node = self.chain[node].next
             # test: only where actually used (block has a case edge).
             if self._has_value_edge(h):
-                tail_block = self.cn_src[self.chain_tail[h]]
+                tail_block = self.chain[self.blocks[h].tail].block
                 if src.blocks[tail_block].test_val >= 0:
                     dst.blocks[k].test_val = self._copy_value(dst, src.blocks[tail_block].test_val, k)
                 else:
@@ -1026,33 +704,13 @@ cdef class _Cleaner:
             dst.blocks[k].instr_count = dst.n_instrs - dst.blocks[k].instr_start
             # edges, sorted deterministically (unconditional last, then by cond).
             dst.blocks[k].edge_start = dst.n_edges
-            for edge_idx in self._sorted_edge_indices(h):
-                i = <int32_t>edge_idx
-                if self.e_ck[i] == EDGE_COND_NONE:
-                    pycond = None
-                elif self.e_ci[i]:
-                    pycond = int(self.e_cond[i])
-                else:
-                    pycond = float(self.e_cond[i])
-                dst._push_edge(k, head2idx[self.e_dst[i]], pycond)
+            for i in self._sorted_edges(h, False):
+                edge = self.edges[i]
+                dst.edges[dst.n_edges] = Edge(k, head2idx[edge.dst], edge.kind, edge.is_int, edge.cond)
+                dst.n_edges += 1
             dst.blocks[k].edge_count = dst.n_edges - dst.blocks[k].edge_start
 
         return dst
-
-    cdef list _sorted_edge_indices(self, int32_t h):
-        cdef list items = []
-        cdef int32_t node = self.out_first[h]
-        cdef int32_t i
-        while node != -1:
-            i = self.adj_edge[node]
-            if self.e_alive[i] and self.e_src[i] == h:
-                if self.e_ck[i] == EDGE_COND_NONE:
-                    items.append((1, 0.0, i))
-                else:
-                    items.append((0, self.e_cond[i], i))
-            node = self.adj_next[node]
-        items.sort()
-        return [it[2] for it in items]
 
 
 cdef Func cfg_cleanup(Func func, bint phi_safe):
