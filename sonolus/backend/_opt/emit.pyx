@@ -6,11 +6,8 @@ with one deliberate rewrite on the way out: left spines of the n-ary left-fold
 arithmetic operations (``args[0]`` only) are re-flattened as the tree is built.
 Runtime-constant groups stay intact beneath variable expressions. Divide and
 Power only absorb literal tails, preserving error and side-effect ordering.
-Because marshal-in *binarises* n-ary input for these operations (ir.pyx
-``_emit_pure``), re-flattening keeps the two emit paths in agreement: the fused
-``optimize_and_finalize`` path emits from n-ary trees, while the test/golden path
-(export -> ``cfg_to_engine_node``) round-trips through marshal-in; without it the
-latter would emit ``Add(Add(a,b),c)`` where the former emits ``Add(a,b,c)``.
+Only SSA construction expands variadic arithmetic into binary operations.
+The direct and export/reimport paths use the same flattening rules.
 
 Emission also performs intra-callback hash-consing on the arena so structurally
 equal subtrees become the *same* ``FunctionNode`` object.

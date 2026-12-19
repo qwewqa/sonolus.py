@@ -24,11 +24,10 @@ CONTRACT (read before touching a kernel)
   Otherwise match the interpreter's double, including the sign of zero.
   The constant table and differential tests treat all NaN payloads as equal.
 
-* **Arity is fixed/exact.** Marshal-in binarizes the arithmetic left-fold ops
-  (``Add``/``Subtract``/``Multiply``/``Divide``/``Power``/``Mod``/``Rem``), so
-  each takes exactly 2 operands here. Emission may flatten selected left-fold ops
-  again after SCCP,
-  and most other ops have a fixed arity (unary; ``If``/``Clamp``/``Lerp``/... 3;
+* **Arity is fixed/exact.** SSA construction expands variadic arithmetic
+  left folds into binary operations before SCCP. The kernels for
+  ``Add``/``Subtract``/``Multiply``/``Divide``/``Power``/``Mod``/``Rem`` require exactly
+  two operands. Most other ops have fixed arity (unary, ``If``/``Clamp``/``Lerp``/... 3,
   ``Remap``/``JudgeSimple`` 5; ``Judge`` 8; the 36 ``Ease*`` 1). Variadic:
   ``And``/``Or`` (any arity; short-circuit value fold) and the four ``Switch*``
   selects (``Switch`` odd n >= 1, ``SwitchWithDefault`` even n >= 2,

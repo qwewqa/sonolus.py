@@ -138,6 +138,33 @@ def test_nary_input_and_left_nested_input_emit_identically(level, op):
 
 
 @pytest.mark.parametrize("level", _LEVELS)
+def test_arithmetic_wider_than_the_arena_operand_limit(level):
+    expression = IRPureInstr(Op.Subtract, [_read(0), *([IRConst(1)] * 32768)])
+    node, _ = _both_paths(_log_cfg(expression), level)
+    interpreter = Interpreter()
+    interpreter.blocks[_INPUT] = [40000]
+    interpreter.run(node)
+    assert interpreter.log == [7232]
+
+
+@pytest.mark.parametrize("level", _LEVELS)
+@pytest.mark.parametrize("offset", [0, 2])
+def test_variadic_product_index_keeps_the_factors_together(level, offset):
+    index = IRPureInstr(Op.Multiply, [_read(0), _read(1), _read(2)])
+    place = BlockPlace(_OUTPUT, index, offset)
+    cfg = BasicBlock(
+        statements=[IRInstr(Op.DebugLog, [IRSet(place, IRConst(7))]), IRInstr(Op.DebugLog, [IRGet(place)])]
+    )
+    node, _ = _both_paths(cfg, level)
+    interpreter = Interpreter()
+    # The product is integral, but its first two factors cannot be a shifted index.
+    interpreter.blocks[_INPUT] = [0.5, 1, 2]
+    interpreter.run(node)
+    assert interpreter.log == [7, 7]
+    assert interpreter.blocks[_OUTPUT][offset + 1] == 7
+
+
+@pytest.mark.parametrize("level", _LEVELS)
 def test_division_flattens_literal_runs_on_both_sides_of_a_read(level):
     expr = IRPureInstr(Op.Divide, [_read(0), IRConst(2), IRConst(3), _read(1), IRConst(4), IRConst(5)])
     node, _ = _both_paths(_log_cfg(expr), level)

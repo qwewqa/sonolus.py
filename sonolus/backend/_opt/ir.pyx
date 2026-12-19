@@ -69,6 +69,11 @@ from sonolus.backend.optimize.flow import (
     traverse_cfg_reverse_postorder,
 )
 
+cdef extern from "Python.h":
+    int Py_EnterRecursiveCall(const char*)
+    void Py_LeaveRecursiveCall()
+
+
 # --------------------------------------------------------------------------
 # Static op maps (Python side, built once from the same source of truth as the
 # generated C table: ops.py declaration order). Used at the marshal boundary.
@@ -76,17 +81,6 @@ from sonolus.backend.optimize.flow import (
 _OPS = list(_Op)
 _OP_TO_ID = {op: i for i, op in enumerate(_OPS)}
 _ID_TO_OP = _OPS
-_NARY_LEFT_FOLD_IDS = frozenset(
-    {
-        _OP_TO_ID[_Op.Add],
-        _OP_TO_ID[_Op.Subtract],
-        _OP_TO_ID[_Op.Multiply],
-        _OP_TO_ID[_Op.Divide],
-        _OP_TO_ID[_Op.Power],
-        _OP_TO_ID[_Op.Mod],
-        _OP_TO_ID[_Op.Rem],
-    }
-)
 
 # Blocks the real runtime treats as runtime-constant: a constant-index read of
 # one (when not writable in this callback) is constant-folded to a single push
@@ -111,6 +105,10 @@ RUNTIME_CONSTANT_BLOCKS = frozenset({
     "PreviewOption",
     "TutorialData",
 })
+
+# Bound recursive walks over imported expressions, with headroom for
+# reimporting a lowered tree inside its enclosing statement.
+cdef int32_t _MAX_IMPORT_DEPTH = 1500
 
 # Canonical quiet-NaN used so all NaN constants intern to one id.
 cdef uint64_t _CANON_NAN_BITS = <uint64_t>0x7FF8000000000000
@@ -340,7 +338,7 @@ cdef class Func:
         self.callback = None
         self._block_enum_by_id = {}
         self._block_map = {}
-        self._export_rtc_memo = {}
+        self._rtc_memo = {}
 
     def __dealloc__(self):
         free(self.instrs)
@@ -659,26 +657,40 @@ cdef class Func:
 
     cdef int32_t _value_of(self, object node, int32_t block_id) except -1:
         cdef int32_t pid, vid
-        if isinstance(node, IRConst):
-            return self._emit_const(node.value, block_id)
-        if isinstance(node, IRPureInstr):
-            return self._emit_pure(node, block_id)
-        if isinstance(node, IRInstr):
-            return self._emit_impure(node, block_id)
-        if isinstance(node, IRGet):
-            pid = self._intern_place(node.place, block_id)
-            return self._emit(OPX_GET, FLAG_PINNED, block_id, pid, [])
-        if isinstance(node, IRSet):
-            pid = self._intern_place(node.place, block_id)
-            vid = self._value_of(node.value, block_id)
-            return self._emit_store_value(pid, vid, block_id)
-        if isinstance(node, BlockPlace):
-            # Bare place used as a value (an index/block-position read).
-            pid = self._intern_place(node, block_id)
-            return self._emit(OPX_GET, FLAG_PINNED, block_id, pid, [])
-        if isinstance(node, (int, float)) and not isinstance(node, bool):
-            return self._emit_const(node, block_id)
-        raise ValueError(f"Unsupported IR value: {type(node).__name__}: {node!r}")
+        cdef int32_t depth = self._import_depth
+        if depth >= _MAX_IMPORT_DEPTH:
+            raise ValueError("Expression too deeply nested")
+        if Py_EnterRecursiveCall(" while importing a Sonolus expression"):
+            return -1
+        self._import_depth += 1
+        self._peak_depth = max(self._peak_depth, self._import_depth)
+        try:
+            if isinstance(node, IRConst):
+                return self._emit_const(node.value, block_id)
+            if isinstance(node, IRPureInstr):
+                return self._emit_pure(node, block_id)
+            if isinstance(node, IRInstr):
+                return self._emit_impure(node, block_id)
+            if isinstance(node, IRGet):
+                pid = self._intern_place(node.place, block_id)
+                return self._emit(OPX_GET, FLAG_PINNED, block_id, pid, [])
+            if isinstance(node, IRSet):
+                # An offset may introduce an Add beneath the store.
+                self._import_depth += 1
+                pid = self._intern_place(node.place, block_id)
+                self._import_depth -= 1
+                vid = self._value_of(node.value, block_id)
+                return self._emit_store_value(pid, vid, block_id)
+            if isinstance(node, BlockPlace):
+                # Bare place used as a value (an index/block-position read).
+                pid = self._intern_place(node, block_id)
+                return self._emit(OPX_GET, FLAG_PINNED, block_id, pid, [])
+            if isinstance(node, (int, float)) and not isinstance(node, bool):
+                return self._emit_const(node, block_id)
+            raise ValueError(f"Unsupported IR value: {type(node).__name__}: {node!r}")
+        finally:
+            self._import_depth = depth
+            Py_LeaveRecursiveCall()
 
     cdef int32_t _emit_store_value(self, int32_t pid, int32_t vid, int32_t block_id) except -1:
         cdef int32_t kind = self.places[pid].kind
@@ -694,7 +706,7 @@ cdef class Func:
             operands = [block_ref]
         else:
             raise ValueError("A store used as a value requires an allocated memory block")
-        shape = self._shifted_place_kind(pid, {})
+        shape = self._shifted_place_kind(pid, self._rtc_memo)
         if shape:
             op = OP_SetShifted
             operands.append(self._emit_const(offset, block_id))
@@ -822,8 +834,7 @@ cdef class Func:
         args = node.args
         cdef Py_ssize_t n = len(args)
         cdef Py_ssize_t k
-        cdef int32_t fold, a
-        cdef bint left_fold = op_id in _NARY_LEFT_FOLD_IDS
+        cdef bint left_fold = left_fold_op(op_id)
         if not left_fold and n > 32767:
             # Check before recursively expanding the operands. In particular,
             # never narrow a Py_ssize_t length to int32 before rejecting it.
@@ -834,15 +845,37 @@ cdef class Func:
         if n > 2147483647:
             raise OverflowError("n-ary instruction operand sequence exceeds the int32 traversal limit")
         if left_fold and n > 2:
-            # Defensively binarize n-ary input left-to-right; correctness relies
-            # on left-fold evaluation order, not on the op being associative.
-            fold = self._value_of(args[0], block_id)
-            for k in range(1, n):
-                a = self._value_of(args[k], block_id)
-                fold = self._emit(<uint16_t>op_id, FLAG_PURE, block_id, -1, [fold, a])
-            return fold
+            return self._emit_left_fold(op_id, args, n, block_id)
         arg_vids = [self._value_of(args[k], block_id) for k in range(n)]
         return self._emit(<uint16_t>op_id, FLAG_PURE, block_id, -1, arg_vids)
+
+    cdef int32_t _emit_left_fold(self, uint16_t op, object args, int32_t n, int32_t block) except -1:
+        # Keep runs flat until SSA construction. Split before a variable
+        # would break up a folded prefix, or a tail could run before a
+        # failing operation. The arena also limits each argument count.
+        cdef int32_t previous = self._peak_depth
+        cdef int32_t k, v, fold, prefix_depth
+        cdef list run = []
+        cdef bint constant = True, child_constant
+        self._peak_depth = self._import_depth
+        for k in range(n):
+            prefix_depth = self._peak_depth
+            v = self._value_of(args[k], block)
+            child_constant = constant and self._is_runtime_constant(v, self._rtc_memo)
+            if len(run) >= 2 and (
+                len(run) == 32767 or (constant and not child_constant)
+                or (op in (OP_Divide, OP_Power) and self.instrs[v].op != OPX_CONST)
+            ):
+                # Only the accumulated prefix gains another parent.
+                if prefix_depth >= _MAX_IMPORT_DEPTH:
+                    raise ValueError("Expression too deeply nested")
+                self._peak_depth = max(self._peak_depth, prefix_depth + 1)
+                fold = self._emit(op, FLAG_PURE, block, -1, run)
+                run = [fold]
+            run.append(v)
+            constant = child_constant
+        self._peak_depth = max(previous, self._peak_depth)
+        return self._emit(op, FLAG_PURE, block, -1, run)
 
     cdef int32_t _emit_impure(self, object node, int32_t block_id) except -1:
         cdef int32_t op_id = _OP_TO_ID[node.op]
@@ -936,6 +969,7 @@ cdef class Func:
             self.blocks[bid].edge_count = self.n_edges - self.blocks[bid].edge_start
         self._temp_intern.clear()
         self._place_intern.clear()
+        self._rtc_memo.clear()
         return 0
 
     cdef int _marshal_context(self, object entry, object mode, object callback) except -1:
@@ -970,6 +1004,7 @@ cdef class Func:
             self.blocks[bid].edge_count = self.n_edges - self.blocks[bid].edge_start
         self._temp_intern.clear()
         self._place_intern.clear()
+        self._rtc_memo.clear()
         return 0
 
     # -- marshal out -------------------------------------------------------
@@ -1072,7 +1107,7 @@ cdef class Func:
         cdef int32_t nargs = self.instrs[i].nargs
         cdef int32_t k, index_val, index_start
         cdef int32_t sop = shifted_store_op(op)
-        cdef int32_t shape = self._shifted_place_kind(pid, self._export_rtc_memo) if sop >= 0 else 0
+        cdef int32_t shape = self._shifted_place_kind(pid, self._rtc_memo) if sop >= 0 else 0
         if shape:
             if self.places[pid].kind == PLACE_REAL_BLOCK:
                 block_obj = self._make_const(<double>self.places[pid].block_ref, True)
@@ -1112,7 +1147,7 @@ cdef class Func:
                         counter += 1
 
     def _export(self):
-        self._export_rtc_memo.clear()
+        self._rtc_memo.clear()
         if self.is_ssa:
             return self._export_ssa()
         cdef int32_t nb = self.n_blocks

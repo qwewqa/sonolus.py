@@ -302,13 +302,14 @@ cdef class Func:
 
         # Boundary-only Python state (GIL held; never touched in nogil passes).
         list names
+        int32_t _import_depth, _peak_depth
         dict _temp_intern
         dict _place_intern
         object blocks_type
         object callback
         dict _block_enum_by_id
         dict _block_map
-        dict _export_rtc_memo
+        dict _rtc_memo
 
     # Growable-buffer + interning + marshal helpers (implemented in ir.pyx).
     cdef int32_t _alloc_instr(self) except -1
@@ -333,6 +334,7 @@ cdef class Func:
     cdef bint _can_flatten_left(self, int32_t vid, dict memo) except -1
     cdef list _flattened_args(self, int32_t vid, dict memo)
     cdef int32_t _emit_const(self, object value, int32_t block_id) except -1
+    cdef int32_t _emit_left_fold(self, uint16_t op, object args, int32_t n, int32_t block) except -1
     cdef int32_t _emit_pure(self, object node, int32_t block_id) except -1
     cdef int32_t _emit_impure(self, object node, int32_t block_id) except -1
     cdef int _emit_stmt(self, object stmt, int32_t block_id) except -1
