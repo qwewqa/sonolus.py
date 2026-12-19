@@ -29,8 +29,6 @@ from sonolus.backend.place import BlockPlace, TempBlock
 
 _LEVELS = [MINIMAL_PASSES, FAST_PASSES, STANDARD_PASSES]
 _LEFT_FOLDS = [Op.Add, Op.Subtract, Op.Multiply, Op.Divide, Op.Power, Op.Mod, Op.Rem]
-_VARIABLE_TAIL_FOLDS = [Op.Add, Op.Subtract, Op.Multiply, Op.Mod, Op.Rem]
-_NEW_LEFT_FOLDS = [Op.Subtract, Op.Divide, Op.Power]
 _BINARY = {Op.Subtract: operator.sub, Op.Divide: operator.truediv, Op.Power: operator.pow}
 _INPUT, _OUTPUT = 500, 501
 
@@ -130,7 +128,7 @@ def test_right_nested_arithmetic_keeps_its_grouping(level, op, values, expected)
 
 
 @pytest.mark.parametrize("level", _LEVELS)
-@pytest.mark.parametrize("op", _NEW_LEFT_FOLDS)
+@pytest.mark.parametrize("op", _LEFT_FOLDS)
 def test_nary_input_and_left_nested_input_emit_identically(level, op):
     nested = IRPureInstr(op, [IRPureInstr(op, [_read(0), IRConst(2)]), IRConst(3)])
     nary = IRPureInstr(op, [_read(0), IRConst(2), IRConst(3)])
@@ -164,16 +162,6 @@ def test_variadic_product_index_keeps_the_factors_together(level, offset):
     assert interpreter.blocks[_OUTPUT][offset + 1] == 7
 
 
-@pytest.mark.parametrize("level", _LEVELS)
-def test_division_flattens_literal_runs_on_both_sides_of_a_read(level):
-    expr = IRPureInstr(Op.Divide, [_read(0), IRConst(2), IRConst(3), _read(1), IRConst(4), IRConst(5)])
-    node, _ = _both_paths(_log_cfg(expr), level)
-    prefix = FunctionNode(Op.Divide, (FunctionNode(Op.Get, (_INPUT, 0)), 2, 3))
-    assert _find(node, Op.DebugLog)[0].args[0] == FunctionNode(
-        Op.Divide, (prefix, FunctionNode(Op.Get, (_INPUT, 1)), 4, 5)
-    )
-
-
 @pytest.mark.parametrize(
     ("op", "expected"),
     [(Op.Add, 3), (Op.Subtract, -3), (Op.Multiply, 0), (Op.Divide, 0), (Op.Power, 0), (Op.Mod, 0), (Op.Rem, 0)],
@@ -190,7 +178,7 @@ def test_empty_left_fold_is_not_absorbed_into_its_parent(op, expected, level):
 
 
 @pytest.mark.parametrize("level", _LEVELS)
-@pytest.mark.parametrize("op", _VARIABLE_TAIL_FOLDS)
+@pytest.mark.parametrize("op", _LEFT_FOLDS)
 @pytest.mark.parametrize("nary_input", [False, True])
 def test_runtime_constant_prefix_stays_a_single_foldable_group(level, op, nary_input):
     inputs = [_read(index, PlayBlock.LevelData) for index in range(3)]
@@ -211,7 +199,7 @@ def test_runtime_constant_prefix_stays_a_single_foldable_group(level, op, nary_i
 
 
 @pytest.mark.parametrize("level", _LEVELS)
-@pytest.mark.parametrize("op", _VARIABLE_TAIL_FOLDS)
+@pytest.mark.parametrize("op", _LEFT_FOLDS)
 def test_writable_callback_does_not_preserve_a_runtime_constant_group(level, op):
     prefix = IRPureInstr(op, [_read(0, PlayBlock.LevelData), _read(1, PlayBlock.LevelData)])
     config = OptimizerConfig(Mode.PLAY, "preprocess")
@@ -223,7 +211,7 @@ def test_writable_callback_does_not_preserve_a_runtime_constant_group(level, op)
 
 
 @pytest.mark.parametrize("level", _LEVELS)
-@pytest.mark.parametrize("op", _VARIABLE_TAIL_FOLDS)
+@pytest.mark.parametrize("op", _LEFT_FOLDS)
 def test_runtime_constant_tail_does_not_hide_a_variable_prefix(level, op):
     prefix = IRPureInstr(op, [_read(0, PlayBlock.LevelData), _read(0)])
     config = OptimizerConfig(Mode.PLAY, "updateParallel")
@@ -292,7 +280,7 @@ def test_deep_runtime_constant_prefix_keeps_its_folded_cost_in_arithmetic_and_ad
         threading.stack_size(old_size)
 
 
-@pytest.mark.parametrize("op", _NEW_LEFT_FOLDS)
+@pytest.mark.parametrize("op", _LEFT_FOLDS)
 @pytest.mark.parametrize("runtime_constant_left", [False, True])
 @pytest.mark.parametrize("literal_tail", [False, True])
 def test_store_result_savings_match_emission_for_arithmetic_addresses(
@@ -312,7 +300,10 @@ def test_store_result_savings_match_emission_for_arithmetic_addresses(
 
 
 @pytest.mark.parametrize("level", _LEVELS)
-@pytest.mark.parametrize(("op", "expected"), [(Op.Subtract, -3), (Op.Divide, 1 / 3), (Op.Power, 64)])
+@pytest.mark.parametrize(
+    ("op", "expected"),
+    [(Op.Add, 7), (Op.Subtract, -3), (Op.Multiply, 12), (Op.Divide, 1 / 3), (Op.Power, 64), (Op.Mod, 0), (Op.Rem, 0)],
+)
 def test_left_chain_preserves_store_order_and_used_store_results(level, op, expected):
     left = IRPureInstr(op, [_store(0, IRConst(2)), _store(1, _read(0, _OUTPUT))])
     expression = IRPureInstr(op, [left, _store(0, IRConst(3))])
@@ -366,42 +357,3 @@ def test_pipeline_keeps_stores_in_the_selected_cfg_branch(level, condition, op, 
         interpreter.run(node)
         assert interpreter.blocks[_OUTPUT] == ([2, 7, 2] if condition else [5, 3, 5])
         assert interpreter.log == [true_result if condition else false_result]
-
-
-@pytest.mark.parametrize(
-    ("op", "values", "error"),
-    [(Op.Divide, [1, 0], ZeroDivisionError), (Op.Power, [1e308, 2], OverflowError)],
-)
-def test_failing_inner_arithmetic_does_not_execute_a_later_store(op, values, error):
-    expression = IRPureInstr(op, [IRPureInstr(op, [_read(0), _read(1)]), _store(0, IRConst(3))])
-    node = cfg_to_engine_node(_log_cfg(expression))
-    arithmetic = _find(node, Op.DebugLog)[0].args[0]
-    assert arithmetic.args[0].func == op
-    assert len(arithmetic.args) == 2
-    interpreter = Interpreter()
-    interpreter.blocks[_INPUT] = values
-    interpreter.blocks[_OUTPUT] = [7]
-    with pytest.raises(error):
-        interpreter.run(node)
-    assert interpreter.blocks[_OUTPUT] == [7]
-    assert interpreter.log == []
-
-
-@pytest.mark.parametrize(
-    ("op", "values", "tail", "error"),
-    [
-        (Op.Divide, [1, 0], IRPureInstr(Op.Log, [IRConst(-1)]), ZeroDivisionError),
-        (Op.Power, [1e308, 2], IRPureInstr(Op.Divide, [IRConst(1), IRConst(0)]), OverflowError),
-    ],
-)
-def test_failing_inner_arithmetic_keeps_precedence_over_a_later_pure_error(op, values, tail, error):
-    expression = IRPureInstr(op, [IRPureInstr(op, [_read(0), _read(1)]), tail])
-    node = cfg_to_engine_node(_log_cfg(expression))
-    arithmetic = _find(node, Op.DebugLog)[0].args[0]
-    assert arithmetic.args[0].func == op
-    assert len(arithmetic.args) == 2
-    interpreter = Interpreter()
-    interpreter.blocks[_INPUT] = values
-    with pytest.raises(error):
-        interpreter.run(node)
-    assert interpreter.log == []

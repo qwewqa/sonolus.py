@@ -615,8 +615,8 @@ cdef class Func:
         if isinstance(index, int):
             index_val = -1
             folded_off = py_offset + index
-        elif isinstance(index, IRConst):
-            v = index.value
+        elif isinstance(index, (IRConst, float)):
+            v = index.value if isinstance(index, IRConst) else index
             if isinstance(v, int) and not isinstance(v, bool):
                 index_val = -1
                 folded_off = py_offset + v
@@ -778,22 +778,25 @@ cdef class Func:
                 memo[current] = False
         return <bint>memo[vid]
 
-    cdef bint _can_flatten_left(self, int32_t vid, dict memo) except -1:
+    cdef int32_t _flattenable_prefix(self, int32_t vid) noexcept:
         cdef uint16_t op = self.instrs[vid].op
         cdef int32_t start = self.instrs[vid].arg_start
         cdef int32_t count = self.instrs[vid].nargs
-        cdef int32_t first, k, child
+        cdef int32_t first
         if not left_fold_op(op) or count == 0:
-            return False
+            return -1
         first = self.args[start]
         if self.instrs[first].op != op or self.instrs[first].nargs == 0:
+            return -1
+        return first
+
+    cdef bint _can_flatten_left(self, int32_t vid, dict memo) except -1:
+        cdef int32_t first = self._flattenable_prefix(vid)
+        cdef int32_t start = self.instrs[vid].arg_start
+        cdef int32_t count = self.instrs[vid].nargs
+        cdef int32_t k, child
+        if first < 0:
             return False
-        if op in (OP_Divide, OP_Power):
-            # Flattening evaluates the tail before the inner arithmetic. Literals
-            # preserve observable ordering even when the inner operation raises.
-            for k in range(1, count):
-                if self.instrs[self.args[start + k]].op != OPX_CONST:
-                    return False
         if not self._is_runtime_constant(first, memo):
             return True
         for k in range(1, count):
@@ -850,9 +853,7 @@ cdef class Func:
         return self._emit(<uint16_t>op_id, FLAG_PURE, block_id, -1, arg_vids)
 
     cdef int32_t _emit_left_fold(self, uint16_t op, object args, int32_t n, int32_t block) except -1:
-        # Keep runs flat until SSA construction. Split before a variable
-        # would break up a folded prefix, or a tail could run before a
-        # failing operation. The arena also limits each argument count.
+        # Split off the runtime-constant prefix so the runtime can fold it as a unit.
         cdef int32_t previous = self._peak_depth
         cdef int32_t k, v, fold, prefix_depth
         cdef list run = []
@@ -862,10 +863,7 @@ cdef class Func:
             prefix_depth = self._peak_depth
             v = self._value_of(args[k], block)
             child_constant = constant and self._is_runtime_constant(v, self._rtc_memo)
-            if len(run) >= 2 and (
-                len(run) == 32767 or (constant and not child_constant)
-                or (op in (OP_Divide, OP_Power) and self.instrs[v].op != OPX_CONST)
-            ):
+            if len(run) == 32767 or (len(run) >= 2 and constant and not child_constant):
                 # Only the accumulated prefix gains another parent.
                 if prefix_depth >= _MAX_IMPORT_DEPTH:
                     raise ValueError("Expression too deeply nested")

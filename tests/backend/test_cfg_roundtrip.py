@@ -156,11 +156,11 @@ def test_variadic_arithmetic_keeps_its_operands_in_order(op):
     assert_idempotent(cfg)
 
 
-def test_too_many_protected_divisions_fail_during_import():
+def test_wide_division_with_variable_operands_stays_flat():
     expression = IRPureInstr(Op.Divide, [IRGet(_scalar("x"))] * 5000)
     cfg = BasicBlock(statements=[IRSet(_scalar("result"), expression)])
-    with pytest.raises(ValueError, match="too deeply nested"):
-        ir.marshal_in(cfg, None, None)
+    imported = roundtrip(cfg)
+    assert len(imported.statements[0].value.args) == 5000
 
 
 def test_zero_and_wide_operand_lists_round_trip_in_order():
