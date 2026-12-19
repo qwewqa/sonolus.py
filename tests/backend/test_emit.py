@@ -764,7 +764,6 @@ def test_flatten_deep_left_spine():
 
 
 def test_flatten_already_nary_idempotent():
-    # An already-n-ary Add (binarized by marshal-in) re-flattens to the same tree.
     a, b, c = _reads(0, 1, 2)
     v = _set_value_node(IRPureInstr(Op.Add, [a, b, c]))
     assert v.func == Op.Add

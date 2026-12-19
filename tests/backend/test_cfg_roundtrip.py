@@ -147,24 +147,20 @@ def test_size0_temp():
     assert "[0]" in cfg_to_text(rt)
 
 
-def test_nary_add_is_binarized():
-    b0 = BasicBlock()
-    b0.statements = [IRSet(_scalar("v1"), IRPureInstr(Op.Add, [IRConst(1), IRConst(2), IRConst(3), IRConst(4)]))]
-    rt = roundtrip(b0)
-    text = cfg_to_text(rt)
-    # left-to-right binarization: ((1 + 2) + 3) + 4
-    assert "((1 + 2) + 3) + 4" in text
+@pytest.mark.parametrize("op", [Op.Add, Op.Subtract, Op.Multiply, Op.Divide, Op.Power, Op.Mod, Op.Rem])
+def test_variadic_arithmetic_keeps_its_operands_in_order(op):
+    expression = IRPureInstr(op, [IRGet(_scalar("x")), IRConst(2), IRConst(3), IRConst(4)])
+    cfg = BasicBlock(statements=[IRSet(_scalar("result"), expression)])
+    imported = assert_faithful(cfg)
+    assert len(imported.statements[0].value.args) == 4
+    assert_idempotent(cfg)
 
 
-def test_nary_multiply_and_mod_binarized():
-    b0 = BasicBlock()
-    b0.statements = [
-        IRSet(_scalar("m"), IRPureInstr(Op.Multiply, [IRGet(_scalar("a")), IRGet(_scalar("b")), IRGet(_scalar("c"))])),
-    ]
-    rt = roundtrip(b0)
-    # a/b/c are renumbered v0/v1/v2 by first-touch; left-to-right binary spine.
-    assert "(v0 * v1) * v2" in cfg_to_text(rt)
-    assert_idempotent(b0)
+def test_too_many_protected_divisions_fail_during_import():
+    expression = IRPureInstr(Op.Divide, [IRGet(_scalar("x"))] * 5000)
+    cfg = BasicBlock(statements=[IRSet(_scalar("result"), expression)])
+    with pytest.raises(ValueError, match="too deeply nested"):
+        ir.marshal_in(cfg, None, None)
 
 
 def test_zero_and_wide_operand_lists_round_trip_in_order():

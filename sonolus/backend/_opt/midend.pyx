@@ -63,6 +63,7 @@ from libcpp.unordered_set cimport unordered_set
 from libcpp.vector cimport vector
 
 from sonolus.backend._opt.ir cimport (
+    left_fold_op,
     BlockInfo,
     Edge,
     EDGE_COND_NONE,
@@ -739,8 +740,8 @@ cdef Func cfg_cleanup(Func func, bint phi_safe, bint flatten=False):
     a loop-carried phi's back-edge operand cycle, and its rebuild drops phis.
     ``phi_safe`` only disables the pre-SSA tail-duplication transform (used by the
     post-phi-elimination ``lower_from_ssa`` layout pass); it is not an SSA mode.
-    Only the final layout pass flattens arithmetic. Earlier passes need
-    binary operations for constant folding and value numbering.
+    Only the final layout pass flattens arithmetic. SSA construction
+    expands variadic left folds for constant folding and value numbering.
     """
     if func.is_ssa:
         raise ValueError(
@@ -1022,6 +1023,15 @@ cdef class _SSABuilder:
             raise AssertionError("OPX_SET in value position")
         astart = ins.arg_start
         nargs = ins.nargs
+        if nargs > 2 and ins.flags & FLAG_PURE and left_fold_op(op):
+            # Give folding and value numbering binary operations in left-to-right
+            # evaluation order without traversing a linear-depth input tree.
+            args.resize(2)
+            args[0] = self._translate(self.src.args[astart], block)
+            for k in range(1, nargs):
+                args[1] = self._translate(self.src.args[astart + k], block)
+                args[0] = self._new_valv(op, ins.flags & ~FLAG_STMT_ROOT, block, -1, args)
+            return args[0]
         if nargs > 0:
             args.reserve(nargs)
         for k in range(nargs):
