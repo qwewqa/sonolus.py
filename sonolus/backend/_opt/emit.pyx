@@ -111,7 +111,6 @@ cdef class _Emitter:
     cdef dict _float_leaves # python float value -> that float object (interned)
     cdef list _val_cache    # arena value id -> EngineNode (memo, tolerates shared vids)
     cdef dict _rtc_memo     # arena value id -> runtime-constant classification
-    cdef dict _flatten_rtc_memo
     cdef list _block_map    # old block id -> emitted index (elided -> exit index)
     cdef int32_t _exit_index  # index of the trailing halt sentinel (# emitted blocks)
 
@@ -122,7 +121,6 @@ cdef class _Emitter:
         self._float_leaves = {}
         self._val_cache = [None] * func.n_instrs
         self._rtc_memo = {}
-        self._flatten_rtc_memo = {}
         self._block_map = None
         self._exit_index = func.n_blocks
 
@@ -215,7 +213,7 @@ cdef class _Emitter:
     cdef object _emit_op(self, int32_t vid, uint16_t op):
         cdef int32_t start = self.func.instrs[vid].arg_start
         cdef int32_t k
-        cdef list args = self.func._flattened_args(vid, self._flatten_rtc_memo)
+        cdef list args = self.func._flattened_args(vid, self._rtc_memo)
         cdef list children
         if args is None:
             children = [self._emit_value(self.func.args[start + k]) for k in range(self.func.instrs[vid].nargs)]

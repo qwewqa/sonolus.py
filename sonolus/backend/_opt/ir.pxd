@@ -329,8 +329,7 @@ cdef class Func:
     cdef int32_t _value_of(self, object node, int32_t block_id) except -1
     cdef int32_t _emit_store_value(self, int32_t pid, int32_t vid, int32_t block_id) except -1
     cdef int32_t _shifted_place_kind(self, int32_t pid, dict memo) except -1
-    cdef bint _address_index_is_rtc(self, int32_t vid, dict memo, int32_t depth_left) except -1
-    cdef bint _flatten_is_rtc(self, int32_t vid, dict memo) except -1
+    cdef bint _is_runtime_constant(self, int32_t vid, dict memo) except -1
     cdef bint _can_flatten_left(self, int32_t vid, dict memo) except -1
     cdef list _flattened_args(self, int32_t vid, dict memo)
     cdef int32_t _emit_const(self, object value, int32_t block_id) except -1
