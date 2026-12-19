@@ -99,7 +99,6 @@ class ServerState:
     config: BuildConfig
     project_state: ProjectContextState
     base_collection: Collection
-    collection: Collection
     last_build_time: float
 
 
@@ -154,7 +153,6 @@ class RebuildCommand:
             server_state.project_state = project_state
             server_state.project = project
             server_state.base_collection = base_collection
-            server_state.collection = collection
             server_state.last_build_time = time()
             end_time = perf_counter()
             print(f"Rebuild completed in {end_time - start_time:.2f} seconds")
@@ -296,28 +294,42 @@ def get_local_ips():
     return sorted(set(local_ips))
 
 
-def run_server(
-    base_dir: Path,
-    port: int,
-    project_module_name: str | None,
-    core_module_names: set[str] | None,
+def build_site(
+    project: Project,
     build_dir: Path,
     config: BuildConfig,
-    project: Project,
-):
+    project_module_name: str | None = None,
+    core_module_names: set[str] | None = None,
+) -> ServerState | None:
     from sonolus.build.cli import write_collection
 
     project_state = ProjectContextState.from_build_config(config)
 
     start_time = perf_counter()
+    interactive = project_module_name is not None and core_module_names is not None
     base_collection = load_resources_files_to_collection(project.resources)
-    collection = copy.deepcopy(base_collection)
+    collection = copy.deepcopy(base_collection) if interactive else base_collection
     build_project_to_existing_collection(project, collection, config, project_state=project_state)
     write_collection(collection, build_dir)
     end_time = perf_counter()
     print(f"Build finished in {end_time - start_time:.2f}s")
 
-    interactive = project_module_name is not None and core_module_names is not None
+    if not interactive:
+        return None
+    return ServerState(
+        project=project,
+        project_module_name=project_module_name,
+        core_module_names=core_module_names,
+        build_dir=build_dir,
+        config=config,
+        project_state=project_state,
+        base_collection=base_collection,
+        last_build_time=time(),
+    )
+
+
+def serve_site(base_dir: Path, port: int, server_state: ServerState | None = None):
+    interactive = server_state is not None
 
     class DirectoryHandler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
@@ -338,19 +350,7 @@ def run_server(
         for ip in local_ips:
             print(f"  http://{ip}:{bound_port}")
 
-        if interactive:
-            server_state = ServerState(
-                project=project,
-                project_module_name=project_module_name,
-                core_module_names=core_module_names,
-                build_dir=build_dir,
-                config=config,
-                project_state=project_state,
-                base_collection=base_collection,
-                collection=collection,
-                last_build_time=time(),
-            )
-
+        if server_state is not None:
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
             command_queue = queue.Queue()

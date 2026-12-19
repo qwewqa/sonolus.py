@@ -1,4 +1,3 @@
-import copy
 import gc
 import json
 import sys
@@ -18,10 +17,10 @@ from sonolus.build.dev_server import (
     HelpCommand,
     RebuildCommand,
     ServerState,
+    build_site,
     parse_dev_command,
 )
 from sonolus.build.level import package_level_data
-from sonolus.build.project import load_resources_files_to_collection
 from sonolus.script.engine import Engine, EngineData
 from sonolus.script.internal.context import ProjectContextState
 from sonolus.script.internal.error import CompilationError
@@ -239,20 +238,9 @@ def test_rebuild_feeds_converters_pristine_resource_levels(tmp_path, monkeypatch
     project_module.project = project
     monkeypatch.setitem(sys.modules, FIXTURE_MODULE_NAME, project_module)
 
-    base_collection = load_resources_files_to_collection(resources)
+    server_state = build_site(project, tmp_path / "build", config, FIXTURE_MODULE_NAME, set(sys.modules))
+    base_collection = server_state.base_collection
     original_hash = base_collection.categories["levels"][FIXTURE_LEVEL_NAME]["item"]["data"]["hash"]
-
-    server_state = ServerState(
-        project=project,
-        project_module_name=FIXTURE_MODULE_NAME,
-        core_module_names=set(sys.modules),
-        build_dir=tmp_path / "build",
-        config=config,
-        project_state=ProjectContextState.from_build_config(config),
-        base_collection=base_collection,
-        collection=copy.deepcopy(base_collection),
-        last_build_time=time(),
-    )
 
     rebuild_count = 4
     for i in range(rebuild_count):
@@ -263,7 +251,7 @@ def test_rebuild_feeds_converters_pristine_resource_levels(tmp_path, monkeypatch
         server_state.last_build_time = 0 if i == rebuild_count - 1 else time() + 3600
         RebuildCommand().execute(server_state)
 
-    assert seen_bgm_offsets == [ORIGINAL_BGM_OFFSET] * rebuild_count
+    assert seen_bgm_offsets == [ORIGINAL_BGM_OFFSET] * (1 + rebuild_count)
     assert base_collection.categories["levels"][FIXTURE_LEVEL_NAME]["item"]["data"]["hash"] == original_hash
     assert "engines" not in base_collection.categories
     # The last pass opened the gate, so the reload has to have landed on base_collection.
@@ -271,7 +259,8 @@ def test_rebuild_feeds_converters_pristine_resource_levels(tmp_path, monkeypatch
     reloaded_level = server_state.base_collection.categories["levels"][FIXTURE_LEVEL_NAME]["item"]
     assert reloaded_level["data"]["hash"] == original_hash
     assert "engines" not in server_state.base_collection.categories
-    assert server_state.collection.categories["levels"][FIXTURE_LEVEL_NAME]["item"]["data"]["hash"] != original_hash
+    level_path = server_state.build_dir / "site" / "sonolus" / "levels" / FIXTURE_LEVEL_NAME
+    assert json.loads(level_path.read_text(encoding="utf-8"))["item"]["data"]["hash"] != original_hash
 
 
 def test_rebuild_reloads_resources_when_the_project_resource_path_changes(tmp_path, monkeypatch):
@@ -311,7 +300,6 @@ def test_rebuild_reloads_resources_when_the_project_resource_path_changes(tmp_pa
         config=config,
         project_state=ProjectContextState.from_build_config(config),
         base_collection=Collection(),
-        collection=Collection(),
         last_build_time=time() + 3600,
     )
 
@@ -351,7 +339,6 @@ def _make_rollback_server_state(tmp_path, monkeypatch):
         config=config,
         project_state=installed_state,
         base_collection=Collection(),
-        collection=Collection(),
         # Ahead of now, so the resources mtime gate stays shut and only the build decides the outcome.
         last_build_time=time() + 3600,
     )
@@ -430,7 +417,7 @@ def test_rebuild_failing_to_compile_keeps_the_installed_debug_message_mapping(tm
 
 
 def test_rebuild_failing_with_an_unhandled_error_keeps_the_installed_debug_message_mapping(tmp_path, monkeypatch):
-    # Only CompilationError is caught here; anything else reaches run_server's catch-all, which prints and keeps
+    # Only CompilationError is caught here; anything else reaches serve_site's catch-all, which prints and keeps
     # the same server state, so the rollback cannot live in the CompilationError handler.
     server_state, installed_state, installed_project = _make_rollback_server_state(tmp_path, monkeypatch)
     last_build_time = server_state.last_build_time
@@ -566,23 +553,86 @@ def test_server_collects_cycles_after_a_failed_command(tmp_path, monkeypatch, ca
         command_queue.put(ExitCommand())
 
     monkeypatch.setattr(dev_server, "command_input_thread", commands)
-    monkeypatch.setattr(dev_server, "build_project_to_existing_collection", lambda *args, **kwargs: None)
     enabled = gc.isenabled()
     try:
         gc.disable()
         with pytest.raises(SystemExit):
-            dev_server.run_server(
-                tmp_path,
-                0,
-                state.project_module_name,
-                state.core_module_names,
-                state.build_dir,
-                state.config,
-                state.project,
-            )
+            dev_server.serve_site(tmp_path, 0, state)
         assert len(abandoned) == 1
         assert abandoned[0]() is None
     finally:
         if enabled:
             gc.enable()
     assert "cannot write the collection" in capsys.readouterr().out
+
+
+def test_cli_releases_the_first_build_after_reload(tmp_path, monkeypatch):
+    from sonolus.build import cli, dev_server
+    from sonolus.build.engine import package_engine
+
+    module_name = "dev_reload_project"
+    (tmp_path / f"{module_name}.py").write_text(
+        """from sonolus.script.archetype import PlayArchetype
+from sonolus.script.debug import notify
+from sonolus.script.engine import Engine, EngineData, PlayMode
+from sonolus.script.internal.meta_fn import meta_fn
+from sonolus.script.project import Project
+
+
+@meta_fn
+def report():
+    notify("ready")
+
+
+class Note(PlayArchetype):
+    name = "Note"
+
+    def update_sequential(self):
+        report()
+
+
+data = EngineData(play=PlayMode(archetypes=[Note]))
+project = Project(engine=Engine(name="dev_server_test_engine", data=data))
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "resources").mkdir()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, module_name, raising=False)
+    monkeypatch.setattr(sys, "argv", ["sonolus-py", "dev", module_name])
+    built = []
+
+    def build(project, collection, config, project_state):
+        package_engine(project.engine.data, config, project_state=project_state)
+        assert any(message.endswith("ready") for message in project_state.debug_str_mappings)
+        built.append(weakref.ref(collection))
+
+    def reload_project(base_dir, port, state):
+        old = [
+            weakref.ref(sys.modules[module_name].Note),
+            weakref.ref(sys.modules[module_name]),
+            weakref.ref(state.project),
+            weakref.ref(state.project_state),
+            weakref.ref(state.base_collection),
+        ]
+        state.core_module_names = set(sys.modules) - {module_name}
+        state.last_build_time = 0
+        RebuildCommand().execute(state)
+        assert state.last_build_time > 0
+        gc.collect()
+        for ref in (*old, *built):
+            assert ref() is None
+
+    monkeypatch.setattr(dev_server, "build_project_to_existing_collection", build)
+    monkeypatch.setattr(cli, "serve_site", reload_project)
+    limit = sys.getrecursionlimit()
+    enabled = gc.isenabled()
+    try:
+        cli.main()
+    finally:
+        sys.modules.pop(module_name, None)
+        sys.setrecursionlimit(limit)
+        if enabled:
+            gc.enable()
+    assert len(built) == 2

@@ -12,7 +12,7 @@ from types import ModuleType
 from sonolus.backend.excepthook import print_simple_traceback, should_filter_traceback
 from sonolus.backend.optimize import FAST_PASSES, MINIMAL_PASSES, STANDARD_PASSES, profiling
 from sonolus.build.collection import Collection, validate_item_name
-from sonolus.build.dev_server import run_server
+from sonolus.build.dev_server import build_site, serve_site
 from sonolus.build.engine import package_engine, validate_engine
 from sonolus.build.level import package_level_data
 from sonolus.build.project import build_project_to_collection, get_project_schema
@@ -336,9 +336,10 @@ def main():
         elif args.command == "dev":
             build_dir = Path(args.build_dir)
             config = get_config(args)
-            run_server(
-                build_dir / "site", args.port, project_module.__name__, core_module_names, build_dir, config, project
-            )
+            server_state = build_site(project, build_dir, config, project_module.__name__, core_module_names)
+            # Let a successful rebuild release the first project and its module.
+            del project, project_module
+            serve_site(build_dir / "site", args.port, server_state)
         elif args.command == "schema":
             print(json.dumps(get_project_schema(project), indent=2))
     except CompilationError:
