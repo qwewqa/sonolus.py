@@ -23,6 +23,49 @@ cdef inline void bs_set(uint64_t* bs, int32_t i) noexcept nogil:
     bs[i >> 6] |= (<uint64_t>1 << (i & 63))
 
 
+ctypedef vector[uint64_t] _Tile
+ctypedef vector[_Tile] _Page
+
+
+cdef class BitRows:
+    # Allocate 64 x 64 tiles on demand. Group 64 adjacent tiles into
+    # a page, so an empty 64 x 4096 region costs one empty vector.
+    cdef int32_t stride
+    cdef vector[_Page] pages
+    cdef vector[vector[int32_t]] active  # allocated word indices per group of 64 rows
+
+
+cdef inline uint64_t word_at(BitRows rows, int32_t row, int32_t w) noexcept nogil:
+    cdef size_t i = <size_t>(row >> 6) * rows.stride + (w >> 6)
+    if rows.pages[i].empty() or rows.pages[i][w & 63].empty():
+        return 0
+    return rows.pages[i][w & 63][row & 63]
+
+
+cdef inline bint add_word(BitRows rows, int32_t row, int32_t w, uint64_t mask) except -1 nogil:
+    # Rows only grow. Allocate a tile and record its column on the first nonzero write.
+    if mask == 0:
+        return False
+    cdef size_t i = <size_t>(row >> 6) * rows.stride + (w >> 6)
+    if rows.pages[i].empty():
+        rows.pages[i].resize(64)
+    if rows.pages[i][w & 63].empty():
+        rows.pages[i][w & 63].resize(64)
+        rows.active[row >> 6].push_back(w)
+    cdef uint64_t* tile = rows.pages[i][w & 63].data()
+    cdef uint64_t old = tile[row & 63]
+    tile[row & 63] = old | mask
+    return tile[row & 63] != old
+
+
+cdef inline bint has_bit(BitRows rows, int32_t row, int32_t t) noexcept nogil:
+    return (word_at(rows, row, t >> 6) & (<uint64_t>1 << (t & 63))) != 0
+
+
+cdef inline bint add_bit(BitRows rows, int32_t row, int32_t t) except -1 nogil:
+    return add_word(rows, row, t >> 6, <uint64_t>1 << (t & 63))
+
+
 cdef class LiveSet:
     # Mutable scratch bitset with an index of exactly the nonempty words.
     # Space for that index is reserved up front for nogil block replay.
@@ -71,9 +114,9 @@ cdef class Liveness:
     cdef int32_t n_blocks
     cdef int32_t n_instrs
 
-    # Per-block bitsets over temp ids (n_blocks * n_words each).
+    # Per-block bitsets over temp ids. Only the debug API requests dense live_in.
     cdef uint64_t* live_in    # NULL when materialize_live_in is False
-    cdef uint64_t* live_out
+    cdef BitRows live_out
 
     # Forward may-def sets. Store only words with at least one array write.
     cdef vector[uint64_t] array_written   # mask over all temps
