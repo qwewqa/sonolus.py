@@ -52,7 +52,6 @@ from sonolus.backend._opt.ir cimport (
     FLAG_SIDE_EFFECT,
     FLAG_STMT_ROOT,
     Func,
-    left_fold_op,
     Instr,
     PLACE_DYNAMIC_BLOCK,
     PLACE_REAL_BLOCK,
@@ -1366,9 +1365,9 @@ cdef class _StoreResults:
 
     cdef void _analyze(self):
         cdef Func func = self.func
-        cdef int32_t i, k, child, p, depth, op, j
+        cdef int32_t i, k, child, p, depth, op
         cdef int64_t cost
-        cdef bint constant, flatten
+        cdef bint constant
         for i in range(func.n_instrs):
             self._references(i, 1)
             if func.instrs[i].flags & FLAG_STMT_ROOT:
@@ -1381,15 +1380,7 @@ cdef class _StoreResults:
             for k in range(func.instrs[i].nargs):
                 child = func.args[func.instrs[i].arg_start + k]
                 depth = max(depth, self.depths[child])
-                flatten = (k == 0 and left_fold_op(op) and func.instrs[child].op == op
-                           and func.instrs[child].nargs > 0
-                           and not self.rtc[child])
-                if flatten and op in (OP_Divide, OP_Power):
-                    for j in range(1, func.instrs[i].nargs):
-                        if func.instrs[func.args[func.instrs[i].arg_start + j]].op != OPX_CONST:
-                            flatten = False
-                            break
-                if flatten:
+                if k == 0 and not self.rtc[child] and func._flattenable_prefix(i) >= 0:
                     cost = min(<int64_t>2147483647, cost + self.costs[child] - 1)
                 else:
                     cost = min(<int64_t>2147483647, cost + self.costs[child])

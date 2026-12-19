@@ -4,8 +4,7 @@
 Builds the EngineNode tree directly from the flat ``Func`` arena (see ir.pxd),
 with one deliberate rewrite on the way out: left spines of the n-ary left-fold
 arithmetic operations (``args[0]`` only) are re-flattened as the tree is built.
-Runtime-constant groups stay intact beneath variable expressions. Divide and
-Power only absorb literal tails, preserving error and side-effect ordering.
+Runtime-constant groups stay intact beneath variable expressions.
 Only SSA construction expands variadic arithmetic into binary operations.
 The direct and export/reimport paths use the same flattening rules.
 
