@@ -254,18 +254,19 @@ cdef bint _add_clique(BitRows adj, LiveSet current, LiveSet previous, vector[int
     return True
 
 
-cdef void _check_clique_size(LiveSet current) except *:
-    # Every positive-size member needs at least one distinct slot. Reject
-    # impossibly large cliques before materializing their quadratic graph.
-    cdef int32_t j, count = 0
+cdef void _check_clique_size(Func func, LiveSet current) except *:
+    # Each live array needs its whole range. Stop before allocating
+    # interference tiles for a clique that cannot fit in temporary memory.
+    cdef int32_t j, w, remaining = TEMP_SIZE
     cdef uint64_t word
     for j in range(current.count):
-        word = current.bits[current.active[j]]
+        w = current.active[j]
+        word = current.bits[w]
         while word:
-            word &= word - 1
-            count += 1
-            if count > TEMP_SIZE:
+            remaining -= func.temps[first_set_bit(w, word)].size
+            if remaining < 0:
                 raise ValueError("Temporary memory limit exceeded")
+            word &= word - 1
 
 
 cdef void _build_interference(Func func, Liveness L, uint64_t* mask, BitRows adj, bint coalesce) except *:
@@ -319,8 +320,10 @@ cdef void _build_interference(Func func, Liveness L, uint64_t* mask, BitRows adj
                 pid = func.instrs[i].aux
                 if func.places[pid].kind in (PLACE_TEMP_SCALAR, PLACE_TEMP_ARRAY):
                     live_add(current, func.places[pid].block_ref)
+            # Only preflight large cliques at final packing. Coalescing
+            # can still eliminate the branch that uses these values.
             if not coalesce and current.count > TEMP_SIZE // 64:
-                _check_clique_size(current)
+                _check_clique_size(func, current)
 
             if _add_clique(adj, current, previous, changed):
                 previous, current = current, previous

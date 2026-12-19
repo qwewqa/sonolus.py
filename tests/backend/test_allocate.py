@@ -157,6 +157,26 @@ def test_packing_rejects_too_many_simultaneously_live_scalars():
         run_passes(entry, MINIMAL_PASSES)
 
 
+def test_sparse_live_arrays_use_their_full_width():
+    def make(last_size):
+        # Put each live array in a separate word of the temp bitset.
+        block = BasicBlock()
+        places = []
+        for i, size in enumerate([63] * 64 + [last_size]):
+            place = TempBlock(f"a{i}", size)[size - 1]
+            places.append(place)
+            block.statements.append(IRSet(place, IRConst(i)))
+            block.statements.extend(IRSet(_sc(f"unused{i}_{j}"), IRConst(0)) for j in range(63))
+        block.statements.extend(IRInstr(Op.DebugLog, [IRGet(place)]) for place in places)
+        return block
+
+    cfg = lower.run_allocate(make(64), strategy="packing")
+    assert slot_count(cfg) == 4096
+    assert _interpret(cfg)[1] == list(range(65))
+    with pytest.raises(ValueError, match="Temporary memory limit exceeded"):
+        lower.run_allocate(make(65), strategy="packing")
+
+
 @pytest.mark.parametrize(("sizes", "expected"), [((), 0), ((7,), 7), ((7, 11), 18), ((4096, 11), 4096)])
 def test_profile_counts_allocated_slots_including_unused_array_elements(sizes, expected):
     entry = BasicBlock(statements=[IRSet(TempBlock(str(i), size)[0], IRConst(1)) for i, size in enumerate(sizes)])
