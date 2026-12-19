@@ -2122,30 +2122,14 @@ cdef class _SCCP:
             # An already pending user still needs its new stack position.
             self._schedule(x)
 
-    cdef bint _bool_arg(self, int32_t v):
-        if self.is_bool[v]:
-            return True
-        if self.kinds[v] == _LAT_CONST:
-            if self.constants[v] == 0.0 or self.constants[v] == 1.0:
-                return True
-        return False
-
     cdef bint _is_zero(self, int32_t v):
         return self.kinds[v] == _LAT_CONST and self.constants[v] == 0.0
 
-    cdef bint _and_zero(self, int32_t a0, int32_t a1):
-        if self.kinds[a0] == _LAT_CONST and self.constants[a0] == 0.0 and self._bool_arg(a1):
-            return True
-        if self.kinds[a1] == _LAT_CONST and self.constants[a1] == 0.0 and self._bool_arg(a0):
-            return True
-        return False
-
-    cdef bint _or_one(self, int32_t a0, int32_t a1):
-        if self.kinds[a0] == _LAT_CONST and self.constants[a0] == 1.0 and self._bool_arg(a1):
-            return True
-        if self.kinds[a1] == _LAT_CONST and self.constants[a1] == 1.0 and self._bool_arg(a0):
-            return True
-        return False
+    cdef bint _short_circuit(self, int32_t known, int32_t other, double result):
+        # And returns its first zero, which may be negative. Check the
+        # sign here. The structural proof excludes -0 on the other side.
+        return (self.kinds[known] == _LAT_CONST and _dbits(self.constants[known]) == _dbits(result)
+                and self.is_bool[other])
 
     # -- transfer function for a non-phi value -----------------------------
 
@@ -2175,13 +2159,11 @@ cdef class _SCCP:
             if self._is_zero(a0) or self._is_zero(a1):
                 value[0] = 0.0
                 return _LAT_CONST
-        if op == OP_And and n == 2:
-            if self._and_zero(<int32_t>f.args[astart], <int32_t>f.args[astart + 1]):
-                value[0] = 0.0
-                return _LAT_CONST
-        if op == OP_Or and n == 2:
-            if self._or_one(<int32_t>f.args[astart], <int32_t>f.args[astart + 1]):
-                value[0] = 1.0
+        if n == 2 and op in (OP_And, OP_Or):
+            a0 = <int32_t>f.args[astart]
+            a1 = <int32_t>f.args[astart + 1]
+            value[0] = 0.0 if op == OP_And else 1.0
+            if self._short_circuit(a0, a1, value[0]) or self._short_circuit(a1, a0, value[0]):
                 return _LAT_CONST
         # Most operators fit on the stack. Variadic switches can be much wider.
         if n > 16:
