@@ -20,6 +20,7 @@ from sonolus.script.internal.generic import (
 )
 from sonolus.script.internal.impl import bind_arguments
 from sonolus.script.internal.meta_fn import meta_fn
+from sonolus.script.internal.parameterized import ParameterizedClasses
 from sonolus.script.internal.value import BackingSource, DataValue, Value
 from sonolus.script.num import Num
 
@@ -243,7 +244,6 @@ class Record(GenericValue, metaclass=RecordMeta):
                 raise TypeError(f"Error processing field '{name}' of Record {cls.__name__}: {e}") from e
 
         field_names = tuple(field.name for field in fields)
-        cls._parameterized_ = {}
         cls._fields_ = fields
         cls._field_names_ = field_names
         cls._constructor_signature_ = inspect.Signature(params)
@@ -255,7 +255,8 @@ class Record(GenericValue, metaclass=RecordMeta):
         if len(getattr(cls, "__type_params__", ())) == 0:
             cls._type_args_ = ()
             cls._type_vars_to_args_ = {}
-            cls._parameterized_[()] = cls
+        else:
+            cls._parameterized_ = ParameterizedClasses()
 
     def __new__(cls, *args, **kwargs):
         if cls._constructor_signature_ is None:

@@ -6,6 +6,7 @@ from types import UnionType
 from typing import Annotated, Any, ClassVar, Final, Literal, Self, TypeVar, get_origin
 
 from sonolus.script.internal.impl import validate_value
+from sonolus.script.internal.parameterized import ParameterizedClasses
 from sonolus.script.internal.simple_meta_fn import simple_meta_fn
 from sonolus.script.internal.value import Value
 
@@ -135,7 +136,7 @@ def format_type_arg(arg: Any) -> str:
 
 
 class GenericValue(Value):
-    _parameterized_: ClassVar[dict[tuple[Any, ...], type[Self]]] = {}
+    _parameterized_: ClassVar[ParameterizedClasses[Self]] = ParameterizedClasses()
     _type_args_: ClassVar[tuple[Any, ...] | None] = None
     _type_vars_to_args_: ClassVar[dict[TypeVar, Any] | None] = None
 
@@ -197,9 +198,10 @@ class GenericValue(Value):
         args = cls._validate_type_args_(args)
         if contains_incomplete_type(args):
             return PartialGeneric(cls, args)
-        if args not in cls._parameterized_:
-            cls._parameterized_[args] = cls._get_parameterized(args)
-        return cls._parameterized_[args]
+        result = cls._parameterized_.get(args)
+        if result is None:
+            result = cls._parameterized_.setdefault(args, cls._get_parameterized(args))
+        return result
 
     @classmethod
     def _get_parameterized(cls, args: tuple[Any, ...]) -> type[Self]:
