@@ -216,6 +216,11 @@ cdef struct _CleanupBlock:
     uint8_t incoming  # saturated at two for single-predecessor merges
 
 
+cdef inline bint _f32_collision(double x, double y) noexcept nogil:
+    # The interpreter compares doubles. Sonolus compares floats.
+    return x != y and <float>x == <float>y
+
+
 cdef class _Cleaner:
     """Logical graph over source block ids.
 
@@ -297,6 +302,7 @@ cdef class _Cleaner:
         cdef bint changed = False
         cdef int32_t h, e, tv, target, start
         cdef double test
+        cdef bint ambiguous
         for h in range(self.nb):
             if not self.blocks[h].alive:
                 continue
@@ -306,13 +312,19 @@ cdef class _Cleaner:
             test = self.src_consts[self.src_instrs[tv].aux]
             start = self.blocks[h].edge_start
             target = -1
+            ambiguous = False
             for e in range(start, start + self.blocks[h].edge_count):
                 if self.edges[e].kind == EDGE_COND_NONE:
                     if target < 0:
                         target = self.edges[e].dst
+                elif _f32_collision(self.edges[e].cond, test):
+                    ambiguous = True
+                    break
                 elif self.edges[e].cond == test:
                     target = self.edges[e].dst
                     break
+            if ambiguous:
+                continue
             if target < 0:
                 self.blocks[h].edge_count = 0
             else:
@@ -1943,6 +1955,7 @@ cdef class _SCCP:
     cdef list is_bool
     cdef vector[uint8_t] executable
     cdef vector[uint8_t] reached
+    cdef vector[uint8_t] ambiguous_test
     cdef vector[uint8_t] dirty  # inputs changed since the last evaluation
     cdef vector[int32_t] edge_pos
     cdef vector[size_t] use_start
@@ -1963,6 +1976,7 @@ cdef class _SCCP:
         self.is_bool = _compute_bool(f)
         self.executable.resize(ne)
         self.reached.resize(nb)
+        self.ambiguous_test.resize(nb)
         self.dirty.resize(n)
         self.edge_pos.resize(ne)
         self.incoming.resize(nb)
@@ -2133,6 +2147,11 @@ cdef class _SCCP:
         if saw_top:
             return _LAT_TOP
         if op < OP_RUNTIME_COUNT and SONOLUS_OP_FOLDABLE[op] != 0:
+            if (n == 2 and op in (OP_Equal, OP_NotEqual, OP_Less, OP_LessOr, OP_Greater, OP_GreaterOr)
+                    and _f32_collision(buf[0], buf[1])):
+                return _LAT_BOTTOM
+            if n == 1 and op == OP_Not and _f32_collision(buf[0], 0):
+                return _LAT_BOTTOM
             if fold_op(<uint16_t>op, buf, n, value) == FOLD_OK:
                 return _LAT_CONST
         return _LAT_BOTTOM
@@ -2214,6 +2233,9 @@ cdef class _SCCP:
             if f.edges[e].cond_kind == EDGE_COND_VALUE:
                 if f.edges[e].cond == c:
                     return e
+                if _f32_collision(f.edges[e].cond, c):
+                    self.ambiguous_test[b] = 1
+                    return -1
             else:
                 none_e = e
         return none_e
@@ -2225,29 +2247,24 @@ cdef class _SCCP:
         cdef int32_t tv = f.blocks[b].test_val
         cdef int32_t e, kind, taken
         cdef double c
-        if ec == 0:
+        if ec == 0 or self.ambiguous_test[b]:
             return
-        if tv < 0:
-            for e in range(es, es + ec):
-                self._mark_edge(e)
-            return
-        kind = self.kinds[tv]
-        if kind == _LAT_BOTTOM:
-            for e in range(es, es + ec):
-                self._mark_edge(e)
-            return
-        if kind == _LAT_TOP:
-            return
+        kind = self.kinds[tv] if tv >= 0 else _LAT_BOTTOM
         if kind == _LAT_CONST:
             taken = self._select_edge(b, self.constants[tv])
             if taken >= 0:
                 self._mark_edge(taken)
-            return
-        for bits in <object>self.sets[tv]:
-            c = _bits_to_d(<uint64_t><object>bits)
-            taken = self._select_edge(b, c)
-            if taken >= 0:
-                self._mark_edge(taken)
+        elif kind == _LAT_SET:
+            for bits in <object>self.sets[tv]:
+                c = _bits_to_d(<uint64_t><object>bits)
+                taken = self._select_edge(b, c)
+                if self.ambiguous_test[b]:
+                    break
+                if taken >= 0:
+                    self._mark_edge(taken)
+        if kind == _LAT_BOTTOM or self.ambiguous_test[b]:
+            for e in range(es, es + ec):
+                self._mark_edge(e)
 
     cdef void _visit_block_first(self, int32_t b) except *:
         cdef Func f = self.f
@@ -2407,6 +2424,10 @@ cdef class _SCCP:
             es = f.blocks[bi].edge_start
             ec = f.blocks[bi].edge_count
             tv = f.blocks[bi].test_val
+            # Keep every label and the original default (or lack of one)
+            # when selection depends on the precision of the comparison.
+            if self.ambiguous_test[bi]:
+                continue
             kind = self.kinds[tv] if tv >= 0 else -1
             if kind == _LAT_CONST:
                 for e in range(es, es + ec):
