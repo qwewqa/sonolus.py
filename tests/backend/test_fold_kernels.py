@@ -159,6 +159,14 @@ def test_fold_matches_oracle_bit_for_bit(op, data):
 # --------------------------------------------------------------------------
 
 
+def test_intermediate_rounding_matches_python():
+    # A fused multiply-add makes this zero truthy. Replacing pow(x, 2) with
+    # x * x or pow(2, x) with exp2(x) can also change the last bit.
+    check(Op.Lerp, [1.0, -9.0, 0.1])
+    check(Op.EaseInQuad, [0.0147])
+    check(Op.EaseInExpo, [0.0034])
+
+
 @pytest.mark.parametrize(
     ("x", "expected"),
     [
