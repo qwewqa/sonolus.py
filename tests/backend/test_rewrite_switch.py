@@ -228,6 +228,52 @@ def test_duplicate_cond_edge_dropped():
     _assert_semantics(build, seed={SEL.value: [5.0]})
 
 
+def test_dropping_a_duplicate_case_can_enable_a_later_splice():
+    def build():
+        first, second, third, fourth = [
+            BasicBlock(test=IRPureInstr(Op.Equal, [_sel(), IRConst(c)])) for c in (1, 1, 3, 4)
+        ]
+        first.connect_to(BasicBlock(statements=[_log(1)]), None)
+        first.connect_to(second, 0)
+        # Once the second test for 1 is gone, only the third block reaches the fourth.
+        second.connect_to(fourth, None)
+        second.connect_to(third, 0)
+        third.connect_to(BasicBlock(statements=[_log(3)]), None)
+        third.connect_to(fourth, 0)
+        fourth.connect_to(BasicBlock(statements=[_log(4)]), None)
+        fourth.connect_to(BasicBlock(statements=[_log(-1)]), 0)
+        return first
+
+    after = _text(build, _SSA_RSW)
+    assert after.count("goto when") == 1
+    assert len(_switch_case_lines(_parse_sections(after)[0])) == 4
+    for value in (1, 2, 3, 4):
+        _assert_semantics(build, seed={SEL.value: [value]})
+
+
+def test_late_phi_conflict_preserves_the_successful_prefix():
+    def build():
+        first, second, third = [BasicBlock(test=IRPureInstr(Op.Equal, [_sel(), IRConst(c)])) for c in (1, 2, 3)]
+        first.statements = [IRSet(_sc("r"), IRConst(7)), IRSet(_sc("z"), IRConst(12))]
+        first.connect_to(BasicBlock(statements=[_log(10)]), None)
+        first.connect_to(second, 0)
+        shared = BasicBlock(statements=[_log(_rd("r")), _log(99)])
+        second.connect_to(shared, None)
+        second.connect_to(third, 0)
+        # The third case is safe on its own, but its default conflicts with the newly added second case.
+        third.statements = [IRSet(_sc("r"), _rd("z"))]
+        third.connect_to(BasicBlock(statements=[_log(30)]), None)
+        third.connect_to(shared, 0)
+        return first
+
+    after = _text(build, _SSA_RSW)
+    assert after.count("goto when") == 2
+    assert len(_switch_case_lines(_parse_sections(after)[0])) == 3
+    for value, expected in ((2, [7, 99]), (3, [30]), (4, [12, 99])):
+        _, standard = _assert_semantics(build, seed={SEL.value: [value]})
+        assert standard.log == expected
+
+
 def test_phis_at_targets_preserved():
     # Each arm assigns a distinct value to r; the join reads r via a phi. After
     # rewrite_switch the per-edge phi operands must still line up (verify() runs
@@ -264,9 +310,7 @@ def test_combine_blocks_refuses_splice_with_escaping_const_phi():
     # the head, but ``nxt`` shares successor A with the head and A's phi carries a
     # DISTINCT operand on the nxt->A edge (r == 5, defined in nxt) vs the head->A
     # edge (r == 7). Splicing would give the head two parallel edges to A with
-    # unequal phi operands (an SSA-invariant violation _rsw_splice_safe forbids), so
-    # the default block must stay un-spliced: BOTH switch blocks survive. Neutralizing
-    # the guard (forcing splice) makes verify() fail (unequal parallel operands).
+    # unequal phi operands, so both switch blocks must survive.
     def build():
         x = _sel(0)
         b = BasicBlock(statements=[IRSet(_sc("r"), IRConst(7))], test=IRPureInstr(Op.Equal, [x, IRConst(1)]))

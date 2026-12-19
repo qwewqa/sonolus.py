@@ -3849,46 +3849,53 @@ def _run_dce(Func f):
 
 
 # ---- general model-driven SSA arena rebuilder ----------------------------
-# A plan block holds the original value ids in schedule order, a test id (-1
-# for none), and edges [target, kind, condition, is_int, source_edge].
-# Switch splicing and LICM redirects retain the source edge's phi operand.
-# Only a preheader joining multiple entries needs new phis. Each such item
-# ("pre_phi", original_phi) reads the original entry operands, and edge -1
-# passes the corresponding new value to the original header phi.
+# A redirected edge keeps its original id for phi lookup. When a preheader
+# merges several entries, the new edge has no source (-1). Its operands are
+# the preheader phis cloned from the corresponding header phis.
+cdef struct _PlanEdge:
+    int32_t dst
+    int32_t source_edge
+    uint8_t kind
+    uint8_t is_int
+    double cond
 
-cdef Func _emit_from_model(Func src, list pblocks, int32_t entry_pb):
-    cdef Func dst = Func()
+
+cdef class _PlanBlock:
+    cdef int32_t test
+    cdef vector[_PlanEdge] edges
+    cdef list items  # Source value ids in schedule order.
+    cdef bint clone_phis  # A preheader with multiple entries copies its header's phis.
+
+
+cdef _PlanBlock _plan_block(Func f, int32_t b):
+    cdef _PlanBlock plan = _PlanBlock()
+    cdef int32_t e, start = f.blocks[b].edge_start
+    plan.test = f.blocks[b].test_val
+    plan.edges.reserve(f.blocks[b].edge_count)
+    for e in range(start, start + f.blocks[b].edge_count):
+        plan.edges.push_back(_PlanEdge(f.edges[e].dst, e, f.edges[e].cond_kind,
+                                       f.edges[e].cond_is_int, f.edges[e].cond))
+    return plan
+
+
+cdef list _model_rpo(list pblocks, int32_t entry):
     if len(pblocks) > INT32_MAX:
         raise MemoryError()
     cdef int32_t npb = len(pblocks)
-    cdef int32_t node, idx, ch, k, b, target, old, ni, arg, ninc, j, e, operand
-    cdef int64_t total_edges = 0, total_args = 0, total_instrs = 0
-    cdef vector[int32_t] newblk = vector[int32_t](npb, -1)
-    cdef vector[int32_t] newidx = vector[int32_t](src.n_instrs, -1)
-    cdef vector[int32_t] counts, positions
-    cdef vector[vector[int32_t]] incoming
-    cdef dict pre_phi = {}
-    cdef dict places = {}
-    cdef dict overrides = {}
-    cdef dict plan
-    cdef BlockInfo* block
-    cdef Instr* ins
-    cdef bint clone
-    cdef list outgoing
-
-    # Reachability and RPO over the planned edges.
-    visited = bytearray(npb)
-    post = []
-    if entry_pb < 0 or entry_pb >= npb:
-        raise KeyError(entry_pb)
-    stack = [(entry_pb, 0)]
-    visited[entry_pb] = 1
+    cdef int32_t node, idx, ch
+    cdef _PlanBlock plan
+    cdef bytearray visited = bytearray(npb)
+    cdef list post = []
+    if entry < 0 or entry >= npb:
+        raise KeyError(entry)
+    stack = [(entry, 0)]
+    visited[entry] = 1
     while stack:
         node, idx = stack[len(stack) - 1]
-        outgoing = <list>(<dict>pblocks[node])["edges"]
-        if idx < len(outgoing):
+        plan = <_PlanBlock>pblocks[node]
+        if idx < <int32_t>plan.edges.size():
             stack[len(stack) - 1] = (node, idx + 1)
-            ch = <int32_t>(<list>outgoing[idx])[0]
+            ch = plan.edges[idx].dst
             if ch < 0 or ch >= npb:
                 raise KeyError(ch)
             if not visited[ch]:
@@ -3897,59 +3904,76 @@ cdef Func _emit_from_model(Func src, list pblocks, int32_t entry_pb):
         else:
             post.append(node)
             stack.pop()
-    cdef list order = list(reversed(post))
+    post.reverse()
+    return post
+
+
+cdef Func _emit_from_model(Func src, list pblocks, list order):
+    cdef Func dst = Func()
+    cdef int32_t npb = len(pblocks)
+    cdef int32_t k, b, target, old, ni, arg, ninc, j, e, operand
+    cdef int64_t total_edges = 0, total_args = 0, total_instrs = 0
+    cdef vector[int32_t] newblk = vector[int32_t](npb, -1)
+    cdef vector[int32_t] newidx = vector[int32_t](src.n_instrs, -1)
+    cdef vector[int32_t] counts, positions
+    cdef vector[vector[int32_t]] incoming
+    cdef dict pre_phi = {}
+    cdef dict places = {}
+    cdef dict overrides = {}
+    cdef _PlanBlock plan
+    cdef _PlanEdge spec
+    cdef BlockInfo* block
+    cdef Instr* ins
     cdef int32_t nb = len(order)
     for k in range(nb):
         b = <int32_t>order[k]
         newblk[b] = k
-        total_edges += len(<list>(<dict>pblocks[b])["edges"])
+        total_edges += (<_PlanBlock>pblocks[b]).edges.size()
 
     dst._copy_pools(src, True)
     dst.is_ssa = True
     dst._allocate_graph(nb, total_edges)
-    dst.entry_block = mapped_index(newblk, entry_pb)
+    dst.entry_block = mapped_index(newblk, src.entry_block)
     incoming.resize(nb)
     index_incoming_edges(src, counts, positions)
     for k in range(nb):
-        plan = <dict>pblocks[<int32_t>order[k]]
+        plan = <_PlanBlock>pblocks[<int32_t>order[k]]
         block = &dst.blocks[k]
         block.rpo = k
         block.idom = -1
         block.edge_start = dst.n_edges
         block.test_val = -1
-        for spec in <list>plan["edges"]:
-            target = mapped_index(newblk, <int32_t>spec[0])
+        for spec in plan.edges:
+            target = mapped_index(newblk, spec.dst)
             e = dst.n_edges
             dst.edges[e].src = k
             dst.edges[e].dst = target
-            dst.edges[e].cond_kind = <uint8_t>spec[1]
-            dst.edges[e].cond = <double>spec[2]
-            dst.edges[e].cond_is_int = <uint8_t>spec[3]
-            if dst.edges[e].cond_kind == EDGE_COND_VALUE:
-                block.test_val = <int32_t>plan["test"]
-            incoming[target].push_back(<int32_t>spec[4])
+            dst.edges[e].cond_kind = spec.kind
+            dst.edges[e].cond = spec.cond
+            dst.edges[e].cond_is_int = spec.is_int
+            if spec.kind == EDGE_COND_VALUE:
+                block.test_val = plan.test
+            incoming[target].push_back(spec.source_edge)
             dst.n_edges += 1
         block.edge_count = dst.n_edges - block.edge_start
 
     # Number all definitions before resolving forward references.
     for k in range(nb):
-        plan = <dict>pblocks[<int32_t>order[k]]
+        plan = <_PlanBlock>pblocks[<int32_t>order[k]]
         block = &dst.blocks[k]
         block.instr_start = <int32_t>total_instrs
         block.phi_start = block.instr_start
         block.phi_count = 0
-        total_instrs += len(<list>plan["items"])
+        total_instrs += len(plan.items)
         if total_instrs > INT32_MAX:
             raise MemoryError()
         block.instr_count = <int32_t>total_instrs - block.instr_start
         ni = block.instr_start
         ninc = <int32_t>incoming[k].size()
-        for item in <list>plan["items"]:
-            clone = type(item) is tuple
-            old = <int32_t>item[1] if clone else <int32_t>item
+        for old in plan.items:
             if old < 0 or old >= src.n_instrs:
                 raise KeyError(old)
-            if clone:
+            if plan.clone_phis and src.instrs[old].op == OPX_PHI:
                 pre_phi[old] = ni
             else:
                 newidx[old] = ni
@@ -3967,18 +3991,16 @@ cdef Func _emit_from_model(Func src, list pblocks, int32_t entry_pb):
     dst._allocate_values(total_instrs, total_args)
     arg = 0
     for k in range(nb):
-        plan = <dict>pblocks[<int32_t>order[k]]
+        plan = <_PlanBlock>pblocks[<int32_t>order[k]]
         block = &dst.blocks[k]
         if block.test_val >= 0:
             block.test_val = mapped_index(newidx, block.test_val)
         ni = block.instr_start
-        for item in <list>plan["items"]:
-            clone = type(item) is tuple
-            old = <int32_t>item[1] if clone else <int32_t>item
+        for old in plan.items:
             if src.instrs[old].op == OPX_PHI:
                 ins = &dst.instrs[ni]
                 ins[0] = src.instrs[old]
-                if clone:
+                if plan.clone_phis:
                     ins.flags = 0
                 ins.block = k
                 ins.arg_start = arg
@@ -4239,8 +4261,10 @@ cdef tuple _licm_plan_loop(
 
 cdef Func _licm_apply_batch(Func f, LoopForest F, list loops, dict placed):
     cdef int32_t nb = f.n_blocks
-    cdef int32_t b, vid, istart, icount, es, ec, e, header, L
+    cdef int32_t b, vid, istart, icount, e, header, L
     cdef int32_t pred, index, source_edge, pre_pb
+    cdef _PlanBlock plan
+    cdef _PlanEdge edge
     cdef list incoming = [None] * nb
     for L in loops:
         incoming[F.header[L]] = []
@@ -4252,16 +4276,12 @@ cdef Func _licm_apply_batch(Func f, LoopForest F, list loops, dict placed):
     for b in range(nb):
         istart = f.blocks[b].instr_start
         icount = f.blocks[b].instr_count
-        items = [vid for vid in range(istart, istart + icount) if vid not in placed]
-        test = f.blocks[b].test_val
-        edges = []
-        es = f.blocks[b].edge_start
-        ec = f.blocks[b].edge_count
-        for e in range(es, es + ec):
-            edges.append([f.edges[e].dst, f.edges[e].cond_kind, f.edges[e].cond, f.edges[e].cond_is_int, e])
-            if incoming[f.edges[e].dst] is not None:
-                (<list>incoming[f.edges[e].dst]).append(e)
-        pblocks.append({"items": items, "test": test, "edges": edges})
+        plan = _plan_block(f, b)
+        plan.items = [vid for vid in range(istart, istart + icount) if vid not in placed]
+        for edge in plan.edges:
+            if incoming[edge.dst] is not None:
+                (<list>incoming[edge.dst]).append(edge.source_edge)
+        pblocks.append(plan)
 
     # Each split redirects only original entry edges of its own header.
     # Keep the preheader and its phis even if an ancestor took every value.
@@ -4278,28 +4298,28 @@ cdef Func _licm_apply_batch(Func f, LoopForest F, list loops, dict placed):
             # A sole value edge can miss. Its predecessor still guards the loop.
             if (f.edges[source_edge].cond_kind == EDGE_COND_NONE and f.blocks[pred].edge_count == 1
                     and f.blocks[pred].phi_count == 0):
-                (<dict>pblocks[pred])["items"].extend(hoist_items)
+                (<_PlanBlock>pblocks[pred]).items.extend(hoist_items)
                 continue
 
         if len(pblocks) >= INT32_MAX:
             raise MemoryError()
         pre_pb = len(pblocks)
-        pre_phis = []
+        plan = _PlanBlock()
+        plan.test = -1
         if source_edge == -1:
-            # Merge the external operands of each header phi in the preheader.
+            plan.clone_phis = True
             istart = f.blocks[header].phi_start
-            for vid in range(istart, istart + f.blocks[header].phi_count):
-                pre_phis.append(("pre_phi", vid))
+            plan.items = list(range(istart, istart + f.blocks[header].phi_count))
+            plan.items.extend(hoist_items)
+        else:
+            plan.items = hoist_items
         for e in entry_edges:
             pred = f.edges[e].src
             index = e - f.blocks[pred].edge_start
-            (<list>(<dict>pblocks[pred])["edges"])[index][0] = pre_pb
-        pblocks.append({
-            "items": pre_phis + hoist_items,
-            "test": -1,
-            "edges": [[header, EDGE_COND_NONE, 0.0, 0, source_edge]],
-        })
-    return _emit_from_model(f, pblocks, f.entry_block)
+            (<_PlanBlock>pblocks[pred]).edges[index].dst = pre_pb
+        plan.edges.push_back(_PlanEdge(header, source_edge, EDGE_COND_NONE, 0, 0.0))
+        pblocks.append(plan)
+    return _emit_from_model(f, pblocks, _model_rpo(pblocks, f.entry_block))
 
 
 def _licm_pass_once(Func f, int32_t max_plans=2147483647, batch_count=None):
@@ -4365,13 +4385,8 @@ def _run_licm(Func f):
 
 
 # ---- rewrite_switch -------------------------------------------------------
-# Two rewrites: (1) a two-way block {VALUE 0 -> false, NONE ->
-# true} whose test is Equal(x, C) with C an OPX_CONST becomes test=x with the true
-# edge carrying cond=C and the false edge becoming the NONE default; (2) chain
-# splicing: while the default target is an empty single-pred block with the same
-# test, splice its cases up (dropping duplicate conds) and let it die. Runs on SSA
-# via the general model builder _emit_from_model, rebuilding tests + edges and
-# relocating escaping consts to entry.
+# Turn equality tests into switch cases, then combine chains of switches
+# on the same value by following their default edges.
 
 
 cdef bint _rsw_block_empty(Func f, int32_t b) noexcept nogil:
@@ -4381,22 +4396,18 @@ cdef bint _rsw_block_empty(Func f, int32_t b) noexcept nogil:
     istart = f.blocks[b].instr_start
     icount = f.blocks[b].instr_count
     for i in range(istart, istart + icount):
-        # A side-effecting instr can lack FLAG_STMT_ROOT (see _run_dce); splicing the block away would delete it.
+        # A side effect can lack FLAG_STMT_ROOT after SSA promotion.
         if f.instrs[i].flags & (FLAG_STMT_ROOT | FLAG_SIDE_EFFECT):
             return False
     return True
 
 
-def _rsw_ext_ref(Func f):
-    # Set of value ids referenced from a block OTHER than their defining block
-    # (operands, phi operands, block tests, and dynamic place index/block refs).
-    # A chain block that is empty of statements/phis may still *define* a value
-    # (a short-circuit Equal, or -- because SSA places consts in a dominator block
-    # -- a downstream phi-operand const) used by a survivor; splicing it away would
-    # orphan that value. Consts are freely relocatable (moved to entry on splice);
-    # a non-const external reference makes the block un-spliceable.
+cdef void _rsw_ext_ref(Func f, vector[uint8_t]& ext) except *:
+    # Even an empty block can define a value used elsewhere, e.g. a constant
+    # feeding a downstream phi. Constants can move to entry. Other escaping
+    # definitions prevent the splice.
     cdef int32_t i, bi, op, astart, k, a, pid, iv, br, b, tv
-    ext = set()
+    ext.resize(f.n_instrs, 0)
     for i in range(f.n_instrs):
         bi = f.instrs[i].block
         op = f.instrs[i].op
@@ -4404,264 +4415,191 @@ def _rsw_ext_ref(Func f):
         for k in range(f.instrs[i].nargs):
             a = <int32_t>f.args[astart + k]
             if f.instrs[a].block != bi:
-                ext.add(a)
+                ext[a] = 1
         if op == OPX_GET or op == OPX_SET:
             pid = f.instrs[i].aux
             iv = f.places[pid].index_val
             if iv >= 0 and f.instrs[iv].block != bi:
-                ext.add(iv)
+                ext[iv] = 1
             if f.places[pid].kind == PLACE_DYNAMIC_BLOCK:
                 br = f.places[pid].block_ref
                 if f.instrs[br].block != bi:
-                    ext.add(br)
+                    ext[br] = 1
     for b in range(f.n_blocks):
         tv = f.blocks[b].test_val
         if tv >= 0 and f.instrs[tv].block != b:
-            ext.add(tv)
-    return ext
+            ext[tv] = 1
 
 
-cdef bint _rsw_relocatable(Func f, int32_t nxt, set ext) except -1:
+cdef bint _rsw_relocatable(Func f, int32_t nxt, const vector[uint8_t]& ext) noexcept:
     # nxt is spliceable iff every value it defines that is referenced externally is
     # an OPX_CONST (relocatable to entry).
     cdef int32_t vid, istart = f.blocks[nxt].instr_start, icount = f.blocks[nxt].instr_count
     for vid in range(istart, istart + icount):
-        if vid in ext and f.instrs[vid].op != OPX_CONST:
+        if ext[vid] and f.instrs[vid].op != OPX_CONST:
             return False
     return True
 
 
-def _rsw_splice_safe(Func f, list kept, list nxt_edges, list rank_by_edge):
-    # Refuse a splice that would give the head parallel edges to one target
-    # carrying unequal phi operands. Phi operands correspond to incoming edges in
-    # ascending original edge-index order, and each mutable edge retains that index
-    # as ``key``. Compare those operands directly; where an operand was defined is
-    # not enough, because nxt can copy a different head-defined value into the phi.
-    cdef int32_t t, ps, pc, p, astart, head_key, nxt_key
-    cdef int32_t head_arg, nxt_arg
-    # Match the splice's duplicate-condition filtering so an unreachable edge that
-    # will be dropped cannot unnecessarily prevent an otherwise safe rewrite.
-    existing = set()
-    for ed in kept:
-        if <int32_t>(<dict>ed)["ck"] == EDGE_COND_VALUE:
-            existing.add((<dict>ed)["cond"])
-    surviving_nxt = []
-    for ed in nxt_edges:
-        if <int32_t>(<dict>ed)["ck"] == EDGE_COND_VALUE and (<dict>ed)["cond"] in existing:
-            continue
-        surviving_nxt.append(ed)
-        if <int32_t>(<dict>ed)["ck"] == EDGE_COND_VALUE:
-            existing.add((<dict>ed)["cond"])
-
-    b_targets = set()
-    for ed in kept:
-        b_targets.add(<int32_t>(<dict>ed)["dst"])
-    for ed in surviving_nxt:
-        t = <int32_t>(<dict>ed)["dst"]
-        if t not in b_targets:
-            continue
-        pc = f.blocks[t].phi_count
-        if pc == 0:
-            continue
-        ps = f.blocks[t].phi_start
-        for p in range(ps, ps + pc):
-            astart = f.instrs[p].arg_start
-            nxt_key = <int32_t>(<dict>ed)["key"]
-            nxt_arg = <int32_t>f.args[astart + <int32_t>rank_by_edge[nxt_key]]
-            for head_ed in kept:
-                if <int32_t>(<dict>head_ed)["dst"] != t:
-                    continue
-                head_key = <int32_t>(<dict>head_ed)["key"]
-                head_arg = <int32_t>f.args[astart + <int32_t>rank_by_edge[head_key]]
-                if head_arg != nxt_arg:
-                    return False
+cdef bint _rsw_equal(Func f, _PlanBlock plan) noexcept:
+    # Equal(x, C) with {0: false, default: true} becomes a switch on x.
+    cdef int32_t tv = plan.test
+    cdef int32_t a, c
+    cdef _PlanEdge* yes
+    cdef _PlanEdge* no
+    if plan.edges.size() != 2 or tv < 0 or f.instrs[tv].op != OP_Equal or f.instrs[tv].nargs != 2:
+        return False
+    if plan.edges[0].kind == EDGE_COND_NONE:
+        yes, no = &plan.edges[0], &plan.edges[1]
+    else:
+        yes, no = &plan.edges[1], &plan.edges[0]
+    if yes.kind != EDGE_COND_NONE or no.kind != EDGE_COND_VALUE or no.cond != 0.0:
+        return False
+    a = <int32_t>f.args[f.instrs[tv].arg_start]
+    c = <int32_t>f.args[f.instrs[tv].arg_start + 1]
+    if f.instrs[a].op == OPX_CONST:
+        a, c = c, a
+    elif f.instrs[c].op != OPX_CONST:
+        return False
+    plan.test = a
+    yes.kind = EDGE_COND_VALUE
+    yes.cond = f.consts[f.instrs[c].aux]
+    yes.is_int = 1 if (f.instrs[c].flags & FLAG_CONST_IS_INT) else 0
+    no.kind = EDGE_COND_NONE
+    no.cond = 0.0
+    no.is_int = 0
     return True
 
 
-def _rsw_rpo(list out, int32_t entry, int32_t nb):
-    visited = [False] * nb
-    post = []
-    stack = [(entry, 0)]
-    visited[entry] = True
-    cdef int32_t node, idx
-    while stack:
-        top = stack[len(stack) - 1]
-        node = <int32_t>top[0]
-        idx = <int32_t>top[1]
-        edges = <list>out[node]
-        if idx < len(edges):
-            stack[len(stack) - 1] = (node, idx + 1)
-            ch = <int32_t>(<dict>edges[idx])["dst"]
-            if not <bint>visited[ch]:
-                visited[ch] = True
-                stack.append((ch, 0))
-        else:
-            post.append(node)
-            stack.pop()
-    return list(reversed(post))
+cdef bint _rsw_chain(Func f, list plans, int32_t b, vector[int32_t]& incoming,
+                     const vector[int32_t]& positions, vector[uint8_t]& ext) except -1:
+    cdef _PlanBlock head = <_PlanBlock>plans[b]
+    cdef _PlanBlock tail
+    cdef int32_t i, nxt, first, p, other, default = -1
+    cdef _PlanEdge edge
+    cdef bint changed = False
+    cdef set cases
+    cdef dict targets
+    cdef vector[uint8_t] drop
+    if head.test < 0:
+        return False
+    for i in range(<int32_t>head.edges.size()):
+        if head.edges[i].kind == EDGE_COND_NONE:
+            default = i
+            break
+    while default >= 0:
+        nxt = head.edges[default].dst
+        tail = <_PlanBlock>plans[nxt]
+        if nxt == b or nxt == f.entry_block or incoming[nxt] != 1 or head.test != tail.test:
+            break
+        if not _rsw_block_empty(f, nxt):
+            break
+        if ext.empty():
+            _rsw_ext_ref(f, ext)
+        if not _rsw_relocatable(f, nxt, ext):
+            break
+
+        if not changed:
+            cases = set()
+            targets = {}
+            for edge in head.edges:
+                if edge.kind == EDGE_COND_VALUE:
+                    cases.add(edge.cond)
+                    if f.blocks[edge.dst].phi_count:
+                        targets[edge.dst] = edge.source_edge
+
+        # Build the chain incrementally. A duplicate case never reaches its
+        # target. For surviving parallel edges, SSA requires identical phi
+        # operands, so one original edge per target is enough for comparison.
+        # On conflict, abandon the scratch tables before mutating either block.
+        drop.clear()
+        for edge in tail.edges:
+            if edge.kind == EDGE_COND_VALUE:
+                if edge.cond in cases:
+                    drop.push_back(1)
+                    continue
+                cases.add(edge.cond)
+            drop.push_back(0)
+            if not f.blocks[edge.dst].phi_count:
+                continue
+            if edge.dst in targets:
+                other = targets[edge.dst]
+                first = f.blocks[edge.dst].phi_start
+                for p in range(first, first + f.blocks[edge.dst].phi_count):
+                    if phi_operand(f, p, edge.source_edge, positions) != phi_operand(f, p, other, positions):
+                        return changed
+            else:
+                targets[edge.dst] = edge.source_edge
+
+        # The default may precede some cases. Preserve their order, then
+        # append the surviving suffix. Moving an edge keeps its incoming count.
+        head.edges.erase(head.edges.begin() + default)
+        incoming[nxt] -= 1
+        default = -1
+        for i in range(<int32_t>tail.edges.size()):
+            edge = tail.edges[i]
+            if drop[i]:
+                incoming[edge.dst] -= 1
+                continue
+            if edge.kind == EDGE_COND_NONE and default < 0:
+                default = <int32_t>head.edges.size()
+            head.edges.push_back(edge)
+        tail.edges.clear()
+        changed = True
+    return changed
 
 
 def _run_rewrite_switch(Func f):
     cdef int32_t nb = f.n_blocks
-    cdef int32_t b, e, es, ec, tv, a0, a1, const_v, other_v, _d
-    cdef int32_t entry = f.entry_block
+    cdef int32_t b, vid, start
     cdef bint changed = False
-    cdef list ic = [0] * nb
-
-    # mutable edge model.
-    out = [[] for _ in range(nb)]
+    cdef vector[int32_t] incoming, positions
+    cdef vector[uint8_t] ext
+    cdef _PlanBlock plan
+    cdef _PlanEdge edge
+    cdef list plans = []
+    if f.entry_block < 0 or f.entry_block >= nb:
+        raise KeyError(f.entry_block)
     for b in range(nb):
-        es = f.blocks[b].edge_start
-        ec = f.blocks[b].edge_count
-        for e in range(es, es + ec):
-            (<list>out[b]).append({
-                "dst": f.edges[e].dst, "ck": f.edges[e].cond_kind,
-                "cond": f.edges[e].cond, "ci": f.edges[e].cond_is_int, "key": e,
-            })
-    test_val = [f.blocks[b].test_val for b in range(nb)]
+        plan = _plan_block(f, b)
+        if _rsw_equal(f, plan):
+            changed = True
+        plans.append(plan)
+    index_incoming_edges(f, incoming, positions)
 
-    # Original edge index -> operand position in a destination phi. Mutable edges
-    # retain their original index as ``key`` throughout splicing.
-    rank_by_edge = [0] * f.n_edges
-    for e in range(f.n_edges):
-        _d = f.edges[e].dst
-        rank_by_edge[e] = ic[_d]
-        ic[_d] = <int32_t>ic[_d] + 1
-
-    # (1) ifs_to_switch.
-    for b in range(nb):
-        edges = <list>out[b]
-        if len(edges) != 2:
-            continue
-        val_edge = None
-        none_edge = None
-        for ed in edges:
-            if <int32_t>(<dict>ed)["ck"] == EDGE_COND_VALUE and (<dict>ed)["cond"] == 0.0:
-                val_edge = <dict>ed
-            elif <int32_t>(<dict>ed)["ck"] == EDGE_COND_NONE:
-                none_edge = <dict>ed
-        if val_edge is None or none_edge is None:
-            continue
-        tv = <int32_t>test_val[b]
-        if tv < 0 or f.instrs[tv].op != OP_Equal or f.instrs[tv].nargs != 2:
-            continue
-        a0 = <int32_t>f.args[f.instrs[tv].arg_start]
-        a1 = <int32_t>f.args[f.instrs[tv].arg_start + 1]
-        if f.instrs[a0].op == OPX_CONST:
-            const_v = a0
-            other_v = a1
-        elif f.instrs[a1].op == OPX_CONST:
-            other_v = a0
-            const_v = a1
-        else:
-            continue
-        test_val[b] = other_v
-        none_edge["ck"] = EDGE_COND_VALUE
-        none_edge["cond"] = f.consts[f.instrs[const_v].aux]
-        none_edge["ci"] = 1 if (f.instrs[const_v].flags & FLAG_CONST_IS_INT) else 0
-        val_edge["ck"] = EDGE_COND_NONE
-        val_edge["cond"] = 0.0
-        val_edge["ci"] = 0
-        changed = True
-
-    # (2) combine_blocks: splice same-test empty single-pred default chains.
-    ext = _rsw_ext_ref(f)
-    # Per-block incoming-edge count over the mutable model, maintained
-    # incrementally across splices so the single-predecessor test is O(1).
-    # Seeding from the marshaled edges is valid because (1) rewrites edge
-    # conds in place and never changes an edge's dst.
-    processed = set()
-    queue = [entry]
+    # Finish the head before scheduling successors. Each absorbed default
+    # loses its only incoming edge and all other cases stay in the same order.
+    cdef bytearray processed = bytearray(nb)
+    queue = [f.entry_block]
     while queue:
         b = <int32_t>queue.pop()
-        if b in processed:
+        if processed[b]:
             continue
-        processed.add(b)
-        for ed in <list>out[b]:
-            queue.append(<int32_t>(<dict>ed)["dst"])
-        default = None
-        for ed in <list>out[b]:
-            if <int32_t>(<dict>ed)["ck"] == EDGE_COND_NONE:
-                default = <dict>ed
-                break
-        if default is None:
-            continue
-        nxt = <int32_t>default["dst"]
-        if b == nxt or nxt == entry:
-            continue
-        if <int32_t>test_val[b] < 0 or test_val[b] != test_val[nxt]:
-            continue
-        if not _rsw_block_empty(f, nxt):
-            continue
-        if <int32_t>ic[nxt] > 1:
-            continue
-        # splice-safety: nxt must define no non-const value used by a survivor
-        # (see _rsw_ext_ref). Escaping consts are relocated to entry below.
-        if not _rsw_relocatable(f, nxt, ext):
-            continue
-        kept = [ed for ed in <list>out[b] if ed is not default]
-        # splice-safety: refuse if it would create parallel edges from b to a
-        # shared successor carrying unequal phi operands (see _rsw_splice_safe).
-        if not _rsw_splice_safe(f, kept, <list>out[nxt], rank_by_edge):
-            continue
-        # splice.
-        existing = set()
-        for ed in kept:
-            if <int32_t>(<dict>ed)["ck"] == EDGE_COND_VALUE:
-                existing.add((<dict>ed)["cond"])
-        for ed in <list>out[nxt]:
-            # Each of nxt's edges leaves nxt; keep ``ic`` in step as edges move
-            # from nxt to b (net zero) or are dropped as duplicates (net -1).
-            _d = <int32_t>(<dict>ed)["dst"]
-            ic[_d] = <int32_t>ic[_d] - 1
-            if <int32_t>(<dict>ed)["ck"] == EDGE_COND_VALUE and (<dict>ed)["cond"] in existing:
-                continue  # duplicate cond: unreachable, drop
-            kept.append(ed)
-            ic[_d] = <int32_t>ic[_d] + 1
-            if <int32_t>(<dict>ed)["ck"] == EDGE_COND_VALUE:
-                existing.add((<dict>ed)["cond"])
-        out[b] = kept
-        out[nxt] = []  # nxt is now unreachable
-        ic[nxt] = <int32_t>ic[nxt] - 1  # default edge b->nxt removed
-        changed = True
-        processed.discard(b)
-        queue.append(b)
+        processed[b] = 1
+        if _rsw_chain(f, plans, b, incoming, positions, ext):
+            changed = True
+        plan = <_PlanBlock>plans[b]
+        for edge in plan.edges:
+            queue.append(edge.dst)
 
     if not changed:
         return (f, False)
 
-    # apply: build a value model reflecting the mutated tests + edges, relocating
-    # any externally-referenced const from a now-unreachable block into entry (its
-    # own block dies but its value is still a live phi operand / operand elsewhere),
-    # then rebuild via the general model builder.
-    reach = set(_rsw_rpo(out, entry, nb))
-    pblocks = []
-    cdef int32_t vid, istart, icount
-    for b in range(nb):
-        istart = f.blocks[b].instr_start
-        icount = f.blocks[b].instr_count
-        items = list(range(istart, istart + icount))
-        test = <int32_t>test_val[b]
-        edges = []
-        for ed in <list>out[b]:
-            edges.append([
-                <int32_t>(<dict>ed)["dst"], <int32_t>(<dict>ed)["ck"],
-                <double>(<dict>ed)["cond"], <int32_t>(<dict>ed)["ci"], <int32_t>(<dict>ed)["key"],
-            ])
-        pblocks.append({"items": items, "test": test, "edges": edges})
-    relocate = []
-    for b in range(nb):
-        if b in reach:
-            continue
-        istart = f.blocks[b].instr_start
-        icount = f.blocks[b].instr_count
-        for vid in range(istart, istart + icount):
-            if f.instrs[vid].op == OPX_CONST and vid in ext:
-                relocate.append(vid)
-    if relocate:
-        (<dict>pblocks[entry])["items"].extend(relocate)
-    newf = _emit_from_model(f, pblocks, entry)
-    return (newf, True)
+    cdef list order = _model_rpo(plans, f.entry_block)
+    for b in order:
+        start = f.blocks[b].instr_start
+        (<_PlanBlock>plans[b]).items = list(range(start, start + f.blocks[b].instr_count))
+    if len(order) < nb:
+        if ext.empty():
+            _rsw_ext_ref(f, ext)
+        for b in range(nb):
+            if (<_PlanBlock>plans[b]).items is not None:
+                continue
+            start = f.blocks[b].instr_start
+            for vid in range(start, start + f.blocks[b].instr_count):
+                if f.instrs[vid].op == OPX_CONST and ext[vid]:
+                    (<_PlanBlock>plans[f.entry_block]).items.append(vid)
+    return (_emit_from_model(f, plans, order), True)
 
 
 def _run_sccp(Func f):
