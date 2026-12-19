@@ -6,6 +6,7 @@ from collections import UserString
 
 from sonolus.script.array import Array
 from sonolus.script.internal.constant import BasicConstantValue
+from sonolus.script.internal.impl import validate_value
 from sonolus.script.num import Num
 from sonolus.script.record import Record
 from tests.script.conftest import compile_fn
@@ -89,6 +90,12 @@ def test_wrapped_constant_can_refer_back_to_its_wrapper():
     del tag
     gc.collect()
     assert wrapper() is None
+
+
+def test_validating_none_uses_the_interned_constant():
+    value = validate_value(None)
+    assert value is BasicConstantValue.of(None)
+    assert value._as_py_() is None
 
 
 def test_constant_keys_compare_like_dictionary_keys():
