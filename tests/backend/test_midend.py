@@ -289,6 +289,35 @@ def _run_seeded(node, wsel):
     return it
 
 
+def test_sccp_revisits_an_executable_phi_input_after_a_back_edge():
+    # Both paths to the join initially supply zero. The back edge widens
+    # x, so the join must reconsider its existing input from the left arm.
+    entry = BasicBlock(statements=[IRSet(_sc("x"), IRConst(0))])
+    head = BasicBlock(test=_w(0))
+    left = BasicBlock(statements=[IRSet(_sc("y"), _rd("x"))])
+    right = BasicBlock(statements=[IRSet(_sc("y"), IRConst(0))])
+    join = BasicBlock(statements=[_log(_rd("y"))], test=_rd("x"))
+    tail = BasicBlock(statements=[IRSet(_sc("x"), IRConst(1))])
+    switch = BasicBlock(test=_rd("y"))
+    entry.connect_to(head)
+    head.connect_to(left)
+    head.connect_to(right, 0)
+    left.connect_to(join)
+    right.connect_to(join)
+    join.connect_to(tail, 0)
+    tail.connect_to(head)
+    join.connect_to(switch)
+    switch.connect_to(BasicBlock(statements=[_log(20)]), 0)
+    switch.connect_to(BasicBlock(statements=[_log(21)]), 1)
+    switch.connect_to(BasicBlock(statements=[_log(22)]))
+
+    lowered = ir.debug_run(entry, phases=["ssa", "sccp", "unssa"])
+    assert "DebugLog(22)" not in cfg_to_text(lowered)
+    node = cfg_to_engine_node(run_passes(lowered, MINIMAL_PASSES))
+    assert _run_seeded(node, 0).log == [0, 0, 20]
+    assert _run_seeded(node, 1).log == [0, 1, 21]
+
+
 @pytest.mark.parametrize("selector", [0, 1])
 def test_sccp_pruning_a_parallel_edge_preserves_other_phi_operands(selector):
     entry = BasicBlock(test=_w(0))
