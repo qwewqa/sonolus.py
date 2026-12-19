@@ -9,8 +9,7 @@ sane, semantically correct node at both STANDARD and FAST.
 
 Three sibling shapes cover the walkers the straight single-use chain misses:
 
-* multi-use top: sends phase 2 down the ``_tree_cost`` pricing walk (pre-fix:
-  crash at both FAST and STANDARD);
+* multi-use top exercises the duplication decision on a deep tree
 * deep runtime-constant if-conversion arm: used to price as cost 1 regardless of
   depth and emit an unbounded FLAG_MUST_FOLD tree past the cap (pre-fix: STANDARD
   crash) -- now ``_IfConv``'s depth-bounded walks reject the conversion;
@@ -31,7 +30,7 @@ import threading
 
 import pytest
 
-from sonolus.backend._opt import lower  # ruff: ignore[import-private-name]
+from sonolus.backend._opt import ir, lower  # ruff: ignore[import-private-name]
 from sonolus.backend.blocks import PlayBlock
 from sonolus.backend.interpret import Interpreter
 from sonolus.backend.ir import IRConst, IRGet, IRInstr, IRPureInstr, IRSet
@@ -86,12 +85,10 @@ def _build_chain(n: int, *, right_nested: bool = False) -> BasicBlock:
 
 
 def _build_multiuse_top_chain(n: int) -> BasicBlock:
-    """Like ``_build_chain`` but the chain is INLINABLE and its top value has TWO uses.
+    """Build a chain with a read-only seed and two uses of the final value.
 
-    Under PLAY/updateSequential, ``RuntimeUpdate`` is readable, non-writable, and
-    not runtime-constant, so the whole chain is inlinable-anywhere; the two
-    DebugLogs make the top value multi-use, sending phase 2 of ``_Lower._analyze``
-    down the ``_tree_cost`` pricing walk.
+    Both uses could recompute the result. The scheduler must account for
+    the cost of doing so without recursively descending the whole chain.
     """
     acc = BlockPlace(TempBlock("acc", 1), 0, 0)
     statements = [IRSet(acc, IRGet(BlockPlace(PlayBlock.RuntimeUpdate, 0, 0)))]
@@ -208,6 +205,14 @@ def _assert_structurally_sane(node) -> None:
     assert 0 < node_count < 2 * _N
     # The expression cap permits 1000 levels, with a small allowance for CFG wrappers.
     assert max_depth <= 1024, max_depth
+
+
+def test_debug_unssa_bounds_the_depth_of_inlined_values():
+    entry = _build_chain(_N, right_nested=True)
+    lowered = ir.debug_run(entry, phases=["ssa", "unssa"])
+    node = cfg_to_engine_node(run_passes(lowered, MINIMAL_PASSES))
+    _assert_structurally_sane(node)
+    assert _interpret_deep(node) == _interpret_deep(cfg_to_engine_node(run_passes(entry, MINIMAL_PASSES)))
 
 
 def test_deep_chain_standard_lowers_emits_and_interprets():

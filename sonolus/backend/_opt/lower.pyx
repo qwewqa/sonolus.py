@@ -146,6 +146,7 @@ from sonolus.backend._opt.analysis cimport (
     word_at,
 )
 from sonolus.backend._opt.midend cimport (
+    _MAX_FOLD_DEPTH,
     ValueUses,
     collect_uses,
     build_ssa,
@@ -191,27 +192,10 @@ cdef double _CASE_MAG_LIMIT = 16777216.0  # 2**24 (exact-integer bound of the f3
 cdef int64_t _CASE_SPAN_LIMIT = <int64_t>16777216  # 2**24
 
 
-# Cap on folded expression-tree depth: deeper values are force-materialized to
-# temps (in _Lower._analyze phase 2), and _IfConv uses it as its walk budget, so
-# every recursive tree walker stays well under the ~2200-frame C-stack crash
-# threshold. Real engine trees are far shallower; the cap only fires on
-# pathological input (e.g. a compile-time-unrolled accumulation loop).
-cdef int32_t _MAX_FOLD_DEPTH = 1000
-
-# Cap on the emitted size a runtime-constant value may contribute by duplication
-# (its real tree size times its use count). Depth alone cannot bound rtc folding:
-# multi-use at every level of a chain (repeated squaring of a runtime constant)
-# doubles the emitted arena per level -- 2^N instructions for an N-line source --
-# at depth ~N. Past the budget the value is force-materialized like a depth-capped
-# one, accepting that the temp defeats the runtime's own fold of that tree
-# (effective cost 1, runtime cost model), which keeps lowering linear in source
-# size. Trees of dup size <= 3 are exempt whatever their use count (see the leaf
-# note in _analyze) and stay linear anyway: one emits at most 3 per use, use counts
-# are bounded by the consuming instructions, and compounding cannot restart from an
-# exempt tree (a parent of two of them has size 7 and is gated again). Sizes of
-# folded rtc values therefore stay <= the budget (an exempt one is <= 3; any other
-# has size * use count <= the budget at a use count >= 1), which bounds the
-# _rtc_dup_size walk and keeps every memoized size in int32 range.
+# Repeated squaring can double a runtime-constant tree at every step.
+# Bound the emitted size times the number of uses, independently of
+# depth. Materializing a subtree prevents further doublings since its
+# temp read is no longer a runtime constant.
 cdef int32_t _RTC_DUP_BUDGET = 16384
 
 
@@ -1773,91 +1757,97 @@ def run_coalesce(entry, mode=None, callback=None):
 
 
 # ==========================================================================
-# Out-of-SSA + treeify (``midend.out_of_ssa`` is a naive debug-only variant).
-# Consumes a value-based SSA Func (build_ssa), produces a legal non-SSA arena
-# for allocate_func + emit_func.
+# Scheduling expressions for out-of-SSA lowering
 #
-# Pipeline (lower_from_ssa):
-#   1-3. _Lower.build()   scheduling decision + phi elimination + tree emission
-#                         with n-ary flatten & identity dropping, producing a
-#                         fresh non-SSA arena.
-#   4.   _coalesce()      final-schedule liveness -> interference -> coalesce
-#                         phi-copy / copy-related webs; delete self-copies.
-#   5.   cfg_cleanup(phi_safe=True) -> RPO layout, then _normalize_switch.
+# A temporary costs one store and three nodes per read. For a stable
+# expression with multiple uses we ignore the one-time store cost and
+# duplicate only trees that cost at most three nodes per use. Runtime
+# constants cost one at execution time regardless of tree size, but
+# duplicating them still consumes space in the compiler and the engine.
 #
-# SCHEDULING SEMANTICS, per SSA value v:
-#
-# * Use positions: a normal operand use is at its consumer instruction; a block
-#   test use is at the block END; a phi operand use is at the END of the
-#   corresponding predecessor edge (per the incoming-edge contract).
-# * ``rematerializable/inlinable-anywhere`` (``inlinable[v]``): recomputable at
-#   any point v dominates. Structurally: OPX_CONST; a non-writable real-block
-#   OPX_GET with a constant or itself-stable index; a pure op all of whose
-#   operands are stable (materialized temp / phi / const / undef) or themselves
-#   inlinable. Writable/dynamic/array reads, Random, and side-effecting values
-#   are NOT inlinable. (Decision-aware: computed bottom-up in value-id order, so
-#   a materialized operand counts as a stable leaf.)
-# * ``runtime-constant tree`` (``_rtc``): pure ops over OPX_CONST +
-#   PLACE_RUNTIME_CONST reads. Folded/duplicated, never gated by
-#   loop-crossing or the multi-use cost rule -- a temp defeats the runtime's own
-#   constant folding (effective cost 1, runtime cost model) -- including into phi
-#   copies (safe: no phi/temp reads). Two compile-side caps force a temp anyway:
-#   the depth cap (_MAX_FOLD_DEPTH) and the duplication size budget
-#   (_RTC_DUP_BUDGET, real tree size times use count), which stops multi-use
-#   chains from compounding the emitted arena exponentially.
-# * Decision (skipping consts/undef/phis/roots):
-#     - use_count==0 & not side-effecting        -> DROP.
-#     - side-effecting non-root                  -> MATERIALISE (never fold an
-#                                                    effect; matches the naive
-#                                                    lowering exactly).
-#     - runtime-constant tree                    -> FOLD/DUP (materialized only
-#                                                    past the depth cap or the
-#                                                    dup-size budget).
-#     - used by a phi (and not runtime-const)    -> MATERIALISE (phi operands are
-#                                                    a temp or a runtime-const
-#                                                    tree, so coalescing owns the
-#                                                    copy web and no folded tree
-#                                                    can read a phi temp / form a
-#                                                    lowering cycle).
-#     - inlinable[v]:
-#         single-use  -> FOLD unless crosses_loop(def, use) (sinking into a
-#                        deeper loop; then MATERIALISE, hoisting the single eval).
-#         multi-use   -> DUPLICATE iff decision-aware tree cost < 4 (a
-#                        materialized operand costs 3, a scalar-temp get), else
-#                        MATERIALISE.
-#     - not inlinable (pinned OPX_GET of a writable/dynamic block, or a pure op
-#       over such a read):
-#         FOLD only in the conservative same-block, single-use,
-#         no-effectful-instruction-between-def-and-use case (Case B; the effect-
-#         free ranges chain transitively, so this composes); else MATERIALISE.
-#         Never across a loop back edge (same-block => same loop). Random/other
-#         pinned non-GET values never take this path -> MATERIALISE.
-# * set_cost derivation for the cost comparison ``dup_cost*uses <
-#   set_cost + get_cost*uses``: get_cost = scalar-temp get = 3 (runtime cost
-#   model). Dropping the one-time set_cost gives the per-use break-even
-#   ``get_cost < tree_cost`` <=> ``tree_cost >= 4`` -- the asymptotic
-#   (uses -> inf) threshold, applied uniformly. This deliberately over-materializes
-#   cheap trees with very few uses (the exact break-even is use-dependent), matching
-#   the old CSE cost gate.
-#
-# POLICY: constant-index reads of WRITABLE blocks are never duplicated (they are
-# not inlinable, so multi-use materializes) -- duplicating across an intervening
-# write could observe it.
+# A writable read cannot be duplicated. Its value could change across
+# uses. A stable expression with a single use can still need a temp to
+# keep its computation out of a deeper loop.
 # ==========================================================================
+
+
+cdef struct _Tree:
+    int32_t depth
+    int32_t rtc_size  # zero for nonconstants, saturated just above _RTC_DUP_BUDGET
+    bint stable       # can be recomputed anywhere dominated by the definition
+
+
+cdef _Tree _folded_tree(Func src, int32_t i, const vector[_Tree]& trees) noexcept:
+    cdef Instr* ins = &src.instrs[i]
+    cdef int32_t k, pid, iv
+    cdef _Tree tree, child
+    if ins.op == OPX_GET:
+        pid = ins.aux
+        iv = src.places[pid].index_val
+        tree.depth = 1 if iv < 0 else 1 + trees[iv].depth
+        if src.places[pid].kind == PLACE_DYNAMIC_BLOCK:
+            tree.depth = max(tree.depth, 1 + trees[src.places[pid].block_ref].depth)
+        tree.stable = (src.places[pid].kind == PLACE_REAL_BLOCK
+                       and not (src.places[pid].flags & PLACE_WRITABLE)
+                       and (iv < 0 or trees[iv].stable))
+        tree.rtc_size = 3 if src.places[pid].flags & PLACE_RUNTIME_CONST else 0
+        return tree
+    if not (ins.flags & FLAG_PURE):
+        return _Tree(1, 0, False)
+    tree = _Tree(1, 1, True)
+    for k in range(ins.nargs):
+        child = trees[src.args[ins.arg_start + k]]
+        tree.depth = max(tree.depth, 1 + child.depth)
+        tree.stable = tree.stable and child.stable
+        if tree.rtc_size and child.rtc_size:
+            tree.rtc_size = min(_RTC_DUP_BUDGET + 1, tree.rtc_size + child.rtc_size)
+        else:
+            tree.rtc_size = 0
+    return tree
+
+
+cdef bint _should_fold(
+    Func src, int32_t i, const ValueUses& use, const vector[_Tree]& trees,
+    const vector[int32_t]& effects, LoopForest loops,
+) except -1:
+    cdef Instr* ins = &src.instrs[i]
+    cdef _Tree tree = trees[i]
+    cdef int32_t iv
+    if ins.flags & FLAG_MUST_FOLD:
+        # If-conversion guards this arm with its only consumer. Storing it
+        # would evaluate it unconditionally, even if it can fault. Its depth
+        # is bounded at conversion and still contributes to the parent's depth.
+        assert use.count == 1 and use.block >= 0, "FLAG_MUST_FOLD needs a single non-phi use"
+        return True
+    if ins.flags & FLAG_SIDE_EFFECT or tree.depth > _MAX_FOLD_DEPTH:
+        return False
+    if tree.rtc_size:
+        # A temporary loses runtime constant folding. A tree no larger than
+        # a temp read always wins, even when duplicated at every use.
+        return tree.rtc_size <= 3 or tree.rtc_size * use.count <= _RTC_DUP_BUDGET
+    if use.block < 0:
+        return False
+    if tree.stable:
+        if use.count == 1:
+            return not loops.crosses_loop(ins.block, use.block)
+        # A nonconstant operand costs at least 3, so any pure op over one
+        # costs at least 4. Only a read with a constant index can tie a
+        # temp read (Get, block, index).
+        if ins.op != OPX_GET:
+            return False
+        iv = src.places[ins.aux].index_val
+        return iv < 0 or trees[iv].rtc_size != 0
+    # A mutable read or an expression containing one may sink to its only
+    # use within the block if no intervening effect can change its result.
+    return (use.count == 1 and use.block == ins.block
+            and (ins.op == OPX_GET or (ins.flags & FLAG_PURE))
+            and effects[use.position] == effects[i + 1])
 
 
 cdef class _Lower:
     cdef Func src
     cdef Func dst
-    # use analysis (per SSA value id)
-    cdef vector[ValueUses] uses
-    cdef list materialize
-    cdef list drop
-    cdef list inlinable
-    cdef list value_temp
-    cdef list rtc_memo
-    cdef list tc_memo
-    cdef list rtc_size_memo
+    cdef vector[int32_t] value_temp
     cdef dict emit_rtc_memo
     cdef vector[int32_t] edge_pos
     # temps / places
@@ -1867,7 +1857,7 @@ cdef class _Lower:
     cdef int32_t undef_place
     cdef int32_t name_counter
 
-    def __cinit__(self, Func src):
+    def __cinit__(self, Func src not None):
         self.src = src
         self.dst = Func()
         self.array_temp_map = {}
@@ -1875,300 +1865,40 @@ cdef class _Lower:
         self.undef_temp = -1
         self.undef_place = -1
         self.name_counter = 0
-        cdef int32_t ni = src.n_instrs
-        self.materialize = [False] * ni
-        self.drop = [False] * ni
-        self.inlinable = [False] * ni
-        self.value_temp = [-1] * ni
-        self.rtc_memo = [None] * ni
-        self.tc_memo = [None] * ni
-        self.rtc_size_memo = [None] * ni
+        self.value_temp.resize(src.n_instrs, -1)
         self.emit_rtc_memo = {}
-
-    # -- runtime-constant / inlinable / cost analyses ----------------------
-
-    def _rtc(self, int32_t v):
-        # Runtime-constant tree: pure ops over OPX_CONST + PLACE_RUNTIME_CONST
-        # reads. A materialized / phi / undef operand emits as a temp read, which is
-        # never runtime-constant and also stops the recursion there. Termination:
-        # every OTHER operand is a non-phi SSA operand, whose def dominates the use
-        # and therefore has a strictly smaller (RPO) value id, so the walk descends a
-        # DAG. A loop-carried value reaches it only through a phi, which it never
-        # enters, and a collapsed phi cannot smuggle one back in: verify() asserts
-        # arg < instr id for every non-phi instruction (ir.pyx), so which loop-header
-        # phis build_ssa happens to keep does not matter. Memoized.
-        cached = self.rtc_memo[v]
-        if cached is not None:
-            return <bint>cached
-        cdef Instr* ins = &self.src.instrs[v]
-        cdef int32_t op = ins.op
-        cdef int32_t astart, nargs, k, o, oop
-        cdef bint r
-        if op == OPX_CONST:
-            r = True
-        elif op == OPX_GET:
-            r = (self.src.places[ins.aux].flags & PLACE_RUNTIME_CONST) != 0
-        elif op < OP_RUNTIME_COUNT and (ins.flags & FLAG_PURE):
-            r = True
-            astart = ins.arg_start
-            nargs = ins.nargs
-            for k in range(nargs):
-                o = <int32_t>self.src.args[astart + k]
-                oop = self.src.instrs[o].op
-                if oop == OPX_PHI or oop == OPX_UNDEF or <bint>self.materialize[o]:
-                    r = False
-                    break
-                if not self._rtc(o):
-                    r = False
-                    break
-        else:
-            r = False
-        self.rtc_memo[v] = r
-        return r
-
-    def _operand_stable(self, int32_t o):
-        # An operand emitted as a stable leaf (temp read / const) OR a folded
-        # inlinable tree -> safe to recompute anywhere its parent is recomputed.
-        cdef int32_t op = self.src.instrs[o].op
-        if op == OPX_CONST or op == OPX_UNDEF or op == OPX_PHI:
-            return True
-        if <bint>self.drop[o]:
-            return True
-        if <bint>self.materialize[o]:
-            return True
-        return <bint>self.inlinable[o]
-
-    def _compute_inlinable(self, int32_t v):
-        # inlinable-anywhere for v, reading already-decided operand info.
-        cdef Instr* ins = &self.src.instrs[v]
-        cdef int32_t op = ins.op
-        cdef int32_t pid, kind, iv, astart, nargs, k
-        if op == OPX_CONST:
-            return True
-        if op == OPX_GET:
-            pid = ins.aux
-            kind = self.src.places[pid].kind
-            if kind != PLACE_REAL_BLOCK or (self.src.places[pid].flags & PLACE_WRITABLE):
-                return False
-            iv = self.src.places[pid].index_val
-            return (iv < 0) or <bint>self._operand_stable(iv)
-        if op < OP_RUNTIME_COUNT and (ins.flags & FLAG_PURE):
-            astart = ins.arg_start
-            nargs = ins.nargs
-            for k in range(nargs):
-                if not <bint>self._operand_stable(<int32_t>self.src.args[astart + k]):
-                    return False
-            return True
-        return False
-
-    def _op_cost(self, int32_t o):
-        # Cost of operand o as it will be emitted (decision-aware).
-        cdef int32_t op = self.src.instrs[o].op
-        if op == OPX_CONST:
-            return 1
-        if op == OPX_UNDEF or op == OPX_PHI:
-            return 3
-        if <bint>self.materialize[o]:
-            return 3
-        return self._tree_cost(o)
-
-    def _tree_cost(self, int32_t v):
-        cached = self.tc_memo[v]
-        if cached is not None:
-            return <int32_t>cached
-        cdef int32_t r
-        if self._rtc(v):
-            self.tc_memo[v] = 1
-            return 1
-        cdef Instr* ins = &self.src.instrs[v]
-        cdef int32_t op = ins.op
-        cdef int32_t pid, kind, iv, astart, nargs, k
-        if op == OPX_CONST:
-            r = 1
-        elif op == OPX_GET:
-            pid = ins.aux
-            kind = self.src.places[pid].kind
-            if kind == PLACE_DYNAMIC_BLOCK:
-                r = 1 + self._op_cost(self.src.places[pid].block_ref)
-            else:
-                r = 2  # Get func + block push
-            iv = self.src.places[pid].index_val
-            if iv < 0:
-                r += 1
-            else:
-                r += self._op_cost(iv)
-        elif op < OP_RUNTIME_COUNT and (ins.flags & FLAG_PURE):
-            r = 1
-            astart = ins.arg_start
-            nargs = ins.nargs
-            for k in range(nargs):
-                r += self._op_cost(<int32_t>self.src.args[astart + k])
-        else:
-            r = 3
-        self.tc_memo[v] = r
-        return r
-
-    def _rtc_dup_size(self, int32_t v):
-        # Real emitted size of the tree rooted at v as duplication would emit it
-        # (materialized operands are temp-read leaves). NOT _tree_cost: that
-        # returns the runtime-effective cost 1 for an rtc tree, while the dup
-        # budget must bound what lowering actually emits. Only called on rtc
-        # values and their operands, so every non-leaf case here is a const, an
-        # rtc read, or a pure op. Memoized; valid because operands' materialize
-        # flags are final before their first consumer is decided.
-        cached = self.rtc_size_memo[v]
-        if cached is not None:
-            return <int32_t>cached
-        cdef Instr* ins = &self.src.instrs[v]
-        cdef int32_t op = ins.op
-        cdef int32_t r, astart, nargs, k
-        if op == OPX_CONST:
-            r = 1
-        elif <bint>self.materialize[v]:
-            r = 3  # scalar-temp get
-        elif op == OPX_GET:
-            r = 3  # Get func + block push + constant index (rtc reads fold their index)
-        elif op < OP_RUNTIME_COUNT and (ins.flags & FLAG_PURE):
-            r = 1
-            astart = ins.arg_start
-            nargs = ins.nargs
-            for k in range(nargs):
-                r += self._rtc_dup_size(<int32_t>self.src.args[astart + k])
-        else:
-            r = 3
-        self.rtc_size_memo[v] = r
-        return r
 
     def _analyze(self):
         cdef Func src = self.src
-        cdef int32_t i, op, k, astart, nargs, pid
-        cdef int64_t uc
-        cdef int32_t iv, depth, best, od, rsz
-        cdef list fold_depth
-        cdef bint side, ih, single, opk
-        cdef int32_t ni = src.n_instrs
         cdef LoopForest loops = compute_loops(src, compute_dominators(src))
-        # Prefix counts let a use test for intervening side effects in O(1).
-        cdef vector[int32_t] se_prefix = vector[int32_t](<size_t>ni + 1)
-        for i in range(ni):
-            se_prefix[i + 1] = se_prefix[i] + (
-                1 if (src.instrs[i].flags & FLAG_SIDE_EFFECT) else 0)
-        collect_uses(src, self.uses)
+        cdef vector[ValueUses] uses
+        collect_uses(src, uses)
+        cdef vector[int32_t] effects = vector[int32_t](<size_t>src.n_instrs + 1)
+        cdef int32_t i, op, flags
+        for i in range(src.n_instrs):
+            effects[i + 1] = effects[i] + (1 if src.instrs[i].flags & FLAG_SIDE_EFFECT else 0)
 
-        # Phase 2: scheduling decision, in ascending value-id order so that an
-        # operand's decision is known when its consumer is decided.
-        # fold_depth[v] = v's consumer-seen tree depth: 1 for a leaf (materialized/
-        # dropped/phi/const/undef), else 1 + max over emitted operands (incl. a
-        # GET's dynamic block_ref/index), mirroring _emit_ref/_emit_tree. Reads
-        # here are final: a non-phi operand's def dominates its use, so operands precede
-        # users in id order without exception. The cap fires before this iteration's
-        # _rtc/_tree_cost calls, so every recursive walk only descends depth-bounded
-        # operands (see _MAX_FOLD_DEPTH).
-        fold_depth = [1] * ni
+        # Non-phi operands precede their users in SSA. Each entry describes
+        # what consumers will actually see, including a temp read whenever
+        # we materialize a value. A phi breaks a loop-carried dependency.
+        cdef _Tree temp = _Tree(1, 0, True)
+        cdef vector[_Tree] trees = vector[_Tree](src.n_instrs, temp)
         for i in range(src.n_instrs):
             op = src.instrs[i].op
-            if op == OPX_PHI or op == OPX_CONST or op == OPX_UNDEF:
+            flags = src.instrs[i].flags
+            if op == OPX_CONST:
+                trees[i] = _Tree(1, 1, True)
                 continue
-            if src.instrs[i].flags & FLAG_STMT_ROOT:
-                # emitted as its own tree, never as an operand -> depth feeds no parent
+            if op == OPX_UNDEF or flags & FLAG_STMT_ROOT:
                 continue
-            # Seen-depth of i if it folds: 1 + its deepest emitted operand.
-            best = 0
-            astart = src.instrs[i].arg_start
-            nargs = src.instrs[i].nargs
-            for k in range(nargs):
-                od = <int32_t>fold_depth[<int32_t>src.args[astart + k]]
-                if od > best:
-                    best = od
-            if op == OPX_GET:
-                pid = src.instrs[i].aux
-                if src.places[pid].kind == PLACE_DYNAMIC_BLOCK:
-                    od = <int32_t>fold_depth[src.places[pid].block_ref]
-                    if od > best:
-                        best = od
-                iv = src.places[pid].index_val
-                if iv >= 0:
-                    od = <int32_t>fold_depth[iv]
-                    if od > best:
-                        best = od
-            depth = best + 1
-            # MUST-FOLD invariant: an if-conversion arm value hoisted into
-            # the head block is single-use by construction and MUST fold into its
-            # consuming ``If``/``Switch`` select tree -- never materialize (that
-            # would evaluate a guarded arm UNCONDITIONALLY, a miscompile the oracle
-            # faults on; see FLAG_MUST_FOLD in ir.pxd). This OVERRIDES every cost /
-            # loop rule below, INCLUDING the depth cap. Bounded anyway: _IfConv
-            # depth-bounds every arm tree at conversion time (see the ARM BUDGET
-            # note above _IfConv), so depth <= ~(_MAX_FOLD_DEPTH + IFCONV_ARM_BUDGET).
-            # The true depth is still recorded so a too-deep consumer materializes.
-            if src.instrs[i].flags & FLAG_MUST_FOLD:
-                assert self.uses[i].count == 1, (
-                    "FLAG_MUST_FOLD value is not single-use (if-conversion invariant broken)"
-                )
-                self.inlinable[i] = self._compute_inlinable(i)
-                self.materialize[i] = False
-                self.drop[i] = False
-                fold_depth[i] = depth
+            if uses[i].count == 0 and not (flags & (FLAG_SIDE_EFFECT | FLAG_MUST_FOLD)):
                 continue
-            uc = self.uses[i].count
-            side = (src.instrs[i].flags & FLAG_SIDE_EFFECT) != 0
-            if uc == 0 and not side:
-                self.drop[i] = True
-                continue
-            self.inlinable[i] = self._compute_inlinable(i)
-            if side:
-                self.materialize[i] = True
-                continue
-            if depth > _MAX_FOLD_DEPTH:
-                # Force a temp (consumers see a leaf; fold_depth[i] stays 1). Safe:
-                # i is pure here, and materializing is always a legal outcome.
-                self.materialize[i] = True
-                continue
-            if self._rtc(i):
-                # Materializing past the budget (see _RTC_DUP_BUDGET) makes later
-                # consumers non-rtc, so the compounding stops at this level instead
-                # of continuing up the chain. The operand loop in _rtc is what does
-                # that: it rejects a materialized operand BEFORE consulting the memo,
-                # which still answers True for i (the call just above set it). That
-                # test is load-bearing, not redundant with the memo. MUST-FOLD values
-                # never reach here: they are handled unconditionally before the cost
-                # rules.
-                # A tree of dup size <= 3 is exempt whatever its use count: 3 is
-                # what a scalar-temp read itself emits (see _rtc_dup_size), so a
-                # temp emits no less per use than the tree it replaces and adds the
-                # store on top, while costing every use its runtime-constant status.
-                # Duplicating is at least as cheap on every axis there.
-                rsz = self._rtc_dup_size(i)
-                if rsz > 3 and uc > _RTC_DUP_BUDGET // rsz:
-                    self.materialize[i] = True
+            if op != OPX_PHI:
+                trees[i] = _folded_tree(src, i, trees)
+                if _should_fold(src, i, uses[i], trees, effects, loops):
                     continue
-                self.materialize[i] = False
-                fold_depth[i] = depth
-                continue
-            if self.uses[i].block < 0:
-                self.materialize[i] = True
-                continue
-            ih = <bint>self.inlinable[i]
-            single = (uc == 1)
-            if ih:
-                if single:
-                    self.materialize[i] = loops.crosses_loop(
-                        src.instrs[i].block, self.uses[i].block
-                    )
-                else:
-                    self.materialize[i] = not (self._tree_cost(i) < 4)
-            else:
-                opk = (op == OPX_GET) or ((src.instrs[i].flags & FLAG_PURE) != 0)
-                if (single and opk
-                        and self.uses[i].block == src.instrs[i].block
-                        and se_prefix[self.uses[i].position] == se_prefix[i + 1]):
-                    self.materialize[i] = False
-                else:
-                    self.materialize[i] = True
-            if not <bint>self.materialize[i]:
-                fold_depth[i] = depth
-
-    # -- temps / places ----------------------------------------------------
+                trees[i] = temp
+            self.value_temp[i] = self._new_temp(1)
 
     def _new_temp(self, int32_t size):
         cdef int32_t tid = self.dst._add_temp(f"s{self.name_counter}", size)
@@ -2252,9 +1982,9 @@ cdef class _Lower:
             return self.dst._emit(OPX_CONST, src.instrs[v].flags, block, src.instrs[v].aux, [])
         if op == OPX_UNDEF:
             return self.dst._emit(OPX_GET, FLAG_PINNED, block, self._get_undef_place(), [])
-        if op == OPX_PHI or <bint>self.materialize[v]:
+        if self.value_temp[v] >= 0:
             return self.dst._emit(OPX_GET, FLAG_PINNED, block,
-                                  self._scalar_place_of(<int32_t>self.value_temp[v]), [])
+                                  self._scalar_place_of(self.value_temp[v]), [])
         return self._emit_tree(v, block)
 
     def _emit_tree(self, int32_t v, int32_t block):
@@ -2336,7 +2066,7 @@ cdef class _Lower:
         cdef int32_t pi, operand, opnd_op, dtemp, ref, dplace
         cdef list copies = []
         for pi in range(pstart, pstart + pcount):
-            if self.uses[pi].count == 0:
+            if self.value_temp[pi] < 0:
                 continue
             operand = phi_operand(src, pi, edge, self.edge_pos)
             opnd_op = src.instrs[operand].op
@@ -2344,11 +2074,13 @@ cdef class _Lower:
                 skey = ("c", src.instrs[operand].aux, <int32_t>src.instrs[operand].flags)
             elif opnd_op == OPX_UNDEF:
                 skey = ("u",)
-            elif self._rtc(operand) and not <bint>self.materialize[operand]:
+            elif self.value_temp[operand] < 0:
+                # Only runtime-constant trees may fold into a phi copy.
+                assert opnd_op != OPX_PHI
                 skey = ("t", operand)
             else:
-                skey = <int32_t>self.value_temp[operand]
-            dtemp = <int32_t>self.value_temp[pi]
+                skey = self.value_temp[operand]
+            dtemp = self.value_temp[pi]
             copies.append((dtemp, skey))
         cdef list seq = _seq_parallel_copies(copies, self._make_cycle_temp)
         for dtemp, skey in seq:
@@ -2366,26 +2098,10 @@ cdef class _Lower:
 
     # -- planning + build --------------------------------------------------
 
-    def _plan_temps(self):
-        cdef Func src = self.src
-        cdef int32_t i, op
-        for i in range(src.n_instrs):
-            op = src.instrs[i].op
-            if op == OPX_PHI:
-                if self.uses[i].count > 0:
-                    self.value_temp[i] = self._new_temp(1)
-            elif op == OPX_CONST or op == OPX_UNDEF:
-                continue
-            elif src.instrs[i].flags & FLAG_STMT_ROOT:
-                continue
-            elif <bint>self.materialize[i]:
-                self.value_temp[i] = self._new_temp(1)
-
     def build(self):
         cdef Func src = self.src
         cdef Func dst = self.dst
         self._analyze()
-        self._plan_temps()
 
         dst._copy_pools(src, False)
         dst.is_ssa = False
@@ -2414,12 +2130,10 @@ cdef class _Lower:
                         dst._emit(OPX_SET, src.instrs[i].flags, b, pid, [val])
                     else:
                         self._emit_tree_root(i, b)
-                elif <bint>self.drop[i]:
-                    continue
-                elif <bint>self.materialize[i]:
+                elif self.value_temp[i] >= 0:
                     val = self._emit_tree(i, b)
                     dst._emit(OPX_SET, FLAG_SIDE_EFFECT | FLAG_PINNED | FLAG_STMT_ROOT, b,
-                              self._scalar_place_of(<int32_t>self.value_temp[i]), [val])
+                              self._scalar_place_of(self.value_temp[i]), [val])
             if copy_edge[b] >= 0:
                 self._emit_copies(copy_edge[b], b)
             tv = src.blocks[b].test_val

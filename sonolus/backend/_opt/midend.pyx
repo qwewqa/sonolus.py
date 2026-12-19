@@ -68,6 +68,7 @@ from sonolus.backend._opt.ir cimport (
     EDGE_COND_NONE,
     EDGE_COND_VALUE,
     FLAG_CONST_IS_INT,
+    FLAG_MUST_FOLD,
     FLAG_PINNED,
     FLAG_PURE,
     FLAG_SIDE_EFFECT,
@@ -1439,23 +1440,18 @@ def run_ssa(entry, mode=None, callback=None):
 
 
 # ==========================================================================
-# Out-of-SSA -- naive, correctness-first de-SSA.
+# Out of SSA
 #
-# Every SSA value is materialized to a fresh size-1 temp (except constants, which
-# inline, single-use same-block pure values, which fold into their consumer, and
-# the shared UNDEF value, which lowers to ONE shared never-written temp). Phis
-# become parallel copies at the predecessor's exit -- placed at the end of the
-# predecessor when it has a single distinct successor, else on a freshly split
-# critical edge; a self-edge is always split so a conditional self-loop's test
-# still reads the pre-copy (current-iteration) phi values -- and the parallel
-# copies are sequentialized (fresh temps break cycles, e.g. a swap
-# phi(a<-b, b<-a)). No coalescing / treeify: this is the correctness-first de-SSA
-# used by the debug/inspection entry points (run_unssa / run_midend* /
-# debug_run's ``unssa`` phase); the production pipeline lowers via
-# ``lower_from_ssa`` (lower.pyx), which coalesces and treeifies. The output is a
-# normal non-SSA arena Func (self-contained blocks, scalar temps as
-# OPX_GET/OPX_SET, no phis) that lower.pyx / emit.pyx consume unchanged.
+# The debug path keeps definitions at their original sites except for
+# constants and single-use pure values folded within the same block.
+# Production lowering (lower.pyx) also moves and duplicates expressions
+# and coalesces copies. Both use a single unwritten temp for UNDEF.
 # ==========================================================================
+
+
+# Both lowerings materialize deeper trees before the recursive emitters
+# walk them. If-conversion uses the same bound for its arm analysis.
+cdef int32_t _MAX_FOLD_DEPTH = 1000
 
 
 def _seq_parallel_copies(list copies, make_fresh):
@@ -1589,11 +1585,7 @@ cdef void plan_phi_copies(
 cdef class _UnSSA:
     cdef Func src
     cdef Func dst
-    # use analysis (per SSA value id)
-    cdef vector[ValueUses] uses
-    cdef list materialize
-    cdef list drop
-    cdef list value_temp        # per value -> dst temp id (-1 if none)
+    cdef vector[int32_t] value_temp
     cdef vector[int32_t] edge_pos
     # temps / places
     cdef dict array_temp_map
@@ -1602,7 +1594,7 @@ cdef class _UnSSA:
     cdef int32_t undef_place
     cdef int32_t name_counter
 
-    def __cinit__(self, Func src):
+    def __cinit__(self, Func src not None):
         self.src = src
         self.dst = Func()
         self.array_temp_map = {}
@@ -1610,39 +1602,34 @@ cdef class _UnSSA:
         self.undef_temp = -1
         self.undef_place = -1
         self.name_counter = 0
-        cdef int32_t ni = src.n_instrs
-        self.materialize = [False] * ni
-        self.drop = [False] * ni
-        self.value_temp = [-1] * ni
-
-    # -- use analysis ------------------------------------------------------
+        self.value_temp.resize(src.n_instrs, -1)
 
     def _analyze(self):
         cdef Func src = self.src
-        cdef int32_t i, op
-        collect_uses(src, self.uses)
-
-        # Materialization decision.
-        cdef int32_t flags
-        cdef bint pure, side, pinned, inlinable
+        cdef vector[ValueUses] uses
+        collect_uses(src, uses)
+        cdef vector[int32_t] depth = vector[int32_t](src.n_instrs, 1)
+        cdef int32_t i, op, flags, k, operand, folded
         for i in range(src.n_instrs):
             op = src.instrs[i].op
-            if op == OPX_PHI or op == OPX_UNDEF or op == OPX_CONST:
-                continue
-            if src.instrs[i].flags & FLAG_STMT_ROOT:
-                continue
             flags = src.instrs[i].flags
-            side = (flags & FLAG_SIDE_EFFECT) != 0
-            pinned = (flags & FLAG_PINNED) != 0
-            pure = (flags & FLAG_PURE) != 0
-            if self.uses[i].count == 0 and not side:
-                self.drop[i] = True
+            if op == OPX_CONST or op == OPX_UNDEF or flags & FLAG_STMT_ROOT:
                 continue
-            inlinable = (pure and not pinned and not side and self.uses[i].count == 1
-                         and self.uses[i].block == src.instrs[i].block)
-            self.materialize[i] = not inlinable
-
-    # -- temps / places ----------------------------------------------------
+            if op != OPX_PHI and not (flags & FLAG_SIDE_EFFECT):
+                if uses[i].count == 0:
+                    continue
+                if (flags & FLAG_PURE and not (flags & FLAG_PINNED)
+                        and uses[i].count == 1 and uses[i].block == src.instrs[i].block):
+                    # Pinned reads always get a temp here, so only ordinary
+                    # operands contribute to the depth of an inlined tree.
+                    folded = 1
+                    for k in range(src.instrs[i].nargs):
+                        operand = <int32_t>src.args[src.instrs[i].arg_start + k]
+                        folded = max(folded, depth[operand] + 1)
+                    if folded <= _MAX_FOLD_DEPTH or flags & FLAG_MUST_FOLD:
+                        depth[i] = folded
+                        continue
+            self.value_temp[i] = self._new_temp(1)
 
     def _new_temp(self, int32_t size):
         cdef int32_t tid = self.dst._add_temp(f"s{self.name_counter}", size)
@@ -1708,8 +1695,8 @@ cdef class _UnSSA:
             return self.dst._emit(OPX_CONST, src.instrs[v].flags, block, src.instrs[v].aux, [])
         if op == OPX_UNDEF:
             return self.dst._emit(OPX_GET, FLAG_PINNED, block, self._get_undef_place(), [])
-        if op == OPX_PHI or <bint>self.materialize[v]:
-            return self.dst._emit(OPX_GET, FLAG_PINNED, block, self._scalar_place_of(<int32_t>self.value_temp[v]), [])
+        if self.value_temp[v] >= 0:
+            return self.dst._emit(OPX_GET, FLAG_PINNED, block, self._scalar_place_of(self.value_temp[v]), [])
         return self._emit_tree(v, block)
 
     def _emit_tree(self, int32_t v, int32_t block):
@@ -1746,8 +1733,8 @@ cdef class _UnSSA:
             elif opnd_op == OPX_UNDEF:
                 skey = ("u",)
             else:
-                skey = <int32_t>self.value_temp[operand]
-            dtemp = <int32_t>self.value_temp[pi]
+                skey = self.value_temp[operand]
+            dtemp = self.value_temp[pi]
             copies.append((dtemp, skey))
         cdef list seq = _seq_parallel_copies(copies, self._make_cycle_temp)
         cdef int32_t ref, dplace
@@ -1764,25 +1751,10 @@ cdef class _UnSSA:
 
     # -- driver ------------------------------------------------------------
 
-    def _plan_temps(self):
-        cdef Func src = self.src
-        cdef int32_t i, op
-        for i in range(src.n_instrs):
-            op = src.instrs[i].op
-            if op == OPX_PHI:
-                self.value_temp[i] = self._new_temp(1)
-            elif op == OPX_CONST or op == OPX_UNDEF:
-                continue
-            elif src.instrs[i].flags & FLAG_STMT_ROOT:
-                continue
-            elif <bint>self.materialize[i]:
-                self.value_temp[i] = self._new_temp(1)
-
     def build(self):
         cdef Func src = self.src
         cdef Func dst = self.dst
         self._analyze()
-        self._plan_temps()
 
         dst._copy_pools(src, False)
         dst.is_ssa = False
@@ -1812,12 +1784,10 @@ cdef class _UnSSA:
                     else:
                         # bare side-effecting root (operands emitted then the op).
                         self._emit_tree_root(i, b)
-                elif <bint>self.drop[i]:
-                    continue
-                elif <bint>self.materialize[i]:
+                elif self.value_temp[i] >= 0:
                     val = self._emit_tree(i, b)
                     dst._emit(OPX_SET, FLAG_SIDE_EFFECT | FLAG_PINNED | FLAG_STMT_ROOT, b,
-                              self._scalar_place_of(<int32_t>self.value_temp[i]), [val])
+                              self._scalar_place_of(self.value_temp[i]), [val])
             if copy_edge[b] >= 0:
                 self._emit_copies(copy_edge[b], b)
             tv = src.blocks[b].test_val
