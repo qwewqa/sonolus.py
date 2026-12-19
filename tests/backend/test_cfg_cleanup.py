@@ -265,6 +265,51 @@ def test_tail_duplication_exposes_threading():
     )
 
 
+@pytest.mark.parametrize("tail", ["switch", "expression"])
+def test_large_tail_stays_shared(tail):
+    width = 64
+    entry = BasicBlock(test=io_read())
+    join = BasicBlock()
+    for i in range(width):
+        arm = BasicBlock(statements=[log(i)])
+        entry.connect_to(arm, i or None)
+        arm.connect_to(join)
+    if tail == "switch":
+        join.test = io_read(1)
+        for i in range(width):
+            join.connect_to(BasicBlock(statements=[log(-i)]), i or None)
+    else:
+        total = IRPureInstr(Op.Add, [io_read(1) for _ in range(width)])
+        join.statements = [IRInstr(Op.DebugLog, [total])]
+
+    before = ir.marshal_in(entry).stats()
+    cleaned = cleanup_func(entry)
+    cleaned.verify()
+    after = cleaned.stats()
+    assert after["edges"] <= before["edges"]
+    assert after["instrs"] <= before["instrs"]
+    out = ir.to_basic_blocks(cleaned)
+    for a, b in [(1, 63), (63, 1), (100, 100)]:
+        seed = {(IO, 0): a, (IO, 1): b}
+        assert _interp(entry, seed) == _interp(out, seed)
+
+
+def test_parallel_cases_do_not_count_as_tail_copies():
+    entry = BasicBlock(test=io_read())
+    arm = BasicBlock(statements=[log(1)])
+    total = IRPureInstr(Op.Add, [io_read(1) for _ in range(32)])
+    join = BasicBlock(statements=[IRInstr(Op.DebugLog, [total])])
+    entry.connect_to(arm)
+    arm.connect_to(join)
+    for i in range(32):
+        entry.connect_to(join, i)
+
+    out = run_cfg_cleanup(entry)
+    (default,) = [edge.dst for edge in out.outgoing if edge.cond is None]
+    assert len(default.statements) == 2
+    assert not default.outgoing
+
+
 def test_exit_block_sharing():
     # Two empty exit blocks collapse into one shared exit.
     a = BasicBlock(test=rd())

@@ -162,6 +162,25 @@ def test_variadic_product_index_keeps_the_factors_together(level, offset):
     assert interpreter.blocks[_OUTPUT][offset + 1] == 7
 
 
+def test_constant_sum_folds_in_each_arm_of_a_small_switch():
+    value = TempBlock("x")[0]
+    entry = BasicBlock(test=_read(0))
+    join = _log_cfg(IRPureInstr(Op.Add, [IRGet(value) for _ in range(32)]))
+    for i, label in enumerate((0, 1, 2, None)):
+        arm = BasicBlock(statements=[IRSet(value, IRConst(i + 1))])
+        entry.connect_to(arm, label)
+        arm.connect_to(join)
+
+    node, _ = _both_paths(entry, STANDARD_PASSES)
+    sums = {0: 32, 1: 64, 2: 96, 9: 128}
+    assert {log.args[0] for log in _find(node, Op.DebugLog)} == set(sums.values())
+    for index, expected in sums.items():
+        interpreter = Interpreter()
+        interpreter.blocks[_INPUT] = [index]
+        interpreter.run(node)
+        assert interpreter.log == [expected]
+
+
 @pytest.mark.parametrize(
     ("op", "expected"),
     [(Op.Add, 3), (Op.Subtract, -3), (Op.Multiply, 0), (Op.Divide, 0), (Op.Power, 0), (Op.Mod, 0), (Op.Rem, 0)],
