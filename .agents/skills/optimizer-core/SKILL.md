@@ -171,9 +171,10 @@ real. khash is the established choice for the int-keyed hot maps (the const-inte
 validated pattern here. The extension is built as C++, so `libcpp` containers are available too, though no current
 map uses one.
 
-This is a preference, not a mandate to go converting. Leave a manual buffer that is already performant alone;
-`_Cleaner`'s edge arrays in particular grow inside `nogil` regions, where `vector::push_back` does not fit because
-it can throw. Rework a buffer when you are already changing it, not on a sweep.
+Rework a buffer when you are already changing it. For a C++ operation that can allocate, check the exact
+`libcpp` overload for `except +`. Cython then translates exceptions to Python errors, reacquiring the GIL on
+the error path if needed. The caller must propagate the error. For example, `_Cleaner._copy_tail` uses
+`except -1 nogil` around `vector::push_back`. Keep indices across vector growth since pointers can move.
 
 khash bucket-iteration order is unspecified, so use a khash table for lookups only. Never produce output by
 iterating one: collect into a vector and sort it. Byte-identical output is what the goldens and the metrics gate

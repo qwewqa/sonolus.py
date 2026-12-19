@@ -174,6 +174,38 @@ def test_empty_block_chain_threading():
     assert clean_text(a) == "0:\n  DebugLog(1)\n  DebugLog(2)\n  goto exit\n"
 
 
+def test_threading_empty_cycle_keeps_one_self_loop():
+    entry = BasicBlock(test=rd())
+    a = BasicBlock()
+    b = BasicBlock()
+    entry.connect_to(a, 0)
+    entry.connect_to(b)
+    a.connect_to(b)
+    b.connect_to(a)
+    assert clean_text(entry) == "0:\n  goto 0\n"
+
+
+def test_threading_shared_chain_keeps_join_after_merging_its_tail():
+    entry = BasicBlock(test=rd())
+    first = BasicBlock(statements=[log(1)])
+    first.connect_to(BasicBlock(statements=[log(2)]))
+    for _ in range(32):
+        forwarder = BasicBlock()
+        forwarder.connect_to(first)
+        first = forwarder
+    for i in range(32):
+        arm = BasicBlock(statements=[log(i)])
+        entry.connect_to(arm, i)
+        arm.connect_to(first)
+
+    cleaned = run_cfg_cleanup(entry)
+    arms = {edge.dst for edge in cleaned.outgoing}
+    assert len(arms) == 32
+    (join,) = {edge.dst for arm in arms for edge in arm.outgoing}
+    assert len(join.incoming) == 32
+    assert cfg_to_text(join) == "0:\n  DebugLog(1)\n  DebugLog(2)\n  goto exit\n"
+
+
 def test_parallel_edge_dedup_default_covers_value():
     # {0: D, None: D} -> both to D -> unconditional to D.
     a = BasicBlock(test=rd())
