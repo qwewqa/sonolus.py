@@ -23,7 +23,7 @@ import struct
 import pytest
 from hypothesis import HealthCheck, given, settings
 
-from sonolus.backend._opt import lower  # ruff: ignore[import-private-name]
+from sonolus.backend._opt import ir, lower  # ruff: ignore[import-private-name]
 from sonolus.backend.blocks import PlayBlock
 from sonolus.backend.interpret import Interpreter
 from sonolus.backend.ir import IRConst, IRGet, IRInstr, IRPureInstr, IRSet
@@ -508,6 +508,45 @@ def test_join_with_extra_pred_keeps_phi():
     text = cfg_to_text(lower.run_ifconv(_extra_pred_diamond()))
     assert "If(" in text, text  # a select was created
     assert "phi(" in text, text  # the loop-header phi survives
+
+
+def test_convert_two_diamonds_entering_the_same_loop_header():
+    def build():
+        entry = BasicBlock(
+            statements=[IRSet(_sc("i"), IRConst(0)), IRSet(_sc("x"), IRConst(1)), IRSet(_sc("y"), IRConst(2))]
+        )
+        loop = BasicBlock(
+            statements=[IRInstr(Op.DebugLog, [_rd("x")]), IRInstr(Op.DebugLog, [_rd("y")])],
+            test=IRPureInstr(Op.Less, [_rd("i"), IRConst(2)]),
+        )
+        dispatch = BasicBlock(
+            statements=[IRSet(_sc("i"), IRPureInstr(Op.Add, [_rd("i"), IRConst(1)]))],
+            test=_in(0),
+        )
+        entry.connect_to(loop)
+        loop.connect_to(BasicBlock(), 0)
+        loop.connect_to(dispatch)
+        for route, label, base in [(0, 0, 10), (None, 5, 30)]:
+            head = BasicBlock(test=_in(1))
+            dispatch.connect_to(head, route)
+            for condition, step in [(label, base), (None, base + 10)]:
+                arm = BasicBlock(
+                    statements=[
+                        IRSet(_sc("x"), IRPureInstr(Op.Add, [_rd("x"), IRConst(step)])),
+                        IRSet(_sc("y"), IRPureInstr(Op.Subtract, [_rd("y"), IRConst(step)])),
+                    ]
+                )
+                head.connect_to(arm, condition)
+                arm.connect_to(loop)
+        return entry
+
+    func = ir._PHASE_REGISTRY["ssa"](ir.marshal_in(build()))
+    converted, count = lower._if_convert_once(func)
+    converted.verify()
+    assert count == 2
+    node = cfg_to_engine_node(ir.debug_run(build(), phases=["ssa", "ifconv", "dce", "unssa", "minimal"]))
+    for route, test, step in [(0, 0, 10), (0, 1, 20), (1, 5, 30), (1, 0, 40)]:
+        assert _interp(node, {_IN: [route, test]}).log == [1, 2, 1 + step, 2 - step, 1 + 2 * step, 2 - 2 * step]
 
 
 def test_loop_header_phi_uses_select_on_back_edge():
