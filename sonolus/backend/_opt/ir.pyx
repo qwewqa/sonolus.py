@@ -224,25 +224,31 @@ cdef object _ordered_context_edges(object context, object sort_key):
 cdef list _context_reverse_postorder(object entry):
     """Return Contexts in the order produced by traverse_cfg_reverse_postorder on their CFG."""
     cdef list postorder = []
-    cdef set visited = {entry}
-    cdef list stack = [(entry, iter(_ordered_context_edges(entry, _context_traversal_sort_key)))]
-    cdef object node, edges, target
-    cdef bint descended
+    cdef set visited = set()
+    cdef list stack = [entry]
+    cdef object done = object()
+    cdef object node, target, outgoing
     while stack:
-        node, edges = stack[len(stack) - 1]
-        descended = False
-        for _, target in edges:
-            if target in visited:
-                continue
-            visited.add(target)
-            if target.outgoing:
-                stack.append((target, iter(_ordered_context_edges(target, _context_traversal_sort_key))))
-                descended = True
-                break
-            postorder.append(target)
-        if not descended:
+        node = stack.pop()
+        if node is done:
+            postorder.append(stack.pop())
+            continue
+        if node in visited:
+            continue
+        visited.add(node)
+        outgoing = node.outgoing
+        if not outgoing:
             postorder.append(node)
-            stack.pop()
+            continue
+        # Schedule the node's exit below its children. Mark each child
+        # on entry so an earlier sibling can discover it first.
+        stack.append(node)
+        stack.append(done)
+        if len(outgoing) == 1:
+            stack.extend(outgoing.values())
+        else:
+            for _, target in reversed(_ordered_context_edges(node, _context_traversal_sort_key)):
+                stack.append(target)
     postorder.reverse()
     return postorder
 

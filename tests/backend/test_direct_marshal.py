@@ -60,7 +60,8 @@ def build_shared_cycle() -> tuple[Context, list[Context]]:
         context.statements.append(IRSet(_scalar(f"marker_{marker}"), IRConst(marker)))
     root.test = IRGet(BlockPlace(PlayBlock.RuntimeUpdate, 0))
     root.outgoing.update({None: default, 1.5: positive, -2: negative, 0: zero})
-    negative.outgoing[None] = join
+    # DFS reaches the default through the first case while it is still queued at the root.
+    negative.outgoing[None] = default
     zero.outgoing[None] = join
     positive.outgoing[None] = root
     default.outgoing[None] = join
