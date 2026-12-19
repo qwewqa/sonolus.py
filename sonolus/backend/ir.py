@@ -90,7 +90,7 @@ def format_ir(instr, parenthesize: bool = True) -> str:
 
 
 class IRPureInstr:
-    __slots__ = ("args", "array_defs", "defs", "is_array_init", "live", "op", "uses", "visited")
+    __slots__ = ("args", "op")
 
     op: Op
     args: list[IRExpr]
@@ -114,7 +114,7 @@ class IRPureInstr:
 
 
 class IRInstr:
-    __slots__ = ("args", "array_defs", "defs", "is_array_init", "live", "op", "uses", "visited")
+    __slots__ = ("args", "op")
 
     op: Op
     args: list[IRExpr]
@@ -137,7 +137,7 @@ class IRInstr:
 
 
 class IRGet:
-    __slots__ = ("array_defs", "defs", "is_array_init", "live", "place", "uses", "visited")
+    __slots__ = ("place",)
 
     place: Place
 
@@ -158,7 +158,7 @@ class IRGet:
 
 
 class IRSet:
-    __slots__ = ("array_defs", "defs", "is_array_init", "live", "place", "uses", "value", "visited")
+    __slots__ = ("place", "value")
 
     place: Place
     value: IRExpr | IRInstr
