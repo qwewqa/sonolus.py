@@ -60,8 +60,9 @@ lets ``to_basic_blocks`` export it unchanged.
 from libc.stdint cimport INT32_MAX, int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
 from libc.stdlib cimport calloc, free, malloc, realloc
 from libc.string cimport memcpy
-from libc.math cimport floor, isfinite, signbit
+from libc.math cimport floor, isfinite, isnan, signbit
 from libcpp.algorithm cimport lower_bound
+from libcpp.unordered_set cimport unordered_set
 from libcpp.vector cimport vector
 
 from sonolus.backend._opt.ir cimport (
@@ -619,47 +620,54 @@ cdef class _Cleaner:
                 changed = True
         return changed
 
+    cdef bint _dedup_cases(self, int32_t h, int32_t default_dst) except -1 nogil:
+        # Keep the first edge per label after discarding cases covered by the
+        # default. A NaN never matches another label. Signed zeros compare equal.
+        cdef unordered_set[double] seen
+        cdef bint changed = False
+        cdef int32_t i, node = self.out_first[h]
+        cdef double cond
+        while node != -1:
+            i = self.adj_edge[node]
+            node = self.adj_next[node]
+            if not self.e_alive[i] or self.e_src[i] != h or self.e_ck[i] != EDGE_COND_VALUE:
+                continue
+            cond = self.e_cond[i]
+            if self.e_dst[i] == default_dst or (not isnan(cond) and not seen.insert(cond).second):
+                self.e_alive[i] = 0
+                changed = True
+        return changed
+
     cdef bint _dedup(self) except -1 nogil:
         cdef bint changed = False
-        cdef int32_t h, i, j, default_dst, node_i, node_j
+        cdef int32_t h, i, node, default_dst, cases, case_edge
         for h in range(self.nb):
             if not self.alive[h] or not self.is_head[h]:
                 continue
-            # value edge to the same target as the default edge is redundant.
             default_dst = -1
-            node_i = self.out_first[h]
-            while node_i != -1:
-                i = self.adj_edge[node_i]
-                if self.e_alive[i] and self.e_src[i] == h and self.e_ck[i] == EDGE_COND_NONE:
+            cases = 0
+            case_edge = -1
+            node = self.out_first[h]
+            while node != -1:
+                i = self.adj_edge[node]
+                node = self.adj_next[node]
+                if not self.e_alive[i] or self.e_src[i] != h:
+                    continue
+                if self.e_ck[i] == EDGE_COND_VALUE:
+                    cases += 1
+                    case_edge = i
+                elif default_dst == -1:
                     default_dst = self.e_dst[i]
-                    break
-                node_i = self.adj_next[node_i]
-            if default_dst != -1:
-                node_i = self.out_first[h]
-                while node_i != -1:
-                    i = self.adj_edge[node_i]
-                    if (self.e_alive[i] and self.e_src[i] == h
-                            and self.e_ck[i] == EDGE_COND_VALUE and self.e_dst[i] == default_dst):
-                        self.e_alive[i] = 0
-                        changed = True
-                    node_i = self.adj_next[node_i]
-            # duplicate edges keyed by cond (the outgoing dict collapses these). The
-            # inner cursor starts after node_i, so j ranges over strictly-later edges
-            # (out[h] stays in ascending edge-index order for a multi-edge head).
-            node_i = self.out_first[h]
-            while node_i != -1:
-                i = self.adj_edge[node_i]
-                if self.e_alive[i] and self.e_src[i] == h:
-                    node_j = self.adj_next[node_i]
-                    while node_j != -1:
-                        j = self.adj_edge[node_j]
-                        if (self.e_alive[j] and self.e_src[j] == h
-                                and self.e_ck[i] == self.e_ck[j]
-                                and (self.e_ck[i] == EDGE_COND_NONE or self.e_cond[i] == self.e_cond[j])):
-                            self.e_alive[j] = 0
-                            changed = True
-                        node_j = self.adj_next[node_j]
-                node_i = self.adj_next[node_i]
+                else:
+                    self.e_alive[i] = 0
+                    changed = True
+
+            # Ordinary two-way branches need no hash table or second scan.
+            if cases == 1 and self.e_dst[case_edge] == default_dst:
+                self.e_alive[case_edge] = 0
+                changed = True
+            elif cases > 1 and self._dedup_cases(h, default_dst):
+                changed = True
         return changed
 
     cdef bint _thread_forwarders(self) except -1 nogil:
