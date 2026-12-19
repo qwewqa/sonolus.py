@@ -31,7 +31,7 @@ The 4096-slot cap raises ``ValueError("Temporary memory limit exceeded")``.
 
 from libc.math cimport INFINITY, fabs, isfinite, nextafterf, signbit
 from libc.stdint cimport int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
-from libc.stdlib cimport calloc, free, malloc, realloc
+from libc.stdlib cimport calloc, free, malloc
 from libc.string cimport memcpy
 from libcpp.algorithm cimport sort
 from libcpp.utility cimport pair
@@ -588,7 +588,9 @@ cdef bint _copy_allocation_candidate(Func func, BitRows adj,
     cdef int32_t t, a, b, ga, gb, root, span, relative, u, w, lo, hi, p, base
     cdef uint64_t word, key
     cdef bint changed = False
-    offsets.assign(nt, -2)
+    # Cython translates allocation failures for resize, but not assign(count, value).
+    offsets.clear()
+    offsets.resize(nt, -2)
     for t in range(nt):
         parent[t] = head[t] = tail[t] = minimum[t] = t
         if func.temps[t].size > 1:
@@ -756,7 +758,7 @@ cdef void _prefer_copy_allocation(Func func, Liveness L, BitRows adj, int32_t* o
             return
         saved_args.assign(func.args, func.args + func.n_args)
         saved_places.assign(func.places, func.places + func.n_places)
-        dynamic_fusions.assign(func.n_instrs, -2)
+        dynamic_fusions.resize(func.n_instrs, -2)
         live_instrs.assign(func.instrs, func.instrs + func.n_instrs)
         scoring = True
         _rewrite_places(func, offsets)
@@ -1123,8 +1125,10 @@ cdef bint _plan_copy(Func func, vector[int32_t]& counts, vector[int32_t]& starts
     cdef int64_t budget, source_delta
     cdef PlaceInfo dst, src, next_dst, next_src
     cdef bint unordered_scan, changed = False
-    counts.assign(ni, 0)
-    starts.assign(ni, 0)
+    counts.clear()
+    starts.clear()
+    counts.resize(ni, 0)
+    starts.resize(ni, 0)
     for i in range(ni):
         for j in range(func.instrs[i].nargs):
             used[func.args[func.instrs[i].arg_start + j]] = 1
@@ -1395,10 +1399,10 @@ cdef class _StoreResults:
 
     def __cinit__(self, Func func):
         self.func = func
-        self.refs.assign(func.n_instrs, 0)
-        self.depths.assign(func.n_instrs, 1)
-        self.costs.assign(func.n_instrs, 1)
-        self.rtc.assign(func.n_instrs, 0)
+        self.refs.resize(func.n_instrs, 0)
+        self.depths.resize(func.n_instrs, 1)
+        self.costs.resize(func.n_instrs, 1)
+        self.rtc.resize(func.n_instrs, 0)
 
     cdef void _references(self, int32_t v, int32_t delta):
         cdef Func func = self.func
@@ -1863,49 +1867,6 @@ def run_coalesce(entry, mode=None, callback=None):
 # ==========================================================================
 
 
-cdef TempInfo* _grow_temps_l(TempInfo* buf, int32_t* cap, int32_t need) except NULL:
-    cdef int32_t nc
-    cdef TempInfo* p
-    if need <= cap[0]:
-        return buf
-    nc = cap[0] if cap[0] > 0 else 8
-    while nc < need:
-        nc *= 2
-    p = <TempInfo*>realloc(buf, <size_t>nc * sizeof(TempInfo))
-    if p == NULL:
-        raise MemoryError()
-    cap[0] = nc
-    return p
-
-
-cdef PlaceInfo* _grow_places_l(PlaceInfo* buf, int32_t* cap, int32_t need) except NULL:
-    cdef int32_t nc
-    cdef PlaceInfo* p
-    if need <= cap[0]:
-        return buf
-    nc = cap[0] if cap[0] > 0 else 8
-    while nc < need:
-        nc *= 2
-    p = <PlaceInfo*>realloc(buf, <size_t>nc * sizeof(PlaceInfo))
-    if p == NULL:
-        raise MemoryError()
-    cap[0] = nc
-    return p
-
-
-cdef int32_t _add_place_l(Func dst, uint8_t kind, uint8_t flags, int32_t block_ref,
-                          int32_t index_val, int32_t offset) except -1:
-    cdef int32_t pid = dst.n_places
-    dst.places = _grow_places_l(dst.places, &dst.cap_places, pid + 1)
-    dst.places[pid].kind = kind
-    dst.places[pid].flags = flags
-    dst.places[pid].block_ref = block_ref
-    dst.places[pid].index_val = index_val
-    dst.places[pid].offset = offset
-    dst.n_places = pid + 1
-    return pid
-
-
 # Use-position sentinels (a value's recorded use site).
 DEF _TEST_USE = -2   # used by a block test: use position is the block END.
 DEF _PHI_USE = -3    # used as a phi operand: cross-block, Case B never applies.
@@ -2329,22 +2290,15 @@ cdef class _Lower:
     # -- temps / places ----------------------------------------------------
 
     def _new_temp(self, int32_t size):
-        cdef Func dst = self.dst
-        cdef int32_t tid = dst.n_temps
-        dst.temps = _grow_temps_l(dst.temps, &dst.cap_temps, tid + 1)
-        cdef int32_t name_id = len(dst.names)
-        dst.names.append(f"s{self.name_counter}")
+        cdef int32_t tid = self.dst._add_temp(f"s{self.name_counter}", size)
         self.name_counter += 1
-        dst.temps[tid].name_id = name_id
-        dst.temps[tid].size = size
-        dst.n_temps = tid + 1
         return tid
 
     def _scalar_place_of(self, int32_t temp):
         cached = self.scalar_place.get(temp)
         if cached is not None:
             return <int32_t>cached
-        cdef int32_t pid = _add_place_l(self.dst, PLACE_TEMP_SCALAR, PLACE_WRITABLE, temp, -1, 0)
+        cdef int32_t pid = self.dst._add_place(PLACE_TEMP_SCALAR, PLACE_WRITABLE, temp, -1, 0)
         self.scalar_place[temp] = pid
         return pid
 
@@ -2358,14 +2312,7 @@ cdef class _Lower:
         cached = self.array_temp_map.get(old)
         if cached is not None:
             return <int32_t>cached
-        cdef Func dst = self.dst
-        cdef int32_t tid = dst.n_temps
-        dst.temps = _grow_temps_l(dst.temps, &dst.cap_temps, tid + 1)
-        cdef int32_t name_id = len(dst.names)
-        dst.names.append(self.src.names[self.src.temps[old].name_id])
-        dst.temps[tid].name_id = name_id
-        dst.temps[tid].size = self.src.temps[old].size
-        dst.n_temps = tid + 1
+        cdef int32_t tid = self.dst._add_temp(self.src.names[self.src.temps[old].name_id], self.src.temps[old].size)
         self.array_temp_map[old] = tid
         return tid
 
@@ -2413,7 +2360,7 @@ cdef class _Lower:
             flags = src._baked_index_flags(br, flags)
         if iv >= 0:
             iv = self._emit_ref(iv, block)
-        return _add_place_l(self.dst, <uint8_t>kind, <uint8_t>flags, br, iv, off)
+        return self.dst._add_place(<uint8_t>kind, <uint8_t>flags, br, iv, off)
 
     # -- tree emission -----------------------------------------------------
 
@@ -3370,7 +3317,7 @@ cdef class _IfConv:
         cached = place_map.get(key)
         if cached is not None:
             return <int32_t>cached
-        cdef int32_t pid = _add_place_l(dst, <uint8_t>kind, <uint8_t>flags, br, iv, off)
+        cdef int32_t pid = dst._add_place(<uint8_t>kind, <uint8_t>flags, br, iv, off)
         place_map[key] = pid
         return pid
 
