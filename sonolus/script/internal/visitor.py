@@ -7,6 +7,7 @@ import os
 import types
 from collections import ChainMap
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import nullcontext
 from inspect import ismethod
 from time import perf_counter_ns
 from types import FunctionType, MethodType, MethodWrapperType, UnionType
@@ -2492,11 +2493,10 @@ class Visitor(ast.NodeVisitor):
         if not ctx().live:
             return validate_value(None)
 
-        def get_attribute():
-            attribute_target = target
-            was_constant = isinstance(attribute_target, ConstantValue)
-            if isinstance(attribute_target, ConstantValue):
-                attribute_target = attribute_target._as_py_()
+        # Keep descriptor handling aligned with builtin_impls._getattr.
+        with self.reporting_errors_at_node(node) if report_errors else nullcontext():
+            was_constant = isinstance(target, ConstantValue)
+            attribute_target = target._as_py_() if was_constant else target
             reject_custom_record_getattribute(attribute_target)
             target_type = type(attribute_target)
             if isinstance(attribute_target, super):
@@ -2555,12 +2555,6 @@ class Visitor(ast.NodeVisitor):
                     raise TypeError(
                         f"Accessing attribute {key!r} on {_attribute_owner_name(attribute_target)} is not supported"
                     )
-
-        # Keep descriptor handling aligned with builtin_impls._getattr.
-        if report_errors:
-            with self.reporting_errors_at_node(node):
-                return get_attribute()
-        return get_attribute()
 
     def handle_setattr(self, node: ast.stmt | ast.expr, target: Value, key: str, value: Value):
         if not ctx().live:
