@@ -27,7 +27,7 @@ cdef void remap_undef(Func dst, Func src, const vector[int32_t]& newidx) except 
 # ``func`` MUST be non-SSA (no OPX_PHI): cfg_cleanup is not phi-aware and raises
 # ValueError on an SSA-form arena. ``phi_safe`` only disables tail-duplication
 # (used by the post-phi-elimination lower_from_ssa layout pass), NOT phi handling.
-cdef Func cfg_cleanup(Func func, bint phi_safe)
+cdef Func cfg_cleanup(Func func, bint phi_safe, bint flatten=*)
 cdef Func build_ssa(Func func)
 cdef Func out_of_ssa(Func func)
 cdef int32_t _MAX_FOLD_DEPTH

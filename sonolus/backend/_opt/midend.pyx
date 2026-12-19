@@ -230,6 +230,7 @@ cdef class _Cleaner:
 
     cdef Func src
     cdef bint phi_safe
+    cdef dict flatten_memo
     cdef int32_t nb
     cdef int32_t entry_head
     cdef vector[_CleanupBlock] blocks
@@ -647,7 +648,7 @@ cdef class _Cleaner:
         cdef uint16_t op = ins.op
         cdef uint8_t flags = ins.flags
         cdef int32_t pid, j
-        cdef list new_args
+        cdef list new_args, flat
         if op == OPX_CONST:
             return dst._emit(OPX_CONST, flags, k, ins.aux, [])
         if op == OPX_GET:
@@ -655,6 +656,10 @@ cdef class _Cleaner:
             return dst._emit(OPX_GET, flags, k, pid, [])
         if op == OPX_SET:
             raise AssertionError("OPX_SET in value position")
+        if self.flatten_memo is not None:
+            flat = self.src._flattened_args(vid, self.flatten_memo)
+            if flat is not None:
+                return dst._emit(op, flags, k, -1, [self._copy_value(dst, j, k) for j in flat])
         new_args = [self._copy_value(dst, <int32_t>self.src.args[ins.arg_start + j], k)
                     for j in range(ins.nargs)]
         return dst._emit(op, flags, k, -1, new_args)
@@ -726,7 +731,7 @@ cdef class _Cleaner:
         return dst
 
 
-cdef Func cfg_cleanup(Func func, bint phi_safe):
+cdef Func cfg_cleanup(Func func, bint phi_safe, bint flatten=False):
     """Run CFG cleanup over ``func``; returns a fresh cleaned arena ``Func``.
 
     ``func`` must be in non-SSA form (no ``OPX_PHI``). cfg_cleanup is NOT
@@ -734,12 +739,16 @@ cdef Func cfg_cleanup(Func func, bint phi_safe):
     a loop-carried phi's back-edge operand cycle, and its rebuild drops phis.
     ``phi_safe`` only disables the pre-SSA tail-duplication transform (used by the
     post-phi-elimination ``lower_from_ssa`` layout pass); it is not an SSA mode.
+    Only the final layout pass flattens arithmetic. Earlier passes need
+    binary operations for constant folding and value numbering.
     """
     if func.is_ssa:
         raise ValueError(
             "cfg_cleanup requires non-SSA input; it is not phi-aware "
             "(phi_safe only disables tail-duplication, not phi handling)")
     cdef _Cleaner cleaner = _Cleaner(func, phi_safe)
+    if flatten:
+        cleaner.flatten_memo = {}
     cleaner.run()
     return cleaner.rebuild()
 
