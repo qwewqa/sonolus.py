@@ -23,8 +23,43 @@ cdef inline void bs_set(uint64_t* bs, int32_t i) noexcept nogil:
     bs[i >> 6] |= (<uint64_t>1 << (i & 63))
 
 
-cdef inline void bs_clear(uint64_t* bs, int32_t i) noexcept nogil:
-    bs[i >> 6] &= ~(<uint64_t>1 << (i & 63))
+cdef class LiveSet:
+    # Mutable scratch bitset with an index of exactly the nonempty words.
+    # Space for that index is reserved up front for nogil block replay.
+    cdef vector[uint64_t] bits
+    cdef vector[int32_t] active  # active[:count] lists the nonempty words, in no particular order
+    cdef vector[int32_t] index   # word -> position in active, valid while that word is nonempty
+    cdef int32_t count
+
+
+cdef inline void put_word(LiveSet live, int32_t w, uint64_t word) noexcept nogil:
+    cdef int32_t last
+    if word and not live.bits[w]:
+        live.index[w] = live.count
+        live.active[live.count] = w
+        live.count += 1
+    elif not word and live.bits[w]:
+        # Fill the hole with the last word. This also handles removing the last word itself.
+        live.count -= 1
+        last = live.active[live.count]
+        live.active[live.index[w]] = last
+        live.index[last] = live.index[w]
+    live.bits[w] = word
+
+
+cdef inline void live_add(LiveSet live, int32_t t) noexcept nogil:
+    put_word(live, t >> 6, live.bits[t >> 6] | (<uint64_t>1 << (t & 63)))
+
+
+cdef inline void live_discard(LiveSet live, int32_t t) noexcept nogil:
+    put_word(live, t >> 6, live.bits[t >> 6] & ~(<uint64_t>1 << (t & 63)))
+
+
+cdef inline void clear_live(LiveSet live) noexcept nogil:
+    cdef int32_t i
+    for i in range(live.count):
+        live.bits[live.active[i]] = 0
+    live.count = 0
 
 
 cdef class Liveness:
@@ -50,8 +85,8 @@ cdef class Liveness:
     cdef vector[uint8_t] is_array_init    # first write to this array
     cdef vector[uint8_t] target_live      # temp target live immediately after this store
 
-    cdef void live_at_end(self, int32_t b, uint64_t* live) noexcept nogil
-    cdef bint step_backward(self, int32_t i, uint64_t* live) noexcept nogil
+    cdef void live_at_end(self, int32_t b, LiveSet live) noexcept nogil
+    cdef bint step_backward(self, int32_t i, LiveSet live) noexcept nogil
     cdef object _bitset_names(self, const uint64_t* bs)
 
 

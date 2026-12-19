@@ -61,12 +61,11 @@ from sonolus.backend._opt.ir import marshal_in
 
 
 # --------------------------------------------------------------------------
-# Use-gen: collect the temps read in a value / place subtree into ``bs``.
-# All pointer-only, so callable from nogil regions.
+# Collect the temps read in a value or place subtree into the current live set.
 # --------------------------------------------------------------------------
 
 cdef void _gen_value(Instr* instrs, uint32_t* args, PlaceInfo* places,
-                     uint64_t* bs, int32_t vid) noexcept nogil:
+                     LiveSet bs, int32_t vid) noexcept nogil:
     cdef uint16_t op = instrs[vid].op
     cdef int32_t astart, nargs, k, pid
     cdef uint8_t kind
@@ -79,7 +78,7 @@ cdef void _gen_value(Instr* instrs, uint32_t* args, PlaceInfo* places,
         br = places[pid].block_ref
         iv = places[pid].index_val
         if kind == PLACE_TEMP_SCALAR or kind == PLACE_TEMP_ARRAY or kind == PLACE_TEMP_SIZE0:
-            bs_set(bs, br)
+            live_add(bs, br)
         elif kind == PLACE_DYNAMIC_BLOCK:
             _gen_value(instrs, args, places, bs, br)
         if iv >= 0:
@@ -93,7 +92,7 @@ cdef void _gen_value(Instr* instrs, uint32_t* args, PlaceInfo* places,
 
 
 cdef void _gen_place_write(Instr* instrs, uint32_t* args, PlaceInfo* places,
-                           uint64_t* bs, int32_t pid) noexcept nogil:
+                           LiveSet bs, int32_t pid) noexcept nogil:
     # Uses contributed by an OPX_SET *target* place: the block temp is a def
     # (not a use), but a dynamic block pointer and a dynamic index are reads.
     cdef uint8_t kind = places[pid].kind
@@ -137,6 +136,14 @@ cdef inline bint _or_into(uint64_t* dst, const uint64_t* src, int32_t nw) noexce
 # Liveness result object.
 # --------------------------------------------------------------------------
 
+cdef class LiveSet:
+    def __cinit__(self, int32_t nw):
+        self.count = 0
+        self.bits.resize(nw if nw else 1)
+        self.active.resize(nw)
+        self.index.resize(nw)
+
+
 cdef class Liveness:
     def __cinit__(self):
         self.func = None
@@ -149,21 +156,24 @@ cdef class Liveness:
         free(self.live_out)
         free(self.array_defs_out)
 
-    cdef void live_at_end(self, int32_t b, uint64_t* live) noexcept nogil:
+    cdef void live_at_end(self, int32_t b, LiveSet live) noexcept nogil:
         cdef int32_t nw = self.n_words
-        cdef int64_t start = <int64_t>b * nw
         cdef int32_t w, test = self.func.blocks[b].test_val
         cdef int32_t k, na = <int32_t>self.array_words.size()
-        memcpy(live, &self.live_out[start], <size_t>nw * sizeof(uint64_t))
+        cdef int64_t start = <int64_t>b * nw
+        clear_live(live)
+        for w in range(nw):
+            if self.live_out[start + w]:
+                put_word(live, w, self.live_out[start + w])
         # Only written arrays have a first-write boundary. Never-written
         # arrays must still interfere back to entry so they get their own slot.
         for k in range(na):
             w = self.array_words[k]
-            live[w] &= ~(self.array_written[w] & ~self.array_defs_out[<int64_t>b * na + k])
+            put_word(live, w, live.bits[w] & ~(self.array_written[w] & ~self.array_defs_out[<int64_t>b * na + k]))
         if test >= 0:
             _gen_value(self.func.instrs, self.func.args, self.func.places, live, test)
 
-    cdef bint step_backward(self, int32_t i, uint64_t* live) noexcept nogil:
+    cdef bint step_backward(self, int32_t i, LiveSet live) noexcept nogil:
         """Apply one statement root's transfer. Return whether a temp target was live after it."""
         cdef Instr* instrs = self.func.instrs
         cdef uint32_t* args = self.func.args
@@ -180,14 +190,14 @@ cdef class Liveness:
         kind = places[pid].kind
         if kind == PLACE_TEMP_SCALAR or kind == PLACE_TEMP_ARRAY or kind == PLACE_TEMP_SIZE0:
             target = places[pid].block_ref
-            target_live = bs_get(live, target)
+            target_live = bs_get(live.bits.data(), target)
             # Size-0 stores are never defs. A dead scalar/array store with a
             # pure value contributes no uses and keeps no operands alive.
             if kind != PLACE_TEMP_SIZE0:
                 if not target_live and not (instrs[vid].flags & FLAG_SIDE_EFFECT):
                     return False
                 if kind == PLACE_TEMP_SCALAR or self.is_array_init[i]:
-                    bs_clear(live, target)
+                    live_discard(live, target)
         _gen_place_write(instrs, args, places, live, pid)
         _gen_value(instrs, args, places, live, vid)
         return target_live
@@ -222,14 +232,14 @@ cdef class Liveness:
         cdef dict d = {}
         cdef Func f = self.func
         cdef int32_t b, i, start
-        cdef vector[uint64_t] live = vector[uint64_t](self.n_words if self.n_words else 1)
+        cdef LiveSet live = LiveSet(self.n_words)
         for b in range(self.n_blocks):
-            self.live_at_end(b, live.data())
+            self.live_at_end(b, live)
             start = f.blocks[b].instr_start
             for i in range(start + f.blocks[b].instr_count - 1, start - 1, -1):
                 if f.instrs[i].flags & FLAG_STMT_ROOT:
-                    d[i] = self._bitset_names(live.data())
-                    self.step_backward(i, live.data())
+                    d[i] = self._bitset_names(live.bits.data())
+                    self.step_backward(i, live)
         return dict(sorted(d.items()))
 
     def array_defs_out_names(self):
@@ -315,6 +325,8 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True):
     na = <int32_t>L.array_words.size()
     L.array_defs_out = _c64(<int64_t>nb * na)
 
+    cdef LiveSet live = LiveSet(nw)
+
     # L owns its result buffers. These scratch buffers need explicit cleanup on allocation
     # failure and completion. Release cursor once the predecessor CSR is built.
     cdef int32_t* pred_head = <int32_t*>calloc(<size_t>nb + 1, sizeof(int32_t))
@@ -322,15 +334,14 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True):
     cdef int32_t* cursor = <int32_t*>malloc(<size_t>(nb if nb > 0 else 1) * sizeof(int32_t))
     cdef uint64_t* array_defs_in = <uint64_t*>calloc(<size_t>(<int64_t>nb * na if na else 1), sizeof(uint64_t))
     cdef uint64_t* acc = <uint64_t*>calloc(<size_t>(na if na else 1), sizeof(uint64_t))
-    cdef uint64_t* live = <uint64_t*>calloc(<size_t>(nw if nw > 0 else 1), sizeof(uint64_t))
     cdef uint8_t* visited = <uint8_t*>calloc(<size_t>(nb if nb > 0 else 1), sizeof(uint8_t))
     cdef uint8_t* inq = <uint8_t*>calloc(<size_t>(nb if nb > 0 else 1), sizeof(uint8_t))
     cdef int32_t* stack = <int32_t*>malloc(<size_t>(nb if nb > 0 else 1) * sizeof(int32_t))
     if (pred_head == NULL or pred_src == NULL or cursor == NULL
-            or array_defs_in == NULL or acc == NULL or live == NULL
+            or array_defs_in == NULL or acc == NULL
             or visited == NULL or inq == NULL or stack == NULL):
         free(pred_head); free(pred_src); free(cursor)
-        free(array_defs_in); free(acc); free(live)
+        free(array_defs_in); free(acc)
         free(visited); free(inq); free(stack)
         raise MemoryError()
 
@@ -347,7 +358,8 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True):
     free(cursor)
     cursor = NULL
 
-    cdef int32_t sp, istart, icount, s
+    cdef int32_t sp, istart, icount, s, j
+    cdef int64_t index
     cdef bint changed
 
     with nogil:
@@ -421,10 +433,16 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True):
             # first-touch reaches them even when live_in is empty. Re-enqueue a
             # predecessor when it is first touched or its live_out grew.
             if materialize_live_in:
-                memcpy(&L.live_in[<int64_t>b * nw], live, <size_t>nw * sizeof(uint64_t))
+                memcpy(&L.live_in[<int64_t>b * nw], live.bits.data(), <size_t>nw * sizeof(uint64_t))
             for e in range(pred_head[b], pred_head[b + 1]):
                 s = pred_src[e]
-                changed = _or_into(&L.live_out[<int64_t>s * nw], live, nw)
+                changed = False
+                for j in range(live.count):
+                    w = live.active[j]
+                    index = <int64_t>s * nw + w
+                    if live.bits[w] & ~L.live_out[index]:
+                        L.live_out[index] |= live.bits[w]
+                        changed = True
                 if (not visited[s]) or changed:
                     visited[s] = 1
                     if not inq[s]:
@@ -434,7 +452,6 @@ cdef Liveness compute_liveness(Func func, bint materialize_live_in=True):
 
     free(array_defs_in)
     free(acc)
-    free(live)
     free(visited)
     free(inq)
     free(stack)

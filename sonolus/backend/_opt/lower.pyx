@@ -126,12 +126,16 @@ from sonolus.backend._opt._ops_gen cimport (
 from sonolus.backend._opt.analysis cimport (
     Dominators,
     Liveness,
+    LiveSet,
     LoopForest,
     bs_get,
     bs_set,
+    clear_live,
     compute_dominators,
     compute_liveness,
     compute_loops,
+    live_add,
+    put_word,
 )
 from sonolus.backend._opt.midend cimport build_ssa, cfg_cleanup, midend_round
 
@@ -273,86 +277,83 @@ cdef bint _bump_fits(Func func):
 # Interference and first-fit packing.
 # --------------------------------------------------------------------------
 
-cdef void _add_clique(uint64_t* adj, int32_t nw, vector[uint64_t]& current, vector[uint64_t]& previous,
-                      vector[int32_t]& active, vector[int32_t]& changed) except *:
-    cdef int32_t t, w
-    cdef size_t j, k
-    cdef uint64_t* row
+cdef bint _add_clique(uint64_t* adj, LiveSet current, LiveSet previous, vector[int32_t]& changed) except -1:
+    cdef int32_t t, w, j, k, q
+    cdef int32_t nw = <int32_t>current.bits.size()
     cdef uint64_t word
     # Every pair in the previous clique already interferes, even
     # across a block boundary. Only edges incident to a new member
     # can be missing. Skip empty words in both sets.
-    active.clear()
     changed.clear()
-    for w in range(nw):
-        if current[w]:
-            active.push_back(w)
-            if current[w] & ~previous[w]:
-                changed.push_back(w)
+    for j in range(current.count):
+        w = current.active[j]
+        if current.bits[w] & ~previous.bits[w]:
+            changed.push_back(w)
     if changed.empty():
-        return
-    for j in range(active.size()):
-        w = active[j]
-        word = current[w]
+        return False
+    for j in range(current.count):
+        w = current.active[j]
+        word = current.bits[w]
         while word:
             t = (w << 6) + _sonolus_ctz64(word)
             word &= word - 1
-            row = &adj[t * nw]
-            if bs_get(previous.data(), t):
-                for k in range(changed.size()):
-                    row[changed[k]] |= current[changed[k]]
+            if bs_get(previous.bits.data(), t):
+                for k in range(<int32_t>changed.size()):
+                    q = changed[k]
+                    adj[t * nw + q] |= current.bits[q]
             else:
-                for k in range(active.size()):
-                    row[active[k]] |= current[active[k]]
-    previous.swap(current)
+                for k in range(current.count):
+                    q = current.active[k]
+                    adj[t * nw + q] |= current.bits[q]
+    return True
 
 
 cdef void _build_interference(Func func, Liveness L, uint64_t* mask, uint64_t* adj, bint coalesce) except *:
     """Add a clique for each store's live-out set, restricted to the temps in mask."""
     cdef int32_t nw = L.n_words
-    cdef vector[uint64_t] current = vector[uint64_t](nw)
-    cdef vector[uint64_t] previous = vector[uint64_t](nw, 0)
-    cdef vector[int32_t] active, changed
-    cdef int32_t b, start, i, t, w, pid, target
-    cdef vector[uint64_t] live = vector[uint64_t](nw)
-    cdef uint64_t* row
+    cdef LiveSet current = LiveSet(nw)
+    cdef LiveSet previous = LiveSet(nw)
+    cdef LiveSet live = LiveSet(nw)
+    cdef vector[int32_t] changed
+    cdef int32_t b, start, i, t, w, pid, target, k
     cdef uint64_t word
-    active.reserve(nw)
     changed.reserve(nw)
     for b in range(func.n_blocks):
-        L.live_at_end(b, live.data())
+        L.live_at_end(b, live)
         start = func.blocks[b].instr_start
         for i in range(start + func.blocks[b].instr_count - 1, start - 1, -1):
             if not (func.instrs[i].flags & FLAG_STMT_ROOT):
                 continue
             if func.instrs[i].op != OPX_SET:
-                L.step_backward(i, live.data())
+                L.step_backward(i, live)
                 continue
-            for w in range(nw):
-                current[w] = live[w] & mask[w]
-            L.step_backward(i, live.data())
+            clear_live(current)
+            for k in range(live.count):
+                w = live.active[k]
+                put_word(current, w, live.bits[w] & mask[w])
+            L.step_backward(i, live)
 
             if coalesce:
                 pid = func.instrs[i].aux
                 target = func.places[pid].block_ref
                 if (func.places[pid].kind == PLACE_TEMP_SCALAR and bs_get(mask, target)
-                        and not bs_get(current.data(), target)):
+                        and not bs_get(current.bits.data(), target)):
                     # Coalescing can turn a dead write into a live clobber, e.g.
                     # when loop phis share an UNDEF source. The target conflicts
                     # with live temps and with parallel-copy siblings live at
                     # block exit, even if their writes come later. Only the
                     # target needs the extra edges to those later definitions.
-                    bs_set(current.data(), target)
-                    row = &adj[target * nw]
+                    live_add(current, target)
                     for w in range(nw):
                         word = L.live_out[<int64_t>b * nw + w] & mask[w]
-                        row[w] |= word
+                        adj[target * nw + w] |= word
                         while word:
                             t = (w << 6) + _sonolus_ctz64(word)
                             word &= word - 1
                             bs_set(&adj[t * nw], target)
 
-            _add_clique(adj, nw, current, previous, active, changed)
+            if _add_clique(adj, current, previous, changed):
+                previous, current = current, previous
 
 
 cdef void _pack(Func func, Liveness L, int32_t* temp_offset, bint prefer_copy=False) except *:
