@@ -25,6 +25,12 @@ from sonolus.script.num import Num
 from sonolus.script.runtime import time
 
 
+def test_explicit_array_name_preserves_size_with_the_scalar_prefix():
+    context = Context(ProjectContextState(), ModeContextState(Mode.PLAY), CallbackContextState("updateSequential"))
+    assert context.alloc("v", size=2).block == TempBlock("v1", 2)
+    assert context.alloc().block == TempBlock("v2", 1)
+
+
 def test_unrolled_iterations_do_not_accumulate_expression_bindings():
     scopes = []
 

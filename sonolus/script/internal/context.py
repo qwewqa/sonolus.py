@@ -328,7 +328,7 @@ class Context:
             return BlockPlace(TempBlock(name or "e", 0), 0)
         name = name or ("v" if size == 1 else "a")
         num = self._get_alloc_number(name)
-        if name == "v" and num < PREALLOCATED_TEMP_PLACE_COUNT:
+        if size == 1 and name == "v" and num < PREALLOCATED_TEMP_PLACE_COUNT:
             return preallocated_temp_block_places[num]
         return BlockPlace(TempBlock(f"{name}{num}", size), 0)
 
