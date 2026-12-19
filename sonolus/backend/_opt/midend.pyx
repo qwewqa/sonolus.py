@@ -2038,6 +2038,8 @@ cdef class _SCCP:
     cdef list is_bool
     cdef vector[uint8_t] executable
     cdef vector[uint8_t] reached
+    cdef vector[uint8_t] dirty  # inputs changed since the last evaluation
+    cdef vector[int32_t] edge_pos
     cdef vector[size_t] use_start
     cdef vector[int32_t] uses
     cdef vector[vector[int32_t]] incoming
@@ -2056,10 +2058,14 @@ cdef class _SCCP:
         self.is_bool = _compute_bool(f)
         self.executable.resize(ne)
         self.reached.resize(nb)
+        self.dirty.resize(n)
+        self.edge_pos.resize(ne)
         self.incoming.resize(nb)
-        cdef int32_t e
+        cdef int32_t e, b
         for e in range(ne):
-            self.incoming[f.edges[e].dst].push_back(e)
+            b = f.edges[e].dst
+            self.edge_pos[e] = <int32_t>self.incoming[b].size()
+            self.incoming[b].push_back(e)
         self._index_uses()
 
     cdef void _index_uses(self) except *:
@@ -2103,6 +2109,12 @@ cdef class _SCCP:
 
     # -- lattice helpers ---------------------------------------------------
 
+    cdef inline void _schedule(self, int32_t v) except *:
+        # Keep the most recent push first on the stack. The dirty flag
+        # lets us skip older entries after that evaluation.
+        self.dirty[v] = 1
+        self.val_wl.push_back(v)
+
     cdef bint _set_lat(self, int32_t v, int32_t kind, double cval, object sfz):
         # Executable edges are permanent. A test that has taken every edge
         # cannot become a constant and promote two of them to defaults.
@@ -2121,15 +2133,23 @@ cdef class _SCCP:
         self.sets[v] = sfz
         return True
 
-    cdef void _propagate(self, int32_t v) except *:
+    cdef void _propagate(self, int32_t v, bint first_visit=False) except *:
         cdef int32_t x
         cdef size_t j
         for j in range(self.use_start[v], self.use_start[v + 1]):
             x = self.uses[j]
-            if x >= 0:
-                self.val_wl.push_back(x)
-            else:
+            if x < 0:
                 self.test_wl.push_back(-x - 1)
+                continue
+            if not self.dirty[x]:
+                # A definition first evaluated on entry dominates its users.
+                # The user or its phi edge will see it on its first visit.
+                if first_visit:
+                    continue
+                if self.f.instrs[x].op == OPX_PHI and self._phi_contains(x, v):
+                    continue
+            # An already pending user still needs its new stack position.
+            self._schedule(x)
 
     cdef bint _bool_arg(self, int32_t v):
         if <bint>self.is_bool[v]:
@@ -2212,23 +2232,44 @@ cdef class _SCCP:
                 return _LAT_CONST
         return _LAT_BOTTOM
 
-    cdef void _eval_and_propagate(self, int32_t v) except *:
+    cdef void _eval_and_propagate(self, int32_t v, bint first_visit) except *:
+        self.dirty[v] = 0
         if self.f.instrs[v].op == OPX_SET:
             return
         cdef double value = 0.0
         cdef int32_t kind = self._transfer(v, &value)
         if self._set_lat(v, kind, value, None):
-            self._propagate(v)
+            self._propagate(v, first_visit)
 
     # -- phi meet over executable incoming edges ---------------------------
 
-    cdef void _meet_phi(self, int32_t p) except *:
+    cdef bint _phi_contains(self, int32_t p, int32_t a):
+        if self.kinds[p] == _LAT_BOTTOM or self.kinds[a] == _LAT_TOP:
+            return True
+        if self.kinds[a] == _LAT_CONST:
+            if self.kinds[p] == _LAT_CONST:
+                return _dbits(self.constants[p]) == _dbits(self.constants[a])
+            if self.kinds[p] == _LAT_SET:
+                return _dbits(self.constants[a]) in self.sets[p]
+        if self.kinds[a] == _LAT_SET and self.kinds[p] == _LAT_SET:
+            return self.sets[a].issubset(self.sets[p])
+        return False
+
+    cdef void _meet_phi(self, int32_t p, int32_t edge) except *:
         cdef Func f = self.f
         cdef int32_t b = f.instrs[p].block
         cdef int32_t astart = f.instrs[p].arg_start
         cdef int32_t k, e, a, kk
         if self.kinds[p] == _LAT_BOTTOM:
+            self.dirty[p] = 0
             return
+        if edge >= 0 and not self.dirty[p]:
+            # Only the new edge can widen this phi. A pending change to an
+            # earlier operand instead requires a full meet before we continue.
+            a = phi_operand(f, p, edge, self.edge_pos)
+            if self._phi_contains(p, a):
+                return
+        self.dirty[p] = 0
         cdef set elems = set()
         for k in range(f.instrs[p].nargs):
             e = self.incoming[b][k]
@@ -2311,7 +2352,7 @@ cdef class _SCCP:
         for i in range(istart, istart + icount):
             if f.instrs[i].op == OPX_PHI:
                 continue
-            self._eval_and_propagate(i)
+            self._eval_and_propagate(i, True)
         self._mark_out_edges(b)
 
     cdef void _drain(self) except *:
@@ -2328,19 +2369,19 @@ cdef class _SCCP:
                 pstart = f.blocks[d].phi_start
                 pcount = f.blocks[d].phi_count
                 for p in range(pstart, pstart + pcount):
-                    self._meet_phi(p)
+                    self._meet_phi(p, e)
                 if not self.reached[d]:
                     self.reached[d] = 1
                     self._visit_block_first(d)
             while not self.val_wl.empty():
                 v = self.val_wl.back()
                 self.val_wl.pop_back()
-                if not self.reached[f.instrs[v].block]:
+                if not self.dirty[v] or not self.reached[f.instrs[v].block]:
                     continue
                 if f.instrs[v].op == OPX_PHI:
-                    self._meet_phi(v)
+                    self._meet_phi(v, -1)
                 else:
-                    self._eval_and_propagate(v)
+                    self._eval_and_propagate(v, False)
             while not self.test_wl.empty():
                 b = self.test_wl.back()
                 self.test_wl.pop_back()
