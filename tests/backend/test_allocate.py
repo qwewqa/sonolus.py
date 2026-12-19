@@ -681,7 +681,7 @@ def test_verify_green_after_allocation():
 
 
 # --------------------------------------------------------------------------
-# Semantic differential across the three strategies on interpretable CFGs.
+# Semantic differential across allocation strategies on interpretable CFGs.
 # --------------------------------------------------------------------------
 
 

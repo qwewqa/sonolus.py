@@ -23,11 +23,9 @@ Two layers live here:
     all stores and skips copy preferences. On overflow it retries packing
     with shorter lifetimes for fully overwritten arrays.
 
-Dead-store elimination: a store is dead iff its temp target is not live-out, or
-it is a self-copy; a dead store with a side-effecting value is replaced by the
-bare value statement, others are dropped. Determinism comes from temp-id order
-(marshal first-touch) and the ``(-size, temp id)`` sort key -- no Python strings
-involved.
+Dead-store elimination drops stores to dead temporaries and copies from a
+place to itself. A side-effecting value becomes a standalone statement.
+Temp ids break ties in first-fit packing.
 
 The 4096-slot cap raises ``ValueError("Temporary memory limit exceeded")``.
 """
@@ -734,7 +732,7 @@ cdef void _dead_store_elim(Func func, Liveness L):
     cdef PlaceInfo* places = func.places
     cdef int32_t i, pid, vid
     cdef uint8_t kind
-    cdef bint disj1, disj2, is_live
+    cdef bint unused_temp, self_copy
 
     for i in range(ni):
         if instrs[i].op != OPX_SET:
@@ -744,21 +742,14 @@ cdef void _dead_store_elim(Func func, Liveness L):
         pid = instrs[i].aux
         vid = <int32_t>args[instrs[i].arg_start]
         kind = places[pid].kind
-        disj1 = False
-        if kind == PLACE_TEMP_SCALAR or kind == PLACE_TEMP_ARRAY or kind == PLACE_TEMP_SIZE0:
-            disj1 = not L.target_live[i]
-        # Self-copy SET(p) = GET(p): detected by place id, which catches it only on
-        # an arena whose places are interned (marshal-in's). The pipeline's own
-        # self-copies reach here under distinct ids -- lower_from_ssa re-emits a
-        # place per access -- and are dropped structurally by fuse_rmw instead.
-        disj2 = (instrs[vid].op == OPX_GET and instrs[vid].aux == pid)
-        is_live = not (disj1 or disj2)
-        if is_live:
+        unused_temp = kind in (PLACE_TEMP_SCALAR, PLACE_TEMP_ARRAY, PLACE_TEMP_SIZE0) and not L.target_live[i]
+        # Match identical place ids here. After allocation, fuse_rmw
+        # also compares addresses that have distinct place ids.
+        self_copy = instrs[vid].op == OPX_GET and instrs[vid].aux == pid
+        if not (unused_temp or self_copy):
             continue
-        # Dead store.
         instrs[i].flags &= <uint8_t>(~FLAG_STMT_ROOT)
         if instrs[vid].flags & FLAG_SIDE_EFFECT:
-            # Keep the side effect: promote the value to a bare statement root.
             instrs[vid].flags |= FLAG_STMT_ROOT
 
 
@@ -1014,13 +1005,9 @@ cdef void fuse_rmw(Func func) except *:
     order). The dying GET/BinOp instrs are left orphaned (no stmt root,
     unreferenced) -- emit/export skip them.
 
-    The degenerate sibling of that shape, ``OPX_SET(p, OPX_GET(p))``, is dropped
-    outright. In-place operators write their result back through the target, which
-    for a plain memory target stores the value already there; the copy is also what
-    allocation leaves behind when two distinct temps land in one slot. Both reach
-    here as structurally-equal places under distinct ids, which is why this is the
-    site: ``_dead_store_elim``'s own self-copy arm compares place ids, and it does
-    not run at fast when bump allocation fits.
+    Drop ``OPX_SET(p, OPX_GET(p))`` when ``_places_equal`` matches the final
+    addresses. This also catches self-copies when fast builds use bump
+    allocation and skip dead-store elimination.
 
     (The op-level ``GetPointed``/``GetShifted`` RMW forms are fused earlier, on SSA,
     in ``midend._fuse_ptr_rmw`` -- treeify materializes those pinned reads to temps
