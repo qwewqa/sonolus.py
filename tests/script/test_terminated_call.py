@@ -355,6 +355,17 @@ def test_comparison_of_terminating_call_compiles():
     assert mark == 0.0
 
 
+def test_terminating_right_operand_of_a_comparison_ships_a_terminate():
+    def fn(gate):
+        if gate > 0:
+            return gate < bad_vec(-1)
+        return 5.0
+
+    assert run_gated(fn, 0.0) == (1.0, 5.0)
+    mark, _ = run_gated(fn, 1.0)
+    assert mark == 0.0
+
+
 def test_genexpr_over_terminating_call_compiles():
     def fn(gate):
         if gate > 0:

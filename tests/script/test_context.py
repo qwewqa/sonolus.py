@@ -9,6 +9,7 @@ from sonolus.backend.mode import Mode
 from sonolus.backend.optimize.flow import traverse_cfg_preorder
 from sonolus.backend.place import BlockPlace, TempBlock
 from sonolus.backend.rom import ROM_ZERO_COUNT, ROM_ZERO_START
+from sonolus.build.compile import callback_to_context
 from sonolus.script.internal.context import (
     CallbackContextState,
     Context,
@@ -16,9 +17,34 @@ from sonolus.script.internal.context import (
     ProjectContextState,
     ReadOnlyMemory,
     context_to_cfg,
+    ctx,
     using_ctx,
 )
+from sonolus.script.internal.meta_fn import meta_fn
 from sonolus.script.num import Num
+from sonolus.script.runtime import time
+
+
+def test_unrolled_iterations_do_not_accumulate_expression_bindings():
+    scopes = []
+
+    @meta_fn
+    def observe():
+        scopes.append(set(ctx().scope.bindings))
+
+    def callback():
+        t = time()
+        total = 0
+        choices = (1, 2)
+        for i in (1, 2, 3):
+            observe()
+            total += 1 if (t > i and i in choices) or -i <= t < 0 else 0
+            observe()
+        return total
+
+    callback_to_context(ProjectContextState(), ModeContextState(Mode.PLAY), callback, "updateSequential")
+    assert len(scopes) == 6
+    assert all(scope == scopes[0] for scope in scopes)
 
 
 def test_read_only_memory_reserves_contiguous_positive_zeros_after_special_values():
