@@ -103,6 +103,9 @@ from sonolus.backend._opt._ops_gen cimport (
     OP_GetShifted,
     OP_Greater,
     OP_GreaterOr,
+    OP_HasEffectClip,
+    OP_HasParticleEffect,
+    OP_HasSkinSprite,
     OP_If,
     OP_IncrementPostPointed,
     OP_IncrementPostShifted,
@@ -167,7 +170,7 @@ from sonolus.backend._opt._khash cimport (
 from sonolus.backend._opt.ir import marshal_in, register_phase, to_basic_blocks
 
 
-cdef inline bint _int32_block_const(double d) noexcept nogil:
+cdef inline bint _is_int32(double d) noexcept nogil:
     # Test the range before casting. Converting infinity, NaN or an
     # out-of-range double directly to an integer is undefined.
     return isfinite(d) and -2147483648.0 <= d <= 2147483647.0 and d == <double>(<int64_t>d)
@@ -179,7 +182,7 @@ cdef inline bint _bake_index_value(double folded_index, int32_t* off, int32_t* i
     # Compare the sum in doubles, exact for this range. An integer
     # -2147483648 can parse as unsigned on LLP64 targets.
     cdef int64_t baked_off
-    if not _int32_block_const(folded_index):
+    if not _is_int32(folded_index):
         return False
     baked_off = <int64_t>off[0] + <int64_t>folded_index
     if not (-2147483648.0 <= <double>baked_off <= 2147483647.0):
@@ -1683,7 +1686,7 @@ cdef class _UnSSA:
         # pointer to a constant block. That fold needs the actual index
         # to recover the target's runtime-constant and writable flags.
         cdef bint folded = (kind == PLACE_DYNAMIC_BLOCK and src.instrs[br].op == OPX_CONST
-                            and _int32_block_const(src.consts[src.instrs[br].aux]))
+                            and _is_int32(src.consts[src.instrs[br].aux]))
         if self.bake_indices or folded:
             if _bake_const_index(src, &off, &iv) and kind == PLACE_REAL_BLOCK:
                 flags = src._baked_index_flags(br, flags)
@@ -3604,6 +3607,8 @@ cdef bint _licm_can_fault(Func f, int32_t v) noexcept nogil:
         return not (0 <= f.places[pid].offset <= 65535)
     if op >= OP_RUNTIME_COUNT:
         return False
+    if op in (OP_HasEffectClip, OP_HasParticleEffect, OP_HasSkinSprite):
+        return not (n == 1 and _licm_const_at(f, v, 0, &lo) and _is_int32(lo))
     if op == OP_Divide or op == OP_Mod or op == OP_Rem:
         # A literal nonzero divisor cannot raise. Two-operand form only: reduce_args
         # folds left to right, so a longer chain divides by its middle operands too.
