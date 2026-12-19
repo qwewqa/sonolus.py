@@ -2709,9 +2709,9 @@ cdef Func _build_compacted(Func src, list order, list keep_instr, dict const_ove
 # defs become unused and DCE reclaims them.
 # --------------------------------------------------------------------------
 
-cdef int32_t _resolve(dict subst, int32_t v):
-    while v in subst:
-        v = <int32_t>subst[v]
+cdef inline int32_t _resolve(const vector[int32_t]& subst, int32_t v) noexcept:
+    while subst[v] >= 0:
+        v = subst[v]
     return v
 
 
@@ -2723,23 +2723,25 @@ cdef bint _is_positive_zero(Func f, int32_t v):
     return _is_c(f, v, 0.0) and not signbit(f.consts[f.instrs[v].aux])
 
 
-def _gvn_instr(Func f, int32_t i, dict avail, list undo, dict subst, list is_bool, list changed):
+cdef bint _gvn_instr(
+    Func f, int32_t i, dict avail, list undo, vector[int32_t]& subst, list is_bool,
+) except -1:
+    cdef bint changed = False
     cdef int32_t op = f.instrs[i].op
     cdef int32_t astart = f.instrs[i].arg_start
     cdef int32_t n = f.instrs[i].nargs
     cdef int32_t pid, iv, ivr, inner, k, innerarg, neg_inner
     if op == OPX_UNDEF or op == OPX_SET or op == OPX_PHI:
-        return
+        return False
     if op == OPX_CONST:
         key = ("c", f.instrs[i].aux)
         prev = avail.get(key)
         if prev is not None:
             subst[i] = <int32_t>prev
-            changed[0] = True
-            return
+            return True
         undo.append(key)
         avail[key] = i
-        return
+        return False
     if op == OPX_GET:
         pid = f.instrs[i].aux
         if f.places[pid].kind == PLACE_REAL_BLOCK and not (f.places[pid].flags & PLACE_WRITABLE):
@@ -2752,13 +2754,12 @@ def _gvn_instr(Func f, int32_t i, dict avail, list undo, dict subst, list is_boo
             prev = avail.get(key)
             if prev is not None:
                 subst[i] = <int32_t>prev
-                changed[0] = True
-                return
+                return True
             undo.append(key)
             avail[key] = i
-        return
+        return False
     if not (f.instrs[i].flags & FLAG_PURE):
-        return
+        return False
     a = [_resolve(subst, <int32_t>f.args[astart + k]) for k in range(n)]
     if op == OP_If and n == 3:
         if _is_positive_zero(f, <int32_t>a[1]) and _is_c(f, <int32_t>a[2], 1.0):
@@ -2768,21 +2769,22 @@ def _gvn_instr(Func f, int32_t i, dict avail, list undo, dict subst, list is_boo
         elif _is_c(f, <int32_t>a[1], 1.0) and _is_positive_zero(f, <int32_t>a[2]):
             if <bint>is_bool[<int32_t>a[0]]:
                 subst[i] = <int32_t>a[0]
-                changed[0] = True
-                return
+                return True
             op = OP_NotEqual
             n = 2
             a = [a[0], a[2]]
         if op != OP_If:
             f.instrs[i].op = <uint16_t>op
             f.instrs[i].nargs = n
-            changed[0] = True
+            changed = True
     # algebraic identities (binary/unary forms).
     if op == OP_Add and n == 2:
         if _is_c(f, <int32_t>a[1], 0.0):
-            subst[i] = <int32_t>a[0]; changed[0] = True; return
+            subst[i] = <int32_t>a[0]
+            return True
         if _is_c(f, <int32_t>a[0], 0.0):
-            subst[i] = <int32_t>a[1]; changed[0] = True; return
+            subst[i] = <int32_t>a[1]
+            return True
         if f.instrs[<int32_t>a[1]].op == OP_Negate and f.instrs[<int32_t>a[1]].nargs == 1:
             # x + (-y) -> x - y  (bit-exact IEEE: a + (-y) == a - y). Only the
             # trailing arg (args[1]); the Add spine's FP order is preserved.
@@ -2791,10 +2793,11 @@ def _gvn_instr(Func f, int32_t i, dict avail, list undo, dict subst, list is_boo
             f.args[astart + 1] = <uint32_t>neg_inner
             op = OP_Subtract
             a[1] = neg_inner
-            changed[0] = True
+            changed = True
     elif op == OP_Subtract and n == 2:
         if _is_c(f, <int32_t>a[1], 0.0):
-            subst[i] = <int32_t>a[0]; changed[0] = True; return
+            subst[i] = <int32_t>a[0]
+            return True
         if _is_c(f, <int32_t>a[0], 0.0):
             # 0 - x -> Negate(x)  (deliberate -0.0 tolerance: 0 - 0.0 == +0.0 but
             # Negate(0.0) == -0.0)
@@ -2804,7 +2807,7 @@ def _gvn_instr(Func f, int32_t i, dict avail, list undo, dict subst, list is_boo
             op = OP_Negate
             n = 1
             a = [a[1]]
-            changed[0] = True
+            changed = True
         elif f.instrs[<int32_t>a[1]].op == OP_Negate and f.instrs[<int32_t>a[1]].nargs == 1:
             # x - (-y) -> x + y  (bit-exact IEEE: a - (-y) == a + y).
             neg_inner = _resolve(subst, <int32_t>f.args[f.instrs[<int32_t>a[1]].arg_start])
@@ -2812,35 +2815,37 @@ def _gvn_instr(Func f, int32_t i, dict avail, list undo, dict subst, list is_boo
             f.args[astart + 1] = <uint32_t>neg_inner
             op = OP_Add
             a[1] = neg_inner
-            changed[0] = True
+            changed = True
     elif op == OP_Multiply and n == 2:
         if _is_c(f, <int32_t>a[1], 1.0):
-            subst[i] = <int32_t>a[0]; changed[0] = True; return
+            subst[i] = <int32_t>a[0]
+            return True
         if _is_c(f, <int32_t>a[0], 1.0):
-            subst[i] = <int32_t>a[1]; changed[0] = True; return
+            subst[i] = <int32_t>a[1]
+            return True
     elif op == OP_Divide and n == 2:
         if _is_c(f, <int32_t>a[1], 1.0):
-            subst[i] = <int32_t>a[0]; changed[0] = True; return
+            subst[i] = <int32_t>a[0]
+            return True
     if op == OP_Negate and n == 1:
         inner = <int32_t>a[0]
         if f.instrs[inner].op == OP_Negate:
             subst[i] = _resolve(subst, <int32_t>f.args[f.instrs[inner].arg_start])
-            changed[0] = True
-            return
+            return True
     if op == OP_Not and n == 1:
         inner = <int32_t>a[0]
         if f.instrs[inner].op == OP_Not:
             innerarg = _resolve(subst, <int32_t>f.args[f.instrs[inner].arg_start])
             if <bint>is_bool[innerarg]:
                 subst[i] = innerarg
-                changed[0] = True
-                return
+                return True
     if (op == OP_Min or op == OP_Max) and n == 2 and a[0] == a[1]:
-        subst[i] = <int32_t>a[0]; changed[0] = True; return
+        subst[i] = <int32_t>a[0]
+        return True
     # commutative canonicalization by value id (Equal/NotEqual/Max/Min only).
     if (op == OP_Equal or op == OP_NotEqual or op == OP_Max or op == OP_Min) and n == 2 and a[0] > a[1]:
-        tmp = a[0]; a[0] = a[1]; a[1] = tmp
-        changed[0] = True
+        a[0], a[1] = a[1], a[0]
+        changed = True
     # persist resolved + canonical operands.
     for k in range(n):
         f.args[astart + k] = <uint32_t><int32_t>a[k]
@@ -2848,13 +2853,13 @@ def _gvn_instr(Func f, int32_t i, dict avail, list undo, dict subst, list is_boo
     prev = avail.get(key)
     if prev is not None:
         subst[i] = <int32_t>prev
-        changed[0] = True
-        return
+        return True
     undo.append(key)
     avail[key] = i
+    return changed
 
 
-def _apply_subst(Func f, dict subst):
+cdef void _apply_subst(Func f, const vector[int32_t]& subst) except *:
     cdef int32_t i, b, k, astart, nargs, tv, pid
     for i in range(f.n_instrs):
         astart = f.instrs[i].arg_start
@@ -2881,33 +2886,21 @@ def _collapse_trivial_phis(Func f):
     away in place; DCE then drops the now-unused phi. Chains (a 1-phi feeding a
     1-phi) resolve through the subst map.
     """
-    cdef int32_t b, ps, pc, p, e, d, operand
-    # A 1-operand phi has exactly one incoming edge. Record, per block, whether
-    # that sole incoming edge is a self-edge (src == dst): such a phi's operand is
-    # NOT guaranteed to dominate the block (it may be the phi itself -> a subst[p]=p
-    # cycle that hangs _resolve, or a value defined later in the same block ->
-    # def-before-use). Leave those degenerate phis for DCE/later rounds.
-    cdef list in_count = [0] * f.n_blocks
-    cdef list sole_in_src = [-1] * f.n_blocks
-    for e in range(f.n_edges):
-        d = f.edges[e].dst
-        in_count[d] = <int32_t>in_count[d] + 1
-        sole_in_src[d] = f.edges[e].src
-    subst = {}
+    cdef int32_t b, p, operand
+    cdef vector[int32_t] subst
     for b in range(f.n_blocks):
-        if <int32_t>in_count[b] == 1 and <int32_t>sole_in_src[b] == b:
-            continue  # sole incoming edge is a self-edge: skip all 1-op phis here
-        ps = f.blocks[b].phi_start
-        pc = f.blocks[b].phi_count
-        for p in range(ps, ps + pc):
-            if f.instrs[p].nargs == 1:
-                operand = <int32_t>f.args[f.instrs[p].arg_start]
-                if operand == p:
-                    continue  # self-referential single operand: not a copy
-                # The sole predecessor dominates this block. Resolve its
-                # copies now so a chain of pruned diamonds stays linear.
-                subst[p] = _resolve(subst, operand)
-    if subst:
+        for p in range(f.blocks[b].phi_start, f.blocks[b].phi_start + f.blocks[b].phi_count):
+            if f.instrs[p].nargs != 1:
+                continue
+            operand = <int32_t>f.args[f.instrs[p].arg_start]
+            # A sole predecessor dominates this block and comes first in RPO.
+            # Never substitute from the block itself, even on a self-edge.
+            if operand >= f.blocks[b].instr_start:
+                continue
+            if subst.empty():
+                subst.resize(f.n_instrs, -1)
+            subst[p] = _resolve(subst, operand)
+    if not subst.empty():
         _apply_subst(f, subst)
         return (f, True)
     return (f, False)
@@ -2950,9 +2943,9 @@ cdef bint _complement_comparisons(Func f):
 def _run_gvn_inplace(Func f):
     cdef Dominators D = compute_dominators(f)
     is_bool = _compute_bool(f)
-    subst = {}
+    cdef vector[int32_t] subst = vector[int32_t](f.n_instrs, -1)
     avail = {}
-    changed = [False]
+    cdef bint changed = False
     cdef int32_t entry = f.entry_block
     cdef int32_t b, i, istart, icount, ci, ch_start, ch_end
     work = [("enter", entry)]
@@ -2971,18 +2964,19 @@ def _run_gvn_inplace(Func f):
         for i in range(istart, istart + icount):
             if f.instrs[i].op == OPX_PHI:
                 continue
-            _gvn_instr(f, i, avail, undo, subst, is_bool, changed)
+            if _gvn_instr(f, i, avail, undo, subst, is_bool):
+                changed = True
         work.append(("exit", undo))
         ch_start = D.child_head[b]
         ch_end = D.child_head[b + 1]
         for ci in range(ch_end - 1, ch_start - 1, -1):
             work.append(("enter", D.child_list[ci]))
-    if subst or <bint>changed[0]:
+    if changed:
         _apply_subst(f, subst)
     # Later CSE can add users to an earlier comparison, so decide whether to
     # replace Not after all aliases are resolved.
     complemented = _complement_comparisons(f)
-    return (f, bool(subst) or <bint>changed[0] or complemented)
+    return (f, changed or complemented)
 
 
 # --------------------------------------------------------------------------
