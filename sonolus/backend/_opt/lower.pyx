@@ -146,6 +146,8 @@ from sonolus.backend._opt.analysis cimport (
     word_at,
 )
 from sonolus.backend._opt.midend cimport (
+    ValueUses,
+    collect_uses,
     build_ssa,
     cfg_cleanup,
     copy_ssa_value,
@@ -1844,19 +1846,11 @@ def run_coalesce(entry, mode=None, callback=None):
 # ==========================================================================
 
 
-# Use-position sentinels (a value's recorded use site).
-DEF _TEST_USE = -2   # used by a block test: use position is the block END.
-DEF _PHI_USE = -3    # used as a phi operand: cross-block, Case B never applies.
-
-
 cdef class _Lower:
     cdef Func src
     cdef Func dst
     # use analysis (per SSA value id)
-    cdef list use_count
-    cdef list use_block
-    cdef list use_pos
-    cdef list used_by_phi
+    cdef vector[ValueUses] uses
     cdef list materialize
     cdef list drop
     cdef list inlinable
@@ -1865,9 +1859,6 @@ cdef class _Lower:
     cdef list tc_memo
     cdef list rtc_size_memo
     cdef dict emit_rtc_memo
-    # prefix[i] = count of FLAG_SIDE_EFFECT instrs in indices [0, i); lets
-    # _no_effect_between answer in O(1) instead of rescanning per candidate.
-    cdef vector[int32_t] se_prefix
     cdef vector[int32_t] edge_pos
     # temps / places
     cdef dict array_temp_map
@@ -1875,8 +1866,6 @@ cdef class _Lower:
     cdef int32_t undef_temp
     cdef int32_t undef_place
     cdef int32_t name_counter
-    # analyses
-    cdef LoopForest loops
 
     def __cinit__(self, Func src):
         self.src = src
@@ -1887,10 +1876,6 @@ cdef class _Lower:
         self.undef_place = -1
         self.name_counter = 0
         cdef int32_t ni = src.n_instrs
-        self.use_count = [0] * ni
-        self.use_block = [-1] * ni
-        self.use_pos = [-1] * ni
-        self.used_by_phi = [False] * ni
         self.materialize = [False] * ni
         self.drop = [False] * ni
         self.inlinable = [False] * ni
@@ -1899,7 +1884,6 @@ cdef class _Lower:
         self.tc_memo = [None] * ni
         self.rtc_size_memo = [None] * ni
         self.emit_rtc_memo = {}
-        self.loops = compute_loops(src, compute_dominators(src))
 
     # -- runtime-constant / inlinable / cost analyses ----------------------
 
@@ -2055,67 +2039,21 @@ cdef class _Lower:
         self.rtc_size_memo[v] = r
         return r
 
-    def _no_effect_between(self, int32_t v, int32_t upos):
-        # No FLAG_SIDE_EFFECT instruction strictly between v and its use (same
-        # block). For a test use, the use position is the block end. O(1) via the
-        # side-effect prefix sums (blocks occupy contiguous instr-index ranges, so
-        # a global prefix answers a within-block range query directly).
-        cdef Instr* instrs = self.src.instrs
-        cdef int32_t b = instrs[v].block
-        cdef int32_t lo = v + 1
-        cdef int32_t hi
-        if upos == _TEST_USE:
-            hi = self.src.blocks[b].instr_start + self.src.blocks[b].instr_count
-        elif upos >= 0:
-            hi = upos
-        else:
-            return False
-        return self.se_prefix[hi] - self.se_prefix[lo] == 0
-
-    # -- use analysis ------------------------------------------------------
-
-    def _record_use(self, int32_t v, int32_t ublock, int32_t upos, bint is_phi):
-        self.use_count[v] = <int32_t>self.use_count[v] + 1
-        self.use_block[v] = ublock
-        self.use_pos[v] = upos
-        if is_phi:
-            self.used_by_phi[v] = True
-
     def _analyze(self):
         cdef Func src = self.src
-        cdef int32_t i, b, op, k, astart, nargs, pid, tv, uc
+        cdef int32_t i, op, k, astart, nargs, pid
+        cdef int64_t uc
         cdef int32_t iv, depth, best, od, rsz
         cdef list fold_depth
         cdef bint side, ih, single, opk
         cdef int32_t ni = src.n_instrs
-        self.se_prefix.resize(<size_t>ni + 1)
+        cdef LoopForest loops = compute_loops(src, compute_dominators(src))
+        # Prefix counts let a use test for intervening side effects in O(1).
+        cdef vector[int32_t] se_prefix = vector[int32_t](<size_t>ni + 1)
         for i in range(ni):
-            self.se_prefix[i + 1] = self.se_prefix[i] + (
+            se_prefix[i + 1] = se_prefix[i] + (
                 1 if (src.instrs[i].flags & FLAG_SIDE_EFFECT) else 0)
-        # Phase 1: use counts + positions.
-        for i in range(src.n_instrs):
-            op = src.instrs[i].op
-            b = src.instrs[i].block
-            if op == OPX_PHI:
-                astart = src.instrs[i].arg_start
-                for k in range(src.instrs[i].nargs):
-                    self._record_use(<int32_t>src.args[astart + k], -1, _PHI_USE, True)
-                continue
-            if op == OPX_UNDEF or op == OPX_CONST:
-                continue
-            astart = src.instrs[i].arg_start
-            nargs = src.instrs[i].nargs
-            for k in range(nargs):
-                self._record_use(<int32_t>src.args[astart + k], b, i, False)
-            if op == OPX_GET or op == OPX_SET:
-                pid = src.instrs[i].aux
-                if src.places[pid].kind == PLACE_DYNAMIC_BLOCK:
-                    self._record_use(src.places[pid].block_ref, b, i, False)
-                if src.places[pid].index_val >= 0:
-                    self._record_use(src.places[pid].index_val, b, i, False)
-        for b in range(src.n_blocks):
-            if src.blocks[b].test_val >= 0:
-                self._record_use(src.blocks[b].test_val, b, _TEST_USE, False)
+        collect_uses(src, self.uses)
 
         # Phase 2: scheduling decision, in ascending value-id order so that an
         # operand's decision is known when its consumer is decided.
@@ -2164,7 +2102,7 @@ cdef class _Lower:
             # note above _IfConv), so depth <= ~(_MAX_FOLD_DEPTH + IFCONV_ARM_BUDGET).
             # The true depth is still recorded so a too-deep consumer materializes.
             if src.instrs[i].flags & FLAG_MUST_FOLD:
-                assert <int32_t>self.use_count[i] == 1, (
+                assert self.uses[i].count == 1, (
                     "FLAG_MUST_FOLD value is not single-use (if-conversion invariant broken)"
                 )
                 self.inlinable[i] = self._compute_inlinable(i)
@@ -2172,7 +2110,7 @@ cdef class _Lower:
                 self.drop[i] = False
                 fold_depth[i] = depth
                 continue
-            uc = <int32_t>self.use_count[i]
+            uc = self.uses[i].count
             side = (src.instrs[i].flags & FLAG_SIDE_EFFECT) != 0
             if uc == 0 and not side:
                 self.drop[i] = True
@@ -2201,29 +2139,29 @@ cdef class _Lower:
                 # store on top, while costing every use its runtime-constant status.
                 # Duplicating is at least as cheap on every axis there.
                 rsz = self._rtc_dup_size(i)
-                if rsz > 3 and <int64_t>rsz * <int64_t>uc > <int64_t>_RTC_DUP_BUDGET:
+                if rsz > 3 and uc > _RTC_DUP_BUDGET // rsz:
                     self.materialize[i] = True
                     continue
                 self.materialize[i] = False
                 fold_depth[i] = depth
                 continue
-            if <bint>self.used_by_phi[i]:
+            if self.uses[i].block < 0:
                 self.materialize[i] = True
                 continue
             ih = <bint>self.inlinable[i]
             single = (uc == 1)
             if ih:
                 if single:
-                    self.materialize[i] = self.loops.crosses_loop(
-                        src.instrs[i].block, <int32_t>self.use_block[i]
+                    self.materialize[i] = loops.crosses_loop(
+                        src.instrs[i].block, self.uses[i].block
                     )
                 else:
                     self.materialize[i] = not (self._tree_cost(i) < 4)
             else:
                 opk = (op == OPX_GET) or ((src.instrs[i].flags & FLAG_PURE) != 0)
                 if (single and opk
-                        and <int32_t>self.use_block[i] == src.instrs[i].block
-                        and self._no_effect_between(i, <int32_t>self.use_pos[i])):
+                        and self.uses[i].block == src.instrs[i].block
+                        and se_prefix[self.uses[i].position] == se_prefix[i + 1]):
                     self.materialize[i] = False
                 else:
                     self.materialize[i] = True
@@ -2398,7 +2336,7 @@ cdef class _Lower:
         cdef int32_t pi, operand, opnd_op, dtemp, ref, dplace
         cdef list copies = []
         for pi in range(pstart, pstart + pcount):
-            if <int32_t>self.use_count[pi] == 0:
+            if self.uses[pi].count == 0:
                 continue
             operand = phi_operand(src, pi, edge, self.edge_pos)
             opnd_op = src.instrs[operand].op
@@ -2434,7 +2372,7 @@ cdef class _Lower:
         for i in range(src.n_instrs):
             op = src.instrs[i].op
             if op == OPX_PHI:
-                if <int32_t>self.use_count[i] > 0:
+                if self.uses[i].count > 0:
                     self.value_temp[i] = self._new_temp(1)
             elif op == OPX_CONST or op == OPX_UNDEF:
                 continue

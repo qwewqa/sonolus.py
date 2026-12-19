@@ -155,6 +155,22 @@ def test_multi_use_cheap_expr_duplicates():
     assert "<- RuntimeUpdate" not in text, text  # not materialized
 
 
+def test_a_later_use_does_not_hide_a_phi_operand():
+    # The read is cheap enough to duplicate, but a phi copy needs a temp.
+    entry = BasicBlock(test=_ru(1), statements=[IRSet(_sc("x"), _ru(0))])
+    left = BasicBlock(statements=[IRSet(_sc("y"), _rd("x"))])
+    right = BasicBlock(statements=[IRSet(_sc("y"), IRConst(17))])
+    join = BasicBlock(statements=[IRInstr(Op.DebugLog, [_rd("x")]), IRInstr(Op.DebugLog, [_rd("y")])])
+    entry.connect_to(left, 0)
+    entry.connect_to(right)
+    left.connect_to(join)
+    right.connect_to(join)
+
+    text = _low_text(entry, Mode.PLAY, "updateSequential")
+    assert text.count("RuntimeUpdate[0]") == 1, text
+    assert "<- RuntimeUpdate[0]" in text, text
+
+
 def test_multi_use_expensive_expr_materializes():
     # A cost>=4 inlinable expr (Add of two non-writable reads, cost 7) used twice
     # is extracted into ONE temp, read at both uses.
