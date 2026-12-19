@@ -829,6 +829,16 @@ cdef struct _LooseSSAValue:
     int32_t nargs
 
 
+cdef class _PendingPhi:
+    cdef int32_t phi
+    cdef list chain, operands
+
+    def __cinit__(self, int32_t phi, list chain):
+        self.phi = phi
+        self.chain = chain
+        self.operands = []
+
+
 cdef class _SSABuilder:
     cdef Func src
     cdef int32_t nb
@@ -1084,13 +1094,8 @@ cdef class _SSABuilder:
     cdef int32_t _new_phi(self, int32_t block, int32_t temp):
         return self._append_descriptor(OPX_PHI, 0, block, temp, -1, 0, True)
 
-    cdef object _begin_read(self, int32_t temp, int32_t block):
-        # Walk the predecessor chain and leaf cases of a variable read. Returns a
-        # (value, frame) tuple: for a leaf, frame is None and value is the final
-        # resolved read result (any single-pred chain already written); for a
-        # multi-pred (sealed) block it creates the phi and returns value=-1 with a
-        # not-yet-filled frame ``[temp, phi, block, chain, next_pred, []]`` whose
-        # operand fill (and chain writes) _drain performs iteratively.
+    cdef int32_t _begin_read(self, int32_t temp, int32_t block, list stack) except -2:
+        # Resolve the read or push an unfinished phi and return -1.
         cdef list chain = []
         cdef int32_t b = block
         cdef int32_t val, phi, limit, d
@@ -1132,77 +1137,50 @@ cdef class _SSABuilder:
                 chain.append(b)
                 b = self.dom.pred_src[start]
                 continue
-            # An entry block with incoming edges is a loop header, and its edges cover only the
-            # paths that loop back in, never the one that fell in from outside -- so it is a
-            # merge even at one edge. Walking that sole pred as a chain instead would take the
-            # back edge's value for the entry path too, and cycle forever if the pred chain
-            # leads back here.
+            # Even one back edge makes the entry a join with the implicit
+            # entry path. Following that edge here could cycle forever.
             phi = self._new_phi(b, temp)
             self._write_variable(temp, b, phi)
-            return (-1, [temp, phi, b, chain, start, []])
+            stack.append(_PendingPhi(phi, chain))
+            return -1
         for cb in chain:
             self._write_variable(temp, cb, val)
-        return (val, None)
+        return val
 
     cdef int32_t _read_variable(self, int32_t temp, int32_t block):
-        # Iterative Braun value read (explicit frame stack instead of the
-        # readVariable/addPhiOperands mutual recursion), so a deep chain of join
-        # blocks cannot overflow the native C stack.
-        cdef object res = self._begin_read(temp, block)
-        if res[1] is None:
-            return <int32_t>res[0]
-        return self._drain(<list>res[1])
+        cdef list stack = []
+        cdef int32_t val = self._begin_read(temp, block, stack)
+        if val >= 0:
+            return val
+        return self._drain(temp, stack)
 
     cdef void _fill_phi(self, int32_t temp, int32_t phi):
-        # Fill an already-created (incomplete, sealed-block) phi's operands. Used by
-        # _seal; a seal frame (chain is None) does not resolve-write the phi's block.
-        cdef int32_t block = self.vals[phi].block
-        self._drain([temp, phi, block, None, self.dom.pred_head[block], []])
+        # Sealing an incomplete phi must not overwrite a later definition
+        # in its block. A missing chain tells _drain to skip the write.
+        self._drain(temp, [_PendingPhi(phi, None)])
 
-    cdef int32_t _drain(self, list root):
-        # Each frame owns an existing phi. Read predecessors in order, completing child frames
-        # before their parents. Read frames (chain is not None) also write the resolved value to
-        # the phi's block and predecessor chain. Seal frames leave those definitions unchanged.
-        cdef list stack = [root]
-        cdef int32_t have_val = 0
-        cdef int32_t child = 0
-        cdef list f, chain, ops
-        cdef int32_t temp, phi, blk, pidx, end, p, cb, val, o, ro
-        cdef object res
-        cdef bint suspended
-        while stack:
-            f = <list>stack[len(stack) - 1]
-            temp = <int32_t>f[0]
-            phi = <int32_t>f[1]
-            blk = <int32_t>f[2]
-            chain = f[3]
-            pidx = <int32_t>f[4]
+    cdef int32_t _drain(self, int32_t temp, list stack):
+        # Read one predecessor at a time. A nested join pushes its own
+        # frame and supplies the parent's next operand when it finishes.
+        cdef _PendingPhi frame
+        cdef int32_t phi, blk, pidx, end, cb, val, o, ro
+        cdef list chain, ops
+        while True:
+            frame = stack[len(stack) - 1]
+            phi = frame.phi
+            chain = frame.chain
+            ops = frame.operands
+            blk = self.vals[phi].block
+            pidx = self.dom.pred_head[blk] + <int32_t>len(ops)
             end = self.dom.pred_head[blk + 1]
-            ops = <list>f[5]
-            if have_val:
-                ops.append(child)
-                have_val = 0
-            suspended = False
-            while pidx < end:
-                p = self.dom.pred_src[pidx]
-                res = self._begin_read(temp, p)
-                if res[1] is None:
-                    ops.append(<int32_t>res[0])
-                    pidx += 1
-                    continue
-                # child multi-pred read: suspend and resume at the next pred once it
-                # completes (its value is appended via have_val on resume).
-                f[4] = pidx + 1
-                stack.append(<list>res[1])
-                suspended = True
-                break
-            if suspended:
+            if pidx < end:
+                val = self._begin_read(temp, self.dom.pred_src[pidx], stack)
+                if val >= 0:
+                    ops.append(val)
                 continue
-            if blk == self.entry and end > self.dom.pred_head[blk]:
-                # No edge carries the path that fell into the entry block from outside, and on
-                # it the temp is unwritten: give that path its UNDEF operand FIRST, where the
-                # pre-header edge _compact prepends will look for it. A phi left holding only
-                # the back edge's operand collapses, taking the entry path's value with it.
+            if blk == self.entry and ops:
+                # _compact prepends the entry edge. Its path supplies
+                # UNDEF before any values carried by back edges.
                 ops.insert(0, self._get_undef())
             self._set_phi_args(phi, ops)
             self._try_remove_trivial(phi)
@@ -1218,12 +1196,13 @@ cdef class _SSABuilder:
                 self._write_variable(temp, blk, val)
                 for cb in chain:
                     self._write_variable(temp, cb, val)
-                child = val
             else:
-                child = phi
-            have_val = 1
+                val = phi
             stack.pop()
-        return child
+            if not stack:
+                return val
+            frame = stack[len(stack) - 1]
+            frame.operands.append(val)
 
     cdef void _try_remove_trivial(self, int32_t phi):
         # UNDEF counts as a distinct operand. Collapsing phi(UNDEF, v)
@@ -1318,8 +1297,6 @@ cdef class _SSABuilder:
             self.block_test[block] = -1
 
     cdef void _run(self):
-        # The Braun read path is explicit-stack iteration (_begin_read/_drain), so
-        # deep CFGs cannot overflow the C stack.
         cdef int32_t b
         cdef size_t i
         for b in range(self.nb):
