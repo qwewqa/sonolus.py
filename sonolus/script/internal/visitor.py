@@ -343,8 +343,6 @@ rcomp_ops = {
     ast.LtE: "__ge__",
     ast.Gt: "__lt__",
     ast.GtE: "__le__",
-    ast.In: "__contains__",  # Only supported on the right side
-    ast.NotIn: "__contains__",
 }
 
 op_to_symbol = {
@@ -2122,42 +2120,36 @@ class Visitor(ast.NodeVisitor):
             # Num comparison operators never return NotImplemented for Num operands.
             self.active_ctx = active_ctx
             return getattr(l_val, comp_fn_name)(r_val)
-        result = None
-        reflected_name = rcomp_ops.get(type(op))
-        right_has_priority = reflected_name is not None and _is_strict_subclass(l_val, r_val)
-        right_method = (
-            self._real_method(r_val, reflected_name) if reflected_name is not None else _SPECIAL_METHOD_MISSING
-        )
-        if right_has_priority and right_method is not _SPECIAL_METHOD_MISSING:
-            result = self.handle_call(node, right_method, l_val)
-        left_method = self._real_method(l_val, comp_ops[type(op)]) if type(op) in comp_ops else _SPECIAL_METHOD_MISSING
-        if (result is None or self.is_not_implemented(result)) and left_method is not _SPECIAL_METHOD_MISSING:
-            result = self.handle_call(node, left_method, r_val)
-        if (
-            (result is None or self.is_not_implemented(result))
-            and not right_has_priority
-            and right_method is not _SPECIAL_METHOD_MISSING
-        ):
-            result = self.handle_call(node, right_method, l_val)
-        iter_method = self._real_method(r_val, "__iter__")
-        if result is None and type(op) in {ast.In, ast.NotIn} and iter_method is not _SPECIAL_METHOD_MISSING:
-            result = self.handle_call(node, contains_by_iteration, l_val, r_val)
-        if result is not None and type(op) in {ast.In, ast.NotIn} and self.is_not_implemented(result):
-            raise TypeError("NotImplemented should not be used in a boolean context")
-        if result is None or self.is_not_implemented(result):
-            # The default object.__eq__/__ne__ compares identity, which is not reliable for traced values.
-            if type(op) is ast.Eq and type(l_val) is not type(r_val):
-                return Num._accept_(False)
-            elif type(op) is ast.NotEq and type(l_val) is not type(r_val):
-                return Num._accept_(True)
-            elif type(op) in {ast.In, ast.NotIn}:
-                raise TypeError(f"argument of type '{_type_name(r_val)}' is not a container or iterable")
+        if isinstance(op, ast.In | ast.NotIn):
+            contains = self._real_method(r_val, "__contains__")
+            if contains is not _SPECIAL_METHOD_MISSING:
+                result = self.handle_call(node, contains, l_val)
+            elif self._real_method(r_val, "__iter__") is not _SPECIAL_METHOD_MISSING:
+                result = self.handle_call(node, contains_by_iteration, l_val, r_val)
             else:
-                raise TypeError(
-                    f"'{op_to_symbol[type(op)]}' not supported between instances of '{_type_name(l_val)}' and "
-                    f"'{_type_name(r_val)}'"
-                )
-        return result
+                raise TypeError(f"argument of type '{_type_name(r_val)}' is not a container or iterable")
+            if self.is_not_implemented(result):
+                raise TypeError("NotImplemented should not be used in a boolean context")
+            return result
+
+        left = l_val, comp_ops[type(op)], r_val
+        right = r_val, rcomp_ops[type(op)], l_val
+        for receiver, name, other in (right, left) if _is_strict_subclass(l_val, r_val) else (left, right):
+            method = self._real_method(receiver, name)
+            if method is not _SPECIAL_METHOD_MISSING:
+                result = self.handle_call(node, method, other)
+                if not self.is_not_implemented(result):
+                    return result
+
+        # The default object.__eq__/__ne__ compares identity, which is not reliable for traced values.
+        if type(op) is ast.Eq and type(l_val) is not type(r_val):
+            return Num._accept_(False)
+        if type(op) is ast.NotEq and type(l_val) is not type(r_val):
+            return Num._accept_(True)
+        raise TypeError(
+            f"'{op_to_symbol[type(op)]}' not supported between instances of '{_type_name(l_val)}' and "
+            f"'{_type_name(r_val)}'"
+        )
 
     def visit_Compare(self, node):
         if len(node.ops) == 1 and not isinstance(node.ops[0], ast.In | ast.NotIn):
