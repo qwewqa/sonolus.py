@@ -116,9 +116,6 @@ RUNTIME_CONSTANT_BLOCKS = frozenset({
 cdef uint64_t _CANON_NAN_BITS = <uint64_t>0x7FF8000000000000
 cdef double _CANON_NAN = 0.0
 
-# Bound C-stack use when selecting an address form at the Python boundary.
-cdef int32_t _ADDRESS_RTC_DEPTH_LIMIT = 1000
-
 
 cdef bint left_fold_op(uint16_t op) noexcept nogil:
     return op in (OP_Add, OP_Subtract, OP_Multiply, OP_Divide, OP_Power, OP_Mod, OP_Rem)
@@ -730,38 +727,13 @@ cdef class Func:
         offset = self.places[pid].offset != 0 and op != <uint16_t>OP_Add
         if not multiply and not offset:
             return 0
-        if self._address_index_is_rtc(index_val, memo, _ADDRESS_RTC_DEPTH_LIMIT):
+        if self._is_runtime_constant(index_val, memo):
             return 0
         return 1 if multiply else 2
 
-    cdef bint _address_index_is_rtc(self, int32_t vid, dict memo, int32_t depth_left) except -1:
-        cached = memo.get(vid)
-        if cached is not None:
-            return <bint>cached
-        if depth_left <= 0:
-            return False
-        cdef uint16_t op = self.instrs[vid].op
-        cdef int32_t astart, k
-        cdef bint result
-        if op == <uint16_t>OPX_CONST:
-            result = True
-        elif op == <uint16_t>OPX_GET:
-            result = (self.places[self.instrs[vid].aux].flags & PLACE_RUNTIME_CONST) != 0
-        elif op < <uint16_t>OP_RUNTIME_COUNT and self.instrs[vid].flags & FLAG_PURE:
-            result = True
-            astart = self.instrs[vid].arg_start
-            for k in range(self.instrs[vid].nargs):
-                if not self._address_index_is_rtc(<int32_t>self.args[astart + k], memo, depth_left - 1):
-                    result = False
-                    break
-        else:
-            result = False
-        memo[vid] = result
-        return result
-
-    cdef bint _flatten_is_rtc(self, int32_t vid, dict memo) except -1:
-        # A failed depth-bounded RTC proof cannot justify flattening: it would
-        # split a folded group and disagree with allocation's bottom-up costs.
+    cdef bint _is_runtime_constant(self, int32_t vid, dict memo) except -1:
+        # Both address selection and arithmetic flattening rely on a complete
+        # answer, including for trees deeper than the lowering budget.
         cached = memo.get(vid)
         if cached is not None:
             return <bint>cached
@@ -810,11 +782,11 @@ cdef class Func:
             for k in range(1, count):
                 if self.instrs[self.args[start + k]].op != OPX_CONST:
                     return False
-        if not self._flatten_is_rtc(first, memo):
+        if not self._is_runtime_constant(first, memo):
             return True
         for k in range(1, count):
             child = self.args[start + k]
-            if not self._flatten_is_rtc(child, memo):
+            if not self._is_runtime_constant(child, memo):
                 return False
         return True
 

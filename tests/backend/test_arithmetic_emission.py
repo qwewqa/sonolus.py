@@ -221,7 +221,7 @@ def test_runtime_constant_child_is_preserved_below_a_variable_parent(level, op):
         )
 
 
-def test_deep_runtime_constant_prefix_keeps_its_folded_cost(analyze_node):
+def test_deep_runtime_constant_prefix_keeps_its_folded_cost_in_arithmetic_and_addresses(analyze_node):
     def check():
         old_limit = sys.getrecursionlimit()
         sys.setrecursionlimit(200000)
@@ -246,6 +246,13 @@ def test_deep_runtime_constant_prefix_keeps_its_folded_cost(analyze_node):
             interpreter.blocks[PlayBlock.LevelData] = [10]
             interpreter.blocks[_INPUT] = [3]
             assert interpreter.run(arithmetic) == 5
+
+            index = IRPureInstr(Op.Multiply, [prefix, IRConst(2)])
+            node = cfg_to_engine_node(_log_cfg(_read(index)), config)
+            get = _find(node, Op.DebugLog)[0].args[0]
+            assert get.func == Op.Get
+            assert get.args[1].func == Op.Multiply
+            assert analyze_node(get, config.mode, config.callback)["effective_node_count"] == 3
         finally:
             sys.setrecursionlimit(old_limit)
 
