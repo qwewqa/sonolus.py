@@ -1,10 +1,12 @@
-"""Regression coverage for batching independent LICM loop rewrites.
+"""Regression coverage for batching LICM loop rewrites.
 
 Builders return fresh CFGs for comparison across optimizer implementations.
 Tests use the minimal pipeline as the semantic oracle.
 """
 
-from sonolus.backend._opt import ir  # ruff: ignore[import-private-name]
+import pytest
+
+from sonolus.backend._opt import ir, midend  # ruff: ignore[import-private-name]
 from sonolus.backend.blocks import PlayBlock
 from sonolus.backend.interpret import Interpreter
 from sonolus.backend.ir import IRConst, IRGet, IRInstr, IRPureInstr, IRSet
@@ -283,6 +285,23 @@ CASE_BUILDERS = {
 }
 
 
+@pytest.mark.parametrize("build", CASE_BUILDERS.values(), ids=CASE_BUILDERS)
+def test_batch_matches_rebuilding_after_each_loop(build):
+    # Compare loops without pending constant index folds. Folding an index
+    # on the first rebuild can change which loads are safe to move.
+    func = ir.marshal_in(build(), Mode.PLAY)
+    for phase in SSA_LICM_PHASES[:-1]:
+        func = ir._PHASE_REGISTRY[phase](func)
+    count = [0]
+    batch = midend._licm_pass_once(func, batch_count=count)
+    assert count[0] > 1
+    batch.verify()
+    for _ in range(count[0]):
+        func = midend._licm_pass_once(func, max_plans=1)
+        func.verify()
+    assert cfg_to_text(ir.to_basic_blocks(batch)) == cfg_to_text(ir.to_basic_blocks(func))
+
+
 def test_two_independent_loops_hoist_both_products_without_crossing_headers():
     text = _licm_text(build_two_independent_loops)
     assert text.count(" * ") == 2
@@ -400,3 +419,98 @@ def test_mixed_new_and_reused_preheaders_preserve_dynamic_get_index():
         {RU.value: [2.0, 0.0, 7.0, 4.0], WBLOCK: first_b},
     )
     assert reference.log == [14.0, 284.0]
+
+
+@pytest.mark.parametrize("repeat_divide", [False, True])
+def test_escaping_divide_enables_inner_hoist_before_outer_loop_takes_product(repeat_divide):
+    # The divide dominates the middle loop's latch and exit, but can be
+    # skipped via inner -> split. Once the divide moves, the product can
+    # move out of inner. Its two entry edges need a phi in a new preheader
+    # even though the outermost loop will take both values in the end.
+    entry, outer, middle = BasicBlock(), BasicBlock(), BasicBlock()
+    split = BasicBlock(statements=[IRSet(_scalar("tag"), IRConst(2))], test=IRGet(BlockPlace(WBLOCK, 3)))
+    alternate = BasicBlock(statements=[IRSet(_scalar("tag"), IRConst(3))])
+    inner = BasicBlock(statements=[_log(_read("tag"))], test=IRGet(BlockPlace(WBLOCK, 5)))
+    divide = BasicBlock(
+        statements=[IRSet(_scalar("x"), IRPureInstr(Op.Divide, [IRConst(1), _runtime(0)]))],
+        test=IRGet(BlockPlace(WBLOCK, 6)),
+    )
+    product = BasicBlock(
+        statements=[_log(IRPureInstr(Op.Multiply, [_read("x"), IRConst(2)])), IRSet(_scalar("tag"), IRConst(4))],
+        test=IRGet(BlockPlace(WBLOCK, 7)),
+    )
+    latch = BasicBlock(test=IRGet(BlockPlace(WBLOCK, 8)))
+    entry.connect_to(outer, None)
+    outer.connect_to(middle, None)
+    middle.connect_to(split, None)
+    split.connect_to(inner, None)
+    split.connect_to(alternate, 0)
+    alternate.connect_to(inner, None)
+    inner.connect_to(split, None)
+    inner.connect_to(divide, 0)
+    if repeat_divide:
+        # Moving the divide out of its own loop still leaves it inside
+        # the inner loop. Moving it again must make us reconsider the product.
+        branch = BasicBlock(test=divide.test)
+        divide.test = IRGet(BlockPlace(WBLOCK, 9))
+        divide.connect_to(divide, None)
+        divide.connect_to(branch, 0)
+    else:
+        branch = divide
+    branch.connect_to(middle, None)
+    branch.connect_to(product, 0)
+    product.connect_to(inner, None)
+    product.connect_to(latch, 0)
+    latch.connect_to(outer, None)
+    latch.connect_to(BasicBlock(), 0)
+
+    # Preserve the empty blocks that define the nested loop topology.
+    cfg = ir.debug_run(entry, Mode.PLAY, None, phases=["ssa", "licm"])
+    sections = _sections(cfg_to_text(cfg))
+    assert " / " in sections[0]
+    assert " * " in sections[0]
+    preheader, header = [section for section in sections if "phi(" in section]
+    assert ": 2" in preheader
+    assert ": 3" in preheader
+    assert ": 4" in header
+    assert "DebugLog" in header
+
+
+@pytest.mark.parametrize(("index", "hoisted"), [(3, True), (65536, False)])
+def test_licm_rechecks_indexed_reads_after_folding_the_address(index, hoisted):
+    # Rebuilding after the second product moves makes the first address
+    # constant. A skipped loop must still guard an out-of-range read.
+    entry = BasicBlock(statements=[IRSet(_scalar("index"), IRConst(index))])
+    header = BasicBlock(test=IRGet(BlockPlace(WBLOCK, 1)))
+    indexed = IRGet(BlockPlace(RU, _read("index")))
+    body = BasicBlock(statements=[_log(IRPureInstr(Op.Multiply, [indexed, _runtime(1)])), _log(_product(2, 4))])
+    entry.connect_to(header)
+    header.connect_to(body)
+    header.connect_to(BasicBlock(), 0)
+    body.connect_to(header)
+
+    cfg = ir.debug_run(entry, Mode.PLAY, None, phases=["ssa", "licm"])
+    preheader = _sections(cfg_to_text(cfg))[0]
+    assert "RuntimeUpdate[2]" in preheader
+    assert (f"RuntimeUpdate[{index}]" in preheader) is hoisted
+
+
+def test_outer_hoist_preserves_order_after_inner_motion():
+    # The inner loop moves the product ahead of x, a cheap standalone
+    # read. The outer loop also takes x as an operand of the sum.
+    entry, outer = BasicBlock(), BasicBlock()
+    inner = BasicBlock(
+        statements=[IRSet(_scalar("x"), _runtime(0)), _log(_product(1, 2))],
+        test=IRGet(BlockPlace(WBLOCK, 0)),
+    )
+    latch = BasicBlock(statements=[_log(_add(_read("x"), _runtime(3)))], test=IRGet(BlockPlace(WBLOCK, 1)))
+    entry.connect_to(outer, None)
+    outer.connect_to(inner, None)
+    inner.connect_to(inner, None)
+    inner.connect_to(latch, 0)
+    latch.connect_to(outer, None)
+    latch.connect_to(BasicBlock(), 0)
+
+    cfg = ir.debug_run(entry, Mode.PLAY, None, phases=["ssa", "licm"])
+    preheader = _sections(cfg_to_text(cfg))[0]
+    assert preheader.index(" * ") < preheader.index("RuntimeUpdate[0]") < preheader.index(" + ")
