@@ -58,6 +58,7 @@ from libc.string cimport memcpy
 from libc.math cimport floor, isfinite, isnan, signbit
 from libcpp.algorithm cimport lower_bound
 from libcpp.unordered_set cimport unordered_set
+from libcpp.utility cimport pair
 from libcpp.vector cimport vector
 
 from sonolus.backend._opt.ir cimport (
@@ -1935,48 +1936,55 @@ cdef enum:
 
 
 # --------------------------------------------------------------------------
-# Structural boolean-ness (value is provably 0/1) -- shared by the SCCP And/Or
-# short-circuit exception and the GVN Not(Not(b)) identity. Fixpoint over:
-# const +0/1, comparisons, Not, If with boolean arms, And/Or/phi of boolean values.
+# SCCP short-circuit folding and GVN double negation both need a proof
+# that a value is +0 or 1. Start with constants, comparisons and Not,
+# then follow the result operands of If, And, Or and phi.
 # --------------------------------------------------------------------------
 
-cdef list _compute_bool(Func f):
-    cdef int32_t n = f.n_instrs
-    cdef list isb = [False] * n
-    cdef int32_t i, op, a, k, astart, nargs
-    cdef bint changed = True
-    cdef bint bval
+cdef enum:
+    _BOOL_PENDING = 2
+
+
+cdef vector[uint8_t] _compute_bool(Func f):
+    cdef vector[uint8_t] is_bool = vector[uint8_t](f.n_instrs)
+    cdef int32_t i, op, v, k, first, child
     cdef double cv
-    while changed:
-        changed = False
-        for i in range(n):
-            if <bint>isb[i]:
-                continue
-            op = f.instrs[i].op
-            bval = False
-            if op == OPX_CONST:
-                cv = f.consts[f.instrs[i].aux]
-                if (cv == 0.0 and not signbit(cv)) or cv == 1.0:
-                    bval = True
-            elif (op == OP_Equal or op == OP_NotEqual or op == OP_Greater
-                  or op == OP_GreaterOr or op == OP_Less or op == OP_LessOr or op == OP_Not):
-                bval = True
-            elif op == OP_If and f.instrs[i].nargs == 3:
-                astart = f.instrs[i].arg_start
-                bval = <bint>isb[<int32_t>f.args[astart + 1]] and <bint>isb[<int32_t>f.args[astart + 2]]
-            elif op == OP_And or op == OP_Or or op == OPX_PHI:
-                bval = True
-                astart = f.instrs[i].arg_start
-                nargs = f.instrs[i].nargs
-                for k in range(nargs):
-                    a = <int32_t>f.args[astart + k]
-                    if not <bint>isb[a]:
-                        bval = False
-                        break
-            if bval:
-                isb[i] = True
-                changed = True
-    return isb
+    for i in range(f.n_instrs):
+        op = f.instrs[i].op
+        if op == OPX_CONST:
+            cv = f.consts[f.instrs[i].aux]
+            is_bool[i] = (cv == 0.0 and not signbit(cv)) or cv == 1.0
+        elif (op == OP_Equal or op == OP_NotEqual or op == OP_Greater
+              or op == OP_GreaterOr or op == OP_Less or op == OP_LessOr or op == OP_Not):
+            is_bool[i] = 1
+        elif op == OP_And or op == OP_Or or op == OPX_PHI or (op == OP_If and f.instrs[i].nargs == 3):
+            is_bool[i] = _BOOL_PENDING
+
+    # Every result operand must be boolean. Treat an active value as
+    # unproven. A cycle alone cannot prove any of its members boolean.
+    cdef vector[pair[int32_t, int32_t]] stack
+    for i in range(f.n_instrs):
+        if is_bool[i] != _BOOL_PENDING:
+            continue
+        stack.push_back(pair[int32_t, int32_t](i, 0))
+        while not stack.empty():
+            v = stack.back().first
+            first = stack.back().second
+            stack.pop_back()
+            is_bool[v] = 0
+            if first == 0 and f.instrs[v].op == OP_If:
+                first = 1  # only the result arms matter
+            for k in range(first, f.instrs[v].nargs):
+                child = <int32_t>f.args[f.instrs[v].arg_start + k]
+                if is_bool[child] == _BOOL_PENDING:
+                    stack.push_back(pair[int32_t, int32_t](v, k))
+                    stack.push_back(pair[int32_t, int32_t](child, 0))
+                    break
+                if not is_bool[child]:
+                    break
+            else:
+                is_bool[v] = 1
+    return is_bool
 
 
 # --------------------------------------------------------------------------
@@ -1996,7 +2004,7 @@ cdef class _SCCP:
     cdef vector[uint8_t] kinds
     cdef vector[double] constants  # _LAT_CONST
     cdef list sets  # frozensets of bit patterns for _LAT_SET
-    cdef list is_bool
+    cdef vector[uint8_t] is_bool
     cdef vector[uint8_t] executable
     cdef vector[uint8_t] reached
     cdef vector[uint8_t] ambiguous_test
@@ -2115,7 +2123,7 @@ cdef class _SCCP:
             self._schedule(x)
 
     cdef bint _bool_arg(self, int32_t v):
-        if <bint>self.is_bool[v]:
+        if self.is_bool[v]:
             return True
         if self.kinds[v] == _LAT_CONST:
             if self.constants[v] == 0.0 or self.constants[v] == 1.0:
@@ -2724,7 +2732,7 @@ cdef bint _is_positive_zero(Func f, int32_t v):
 
 
 cdef bint _gvn_instr(
-    Func f, int32_t i, dict avail, list undo, vector[int32_t]& subst, list is_bool,
+    Func f, int32_t i, dict avail, list undo, vector[int32_t]& subst, const vector[uint8_t]& is_bool,
 ) except -1:
     cdef bint changed = False
     cdef int32_t op = f.instrs[i].op
@@ -2767,7 +2775,7 @@ cdef bint _gvn_instr(
             n = 1
             a = [a[0]]
         elif _is_c(f, <int32_t>a[1], 1.0) and _is_positive_zero(f, <int32_t>a[2]):
-            if <bint>is_bool[<int32_t>a[0]]:
+            if is_bool[<int32_t>a[0]]:
                 subst[i] = <int32_t>a[0]
                 return True
             op = OP_NotEqual
@@ -2836,7 +2844,7 @@ cdef bint _gvn_instr(
         inner = <int32_t>a[0]
         if f.instrs[inner].op == OP_Not:
             innerarg = _resolve(subst, <int32_t>f.args[f.instrs[inner].arg_start])
-            if <bint>is_bool[innerarg]:
+            if is_bool[innerarg]:
                 subst[i] = innerarg
                 return True
     if (op == OP_Min or op == OP_Max) and n == 2 and a[0] == a[1]:
@@ -2942,7 +2950,7 @@ cdef bint _complement_comparisons(Func f):
 
 def _run_gvn_inplace(Func f):
     cdef Dominators D = compute_dominators(f)
-    is_bool = _compute_bool(f)
+    cdef vector[uint8_t] is_bool = _compute_bool(f)
     cdef vector[int32_t] subst = vector[int32_t](f.n_instrs, -1)
     avail = {}
     cdef bint changed = False
