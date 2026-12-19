@@ -258,6 +258,47 @@ def test_dynamic_array_index_reads_index_temp():
     assert "g" not in d["live_in"][0]
 
 
+def test_sparse_array_writes_keep_their_temp_ids_across_words():
+    first = TempBlock("first", 2)
+    never = TempBlock("never", 2)
+    last = TempBlock("last", 2)
+    entry = BasicBlock()
+    end = BasicBlock()
+    entry.statements = [IRSet(_elem(first, 0), IRConst(1))]
+    # Leave a full word of scalars between the two written arrays.
+    entry.statements.extend(IRSet(_scalar(f"s{i}"), IRConst(i)) for i in range(128))
+    entry.connect_to(end, None)
+    end.statements = [
+        IRSet(_elem(last, 0), IRGet(_scalar("s127"))),
+        *(IRInstr(Op.DebugLog, [IRGet(_elem(arr, 1))]) for arr in (first, never, last)),
+    ]
+
+    d = analysis.liveness_debug(entry)
+    assert d["array_defs_out"] == {0: {"first"}, 1: {"first", "last"}}
+    assert d["live_in"] == {0: {"never"}, 1: {"first", "never", "s127"}}
+    assert list(d["stmt_live"].values())[-4:] == [
+        {"first", "never", "last"},
+        {"never", "last"},
+        {"last"},
+        set(),
+    ]
+
+
+def test_back_edge_changes_first_write_even_when_block_output_is_unchanged():
+    arr = TempBlock("a", 2)
+    entry, loop, end = BasicBlock(), BasicBlock(), BasicBlock()
+    entry.connect_to(loop, None)
+    loop.statements = [IRSet(_elem(arr, 0), IRConst(1))]
+    loop.test = IRGet(_elem(arr, 1))
+    loop.connect_to(loop, None)
+    loop.connect_to(end, 0)
+
+    d = analysis.liveness_debug(entry)
+    assert list(d["is_array_init"].values()) == [False]
+    assert d["live_in"] == {0: set(), 1: {"a"}, 2: set()}
+    assert list(d["stmt_live"].values()) == [{"a"}]
+
+
 # --------------------------------------------------------------------------
 # Block-test uses.
 # --------------------------------------------------------------------------
