@@ -771,7 +771,8 @@ class Visitor(ast.NodeVisitor):
             set_ctx(failed_ctx)
             raise
         finally:
-            assert _ACTIVE_VISITORS.pop() is self
+            visitor = _ACTIVE_VISITORS.pop()
+            assert visitor is self
             self.is_running = False
 
     def _run(self, node, initial_iterator: Value | None = None):

@@ -20,6 +20,7 @@ from sonolus.script.internal.context import (
 )
 from sonolus.script.internal.context import ctx as imported_ctx
 from sonolus.script.internal.error import CompilationError
+from sonolus.script.internal.visitor import _ACTIVE_VISITORS
 from tests.script.conftest import compile_fn, run_and_validate
 
 
@@ -123,6 +124,7 @@ def test_compiled_context_access_is_rejected_without_leaking_state(fn, message, 
     with pytest.raises(CompilationError, match=message) as caught:
         compile_fn(fn)
     assert ctx() is original
+    assert not _ACTIVE_VISITORS
     assert isinstance(caught.value.__cause__, cause_type)
     frames = traceback.extract_tb(caught.value.__traceback__)
     assert any(frame.filename == fn.__code__.co_filename and frame.name == fn.__name__ for frame in frames)
@@ -132,3 +134,4 @@ def test_compiled_context_access_is_rejected_without_leaking_state(fn, message, 
 
     assert run_and_validate(valid_callback) == 23
     assert ctx() is original
+    assert not _ACTIVE_VISITORS
