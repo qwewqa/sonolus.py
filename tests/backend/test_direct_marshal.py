@@ -17,6 +17,7 @@ from sonolus.backend.optimize import (
     MINIMAL_PASSES,
     OptimizerConfig,
     optimize_and_finalize,
+    profiling,
 )
 from sonolus.backend.optimize.flow import cfg_to_text, traverse_cfg_preorder
 from sonolus.backend.place import BlockPlace, TempBlock
@@ -373,6 +374,33 @@ def test_public_compile_mode_uses_direct_context_finalizer(monkeypatch):
     assert calls == [("minimal", Mode.TUTORIAL, "update")]
     assert isinstance(result["update"], int)
     assert result["nodes"]
+
+
+def test_callback_profile_counts_a_shared_cycle_once_and_releases_the_mode():
+    def factory(*_args):
+        return build_shared_cycle()[0]
+
+    ref = weakref.ref(factory)
+    with profiling.collect(callbacks=True):
+        _compile_direct_context(factory, validate_only=True)
+        # The CLI disables cyclic GC. A closure cycle here would keep the mode's node table alive too.
+        del factory
+        assert ref() is None
+        (row,) = profiling.summary()["callbacks"]
+    assert (row["mode"], row["archetype"], row["callback"]) == ("TUTORIAL", None, "update")
+    assert row["trace"] == {"blocks": 6, "edges": 9, "statements": 6}
+    assert row["ir"] == {}
+
+
+def test_profile_scope_recovers_from_failed_compilation():
+    def fail(*_args):
+        raise CompilationError("failed to trace")
+
+    with profiling.collect():
+        profiling.record("before", 10)
+        with pytest.raises(CompilationError, match="failed to trace"), profiling.collect(callbacks=True):
+            _compile_direct_context(fail, validate_only=False)
+        assert profiling.summary() == {"stages": {"before": {"total_ns": 10, "count": 1}}, "total_ns": 10}
 
 
 def test_direct_driver_failure_keeps_topology_and_cause_then_allows_retry(monkeypatch):

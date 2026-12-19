@@ -1,6 +1,6 @@
 """Tests for the diagnostic the compile driver wraps an optimizer or emit failure in.
 
-`compile_mode.optimize_cfg` in `sonolus/backend/_opt/driver.pyx` builds it. Nothing on the optimizer path
+`_optimize_traced` in `sonolus/backend/_opt/driver.pyx` builds it. Nothing on the optimizer path
 carries a source location, and `print_simple_traceback` finds no user frame to filter the traceback down to,
 so this string is the only thing telling an engine author which callback of which archetype the build gave up
 on.

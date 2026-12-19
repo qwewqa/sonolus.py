@@ -4,6 +4,7 @@ import importlib
 import json
 import shutil
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from time import perf_counter
 from types import ModuleType
@@ -177,6 +178,24 @@ def emit_profile(args: argparse.Namespace) -> None:
         print(f"Wrote compile profile to {json_path}", file=sys.stderr)
 
 
+def _build_or_check(project: Project, args: argparse.Namespace) -> None:
+    # Scope collection to this command so later builds cannot retain callback details.
+    requested = args.profile or args.profile_json or profiling.enabled
+    with profiling.collect(callbacks=bool(args.profile_json)) if requested else nullcontext():
+        start_time = perf_counter()
+        config = get_config(args)
+        if args.command == "build":
+            build_dir = Path(args.build_dir)
+            build_project(project, build_dir, config)
+            elapsed = perf_counter() - start_time
+            print(f"Project built successfully to '{build_dir.resolve()}' in {elapsed:.2f}s")
+        else:
+            validate_project(project, config)
+            elapsed = perf_counter() - start_time
+            print(f"Project validation completed successfully in {elapsed:.2f}s")
+        emit_profile(args)
+
+
 def main():
     sys.setrecursionlimit(10_000)
 
@@ -230,7 +249,7 @@ def main():
             "--profile", action="store_true", help="Print a per-stage compile timing summary to stderr"
         )
         profile_group.add_argument(
-            "--profile-json", metavar="PATH", help="Write per-stage compile timings as JSON to PATH"
+            "--profile-json", metavar="PATH", help="Write stage timings and per-callback graph sizes as JSON to PATH"
         )
 
     build_parser = subparsers.add_parser("build")
@@ -311,21 +330,9 @@ def main():
         sys.exit(1)
     print(f"Project imported in {end_time - start_time:.2f}s", file=sys.stderr)
 
-    # Enable profiling (if requested) after the import so only the build is timed.
-    if getattr(args, "profile", False) or getattr(args, "profile_json", None):
-        profiling.enable()
-    if profiling.enabled:
-        profiling.reset()
-
     try:
-        if args.command == "build":
-            build_dir = Path(args.build_dir)
-            start_time = perf_counter()
-            config = get_config(args)
-            build_project(project, build_dir, config)
-            end_time = perf_counter()
-            print(f"Project built successfully to '{build_dir.resolve()}' in {end_time - start_time:.2f}s")
-            emit_profile(args)
+        if args.command in {"build", "check"}:
+            _build_or_check(project, args)
         elif args.command == "dev":
             build_dir = Path(args.build_dir)
             config = get_config(args)
@@ -334,13 +341,6 @@ def main():
             )
         elif args.command == "schema":
             print(json.dumps(get_project_schema(project), indent=2))
-        elif args.command == "check":
-            start_time = perf_counter()
-            config = get_config(args)
-            validate_project(project, config)
-            end_time = perf_counter()
-            print(f"Project validation completed successfully in {end_time - start_time:.2f}s")
-            emit_profile(args)
     except CompilationError:
         if args.verbose:
             raise

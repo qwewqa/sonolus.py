@@ -100,8 +100,8 @@ the arena surfaces as a wrong engine rather than as a failed assert.
 ## Watching a pass run
 
 - `SONOLUS_OPT_TRACE=1` exports and prints the CFG after each pipeline stage, so you can watch the IR evolve.
-- `SONOLUS_OPT_PROFILE=1` (or the CLI `--profile` flag) accumulates wall time per named stage: frontend tracing,
-  marshal-in, each pass, emit. Call `profiling.reset()` before a build to measure just that build.
+- `SONOLUS_OPT_PROFILE=1` or `--profile` accumulates wall time per compilation stage. For per-callback timings
+  and IR counts, use `--profile-json PATH` or read `profiling.summary()` inside `with profiling.collect(callbacks=True):`.
 - `SONOLUS_VISIT_STATS=1` enables the frontend's per-function visit statistics.
 - `ir.debug_run(cfg, phases=[...])` marshals in, runs the named phases in order with a `verify()` between each,
   and exports back. `driver.pyx` registers `copy`, `cfg_cleanup`, `ssa`, `unssa`, `ifconv`, `lower`, `dominators`,

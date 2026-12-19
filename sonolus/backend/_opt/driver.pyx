@@ -36,6 +36,7 @@ from sonolus.backend._opt.lower cimport (
 from sonolus.backend._opt.emit cimport emit_func
 
 import os
+from contextlib import nullcontext
 
 from sonolus.backend._opt.ir import marshal_context, marshal_in, register_phase, release_context, to_basic_blocks
 from sonolus.backend.optimize.flow import cfg_to_text
@@ -146,11 +147,11 @@ cdef Func _pipeline(object entry, int level, object mode, object callback, bint 
         func = <Func>marshal_context(entry, mode, callback)
     else:
         func = <Func>marshal_in(entry, mode, callback)
-    if prof: _prof.record("marshal_in", _prof.now_ns() - t0)
+    if prof: _prof.record("marshal_in", _prof.now_ns() - t0, func)
 
     if prof: t0 = _prof.now_ns()
     func = cfg_cleanup(func, False)
-    if prof: _prof.record("cfg_cleanup", _prof.now_ns() - t0)
+    if prof: _prof.record("cfg_cleanup", _prof.now_ns() - t0, func)
     if _TRACE:
         _trace_dump(func, "cfg_cleanup")
     if level == LEVEL_MINIMAL:
@@ -164,7 +165,7 @@ cdef Func _pipeline(object entry, int level, object mode, object callback, bint 
 
     if prof: t0 = _prof.now_ns()
     func = build_ssa(func)
-    if prof: _prof.record("build_ssa", _prof.now_ns() - t0)
+    if prof: _prof.record("build_ssa", _prof.now_ns() - t0, func)
     if _TRACE:
         _trace_dump(func, "build_ssa")
 
@@ -173,20 +174,20 @@ cdef Func _pipeline(object entry, int level, object mode, object callback, bint 
         func = midend_round(func, False)
     else:
         func = midend_standard(func)
-    if prof: _prof.record("midend", _prof.now_ns() - t0)
+    if prof: _prof.record("midend", _prof.now_ns() - t0, func)
     if _TRACE:
         _trace_dump(func, "midend_round" if level == LEVEL_FAST else "midend_standard")
 
     if level == LEVEL_STANDARD:
         if prof: t0 = _prof.now_ns()
         func = if_convert(func)
-        if prof: _prof.record("if_convert", _prof.now_ns() - t0)
+        if prof: _prof.record("if_convert", _prof.now_ns() - t0, func)
         if _TRACE:
             _trace_dump(func, "if_convert")
 
     if prof: t0 = _prof.now_ns()
     func = lower_from_ssa(func)
-    if prof: _prof.record("lower", _prof.now_ns() - t0)
+    if prof: _prof.record("lower", _prof.now_ns() - t0, func)
     if _TRACE:
         _trace_dump(func, "lower_from_ssa")
     if allocate:
@@ -283,6 +284,22 @@ cdef _ensure_compile_deps():
         _COMPILATION_ERROR = _ce
 
 
+cdef object _optimize_traced(traced, level, mode, cb_name, arch_name):
+    # Optimizer failures lack source locations. Identify the affected callback
+    # without changing the diagnostic for errors raised while tracing it.
+    try:
+        return optimize_and_finalize_context(traced, _LEVEL_NAME(level), mode, cb_name)
+    except _COMPILATION_ERROR:
+        raise
+    except Exception as e:
+        location = f"callback {cb_name!r}"
+        if arch_name is not None:
+            location = f"{location} of archetype {arch_name!r}"
+        raise _COMPILATION_ERROR(
+            f"Optimization failed for {location} in {getattr(mode, 'name', mode)} mode: {e}"
+        ) from e
+
+
 def compile_mode(
     mode,
     project_state,
@@ -305,27 +322,15 @@ def compile_mode(
     nodes = _OUTPUT_GEN()
     results = {}
 
-    def optimize_traced(traced, cb_name, arch_name=None):
-        """Optimize and emit one traced callback.
-
-        Wrap optimizer failures in CompilationError for CLI and dev-server diagnostics.
-        Optimizer errors have no source location, so include the callback and archetype
-        names in the message. Global callbacks have no archetype name.
-        """
-        try:
-            node = optimize_and_finalize_context(traced, _LEVEL_NAME(level), mode, cb_name)
-        except _COMPILATION_ERROR:
-            raise
-        except Exception as e:
-            location = f"callback {cb_name!r}"
-            if arch_name is not None:
-                location = f"{location} of archetype {arch_name!r}"
-            raise _COMPILATION_ERROR(
-                f"Optimization failed for {location} in {getattr(mode, 'name', mode)} mode: {e}"
-            ) from e
-        # Keep the traced graph intact on failure for exception tracebacks and debugging.
-        release_context(traced)
-        return node
+    def compile_callback(cb, cb_name, archetype=None):
+        arch_name = archetype.name if archetype is not None else None
+        with (_prof.callback(mode.name, arch_name, cb_name) if _prof.enabled else nullcontext()) as trace:
+            traced = callback_to_context(project_state, mode_state, cb, cb_name, archetype)
+            if not validate_only:
+                node = _optimize_traced(traced, level, mode, cb_name, arch_name)
+            # Keep the graph intact on failure for exception tracebacks and debugging.
+            release_context(traced, trace)
+            return 0 if validate_only else nodes.add(node)
 
     # Tracing order determines project_state ROM, constant and debug-string indices
     # and mode_state global-memory offsets. Node registration order determines output
@@ -370,11 +375,8 @@ def compile_mode(
                 cb_order = getattr(cb, "_callback_order_", 0)
                 if not cb_info.supports_order and cb_order != 0:
                     raise ValueError(f"Callback '{cb_name}' does not support a non-zero order")
-                traced = callback_to_context(project_state, mode_state, cb, cb_info.name, archetype)
-                if validate_only:
-                    release_context(traced)
                 archetype_data[cb_info.name] = {
-                    "index": 0 if validate_only else nodes.add(optimize_traced(traced, cb_info.name, archetype.name)),
+                    "index": compile_callback(cb, cb_info.name, archetype),
                     "order": cb_order,
                 }
 
@@ -382,10 +384,7 @@ def compile_mode(
 
     if global_callbacks is not None:
         for cb_info, cb in global_callbacks:
-            traced = callback_to_context(project_state, mode_state, cb, cb_info.name, None)
-            if validate_only:
-                release_context(traced)
-            results[cb_info.name] = 0 if validate_only else nodes.add(optimize_traced(traced, cb_info.name))
+            results[cb_info.name] = compile_callback(cb, cb_info.name)
 
     if archetypes is not None:
         results["archetypes"] = [
