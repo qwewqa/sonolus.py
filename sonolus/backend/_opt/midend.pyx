@@ -1497,10 +1497,9 @@ def _seq_parallel_copies(list copies, make_fresh):
     tuples (const/undef leaves that are never dsts).
     """
     cdef list pcopy = [(d, s) for (d, s) in copies if d != s]
+    if len(pcopy) <= 1:
+        return pcopy
     cdef list result = []
-    if not pcopy:
-        return result
-    src_set = set(s for (_d, s) in pcopy)
     loc = {}
     pred = {}
     to_do = []
@@ -1508,7 +1507,7 @@ def _seq_parallel_copies(list copies, make_fresh):
         loc[s] = s
         pred[d] = s
         to_do.append(d)
-    ready = [d for (d, s) in pcopy if d not in src_set]
+    ready = [d for d in to_do if d not in loc]
     while to_do:
         while ready:
             d = ready.pop()
@@ -1521,8 +1520,6 @@ def _seq_parallel_copies(list copies, make_fresh):
             del pred[d]
             if s == c and s in pred:
                 ready.append(s)
-        if not to_do:
-            break
         d = to_do.pop()
         if d not in pred:
             continue
@@ -1574,9 +1571,12 @@ cdef void _plan_phi_copies(
     # output block b. A block without a test can take the copies at its
     # end if all edges lead to the same other block. Parallel edges from
     # one predecessor always carry the same phi operands.
-    cdef int32_t b, d, start, stop, e
+    cdef int32_t b, d, start, stop, e, previous
+    cdef object key
     cdef vector[int32_t] counts
     index_incoming_edges(src, counts, edge_pos)
+    cdef dict splits = {}
+    cdef list duplicates = []
     copy_edge.resize(src.n_blocks, -1)
     for b in range(src.n_blocks):
         if src.blocks[b].edge_count == 0:
@@ -1594,9 +1594,22 @@ cdef void _plan_phi_copies(
                 continue
         # Copies must run after the test, even with just one successor.
         # A loop test can read a phi that the back edge is about to update.
+        splits.clear()
         for e in range(start, stop):
-            if src.blocks[src.edges[e].dst].phi_count:
+            d = src.edges[e].dst
+            if not src.blocks[d].phi_count:
+                continue
+            # Repeated labels must still agree on a target after splitting.
+            # Keep distinct cases separate. Their copies count independently
+            # when the allocator chooses consecutive temporary slots.
+            key = None if src.edges[e].cond_kind == EDGE_COND_NONE else src.edges[e].cond
+            previous = splits.setdefault(key, e)
+            if previous == e:
                 copy_edge.push_back(e)
+            elif src.edges[previous].dst == d:
+                duplicates.append((e, previous))
+            else:
+                raise ValueError("Parallel edges with the same label must have the same target")
 
     cdef int64_t n = <int64_t>copy_edge.size()
     dst._allocate_graph(n, src.n_edges + (n - src.n_blocks))
@@ -1613,6 +1626,8 @@ cdef void _plan_phi_copies(
         dst.blocks[b].edge_start = dst.n_edges
         dst.blocks[b].edge_count = 1
         dst._push_edge(b, src.edges[e].dst, None)
+    for e, previous in duplicates:
+        dst.edges[e].dst = dst.edges[previous].dst
 
 
 cdef class _UnSSA:
