@@ -27,6 +27,8 @@ from __future__ import annotations
 import math
 import re
 
+import pytest
+
 from sonolus.backend._opt import ir  # ruff: ignore[import-private-name]
 from sonolus.backend.blocks import PlayBlock
 from sonolus.backend.interpret import Interpreter
@@ -187,6 +189,26 @@ def test_cheap_expr_not_hoisted():
     phi_secs = _phi_sections(after)
     assert any("RuntimeUpdate[0]" in s for s in phi_secs), "cheap read must stay in the loop"
     _assert_semantics(build, seed={RU.value: [4.0]})
+
+
+def test_shared_invariant_chain_does_not_overflow_the_hoisting_cost():
+    def build():
+        entry = _self_loop(_rd("square"))
+        (edge,) = entry.outgoing
+        # In SSA the tree cost doubles at each multiply, reaching 2**32 - 1
+        # with only 30 instructions after the read.
+        squares = [IRSet(_sc("square"), _ru(0))]
+        squares.extend(
+            IRSet(_sc("square"), IRPureInstr(Op.Multiply, [_rd("square"), _rd("square")])) for _ in range(30)
+        )
+        edge.dst.statements[:0] = squares
+        return entry
+
+    after = _text(build, _SSA_LICM)
+    assert after.count(" * ") == 30
+    assert all(" * " not in section for section in _phi_sections(after))
+    _, std = _assert_semantics(build, seed={RU.value: [1.0]})
+    assert std.log == [10.0]
 
 
 def test_runtime_constant_tree_not_hoisted():
@@ -356,6 +378,38 @@ def test_zero_trip_loop_does_not_speculate_faulting_operand():
     build = lambda: _top_tested_loop(expr)  # ruff: ignore[lambda-assignment]
     assert _text(build, _SSA_PRE) == _text(build, _SSA_LICM)
     _assert_semantics(build, seed={RU.value: [3.0, 0.0, 0.0, 5.0]})
+
+
+def test_cheap_runtime_constant_operand_can_still_fault():
+    # The divide costs 1 and would move only as an operand of the product.
+    divide = IRPureInstr(Op.Divide, [_rc(0), _rc(1)])
+
+    def build():
+        return _top_tested_loop(IRPureInstr(Op.Multiply, [divide, _ru(3)]))
+
+    assert _text(build, _SSA_PRE) == _text(build, _SSA_LICM)
+    _assert_semantics(build, seed={ROM_CONST.value: [3.0, 0.0], RU.value: [0.0, 0.0, 0.0, 5.0]})
+
+
+@pytest.mark.parametrize("guard_inside", [False, True], ids=["predecessor", "header"])
+def test_missing_switch_case_skips_the_loop_body(guard_inside):
+    def build():
+        # Keep the entry and guard through cleanup. A miss leaves the callback,
+        # whether the guard precedes the loop or is itself an exiting block.
+        entry = BasicBlock(statements=[_log(IRConst(-1)), _log(IRConst(-2))])
+        guard = BasicBlock(statements=[_log(IRConst(-3)), _log(IRConst(-4))], test=_ru(0))
+        divide = IRPureInstr(Op.Divide, [_ru(1), _ru(2)])
+        body = BasicBlock(statements=[_log(divide)], test=_ru(3))
+        entry.connect_to(guard, None)
+        guard.connect_to(body, 0)
+        body.connect_to(BasicBlock(statements=[_log(IRConst(4))]), 0)
+        body.connect_to(guard if guard_inside else body, None)
+        return entry
+
+    _, miss = _assert_semantics(build, seed={RU.value: [1.0, 3.0, 0.0, 0.0]})
+    assert miss.log == [-1.0, -2.0, -3.0, -4.0]
+    _, hit = _assert_semantics(build, seed={RU.value: [0.0, 6.0, 2.0, 0.0]})
+    assert hit.log == [-1.0, -2.0, -3.0, -4.0, 3.0, 4.0]
 
 
 def test_zero_trip_loop_still_hoists_non_faulting_op():
