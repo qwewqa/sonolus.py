@@ -87,6 +87,24 @@ def test_copy_order_ignores_dead_stores_and_keeps_their_side_effects():
     assert result.blocks[B] == [11, 22, 33, 44]
 
 
+def test_source_without_interference_still_takes_a_slot_in_a_copy():
+    # Only b and the array are live after the first store. With the array
+    # occupying slots 0 through 4094, b must be in slot 4095 for the copy.
+    a, b, *_ = _scalars()
+    array = TempBlock("array", 4095)
+    cfg = _opt(
+        BasicBlock(
+            statements=[
+                IRSet(BlockPlace(B, 0), IRGet(a)),
+                IRSet(BlockPlace(B, 1), IRGet(b)),
+                IRInstr(Op.DebugLog, [IRGet(array[0])]),
+            ]
+        )
+    )
+    assert _copy_lengths(cfg) == [2]
+    assert _copies(cfg)[0].args[1].value == 4094
+
+
 @pytest.mark.parametrize("count", [65, 129])
 def test_grouped_interference_crosses_bitset_word_boundaries(count):
     places = [TempBlock(f"t{i}")[0] for i in range(count)]

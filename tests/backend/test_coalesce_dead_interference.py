@@ -160,7 +160,8 @@ def test_copy_cycles_keep_simultaneously_live_values_distinct(rotations):
 
 def test_conflict_between_non_root_members_prevents_merging_copy_webs():
     a, b, c, d, e, f = [TempBlock(name)[0] for name in "abcdef"]
-    statements = []
+    # Put the copy endpoints in a different word from their compact row numbers.
+    statements = [IRSet(TempBlock(f"unused{i}")[0], IRConst(i)) for i in range(64)]
     for place in (a, b, c, d, e, f):
         statements.extend([IRSet(place, IRConst(0)), IRInstr(Op.DebugLog, [IRGet(place)])])
     statements.extend(

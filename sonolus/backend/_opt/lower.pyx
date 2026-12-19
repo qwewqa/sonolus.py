@@ -224,8 +224,26 @@ cdef bint _bump_fits(Func func):
 # Interference and first-fit packing.
 # --------------------------------------------------------------------------
 
-cdef bint _add_clique(BitRows adj, LiveSet current, LiveSet previous, vector[int32_t]& changed) except -1:
-    cdef int32_t t, w, j, k, q
+cdef class _Interference(BitRows):
+    # Keep columns in temp order so we can add whole words from the
+    # live set. Assign rows on first use so gaps between live temp ids
+    # do not waste most of each tile.
+    cdef vector[int32_t] positions
+    cdef int32_t count
+
+    def __cinit__(self, int32_t height, int32_t n_words):
+        self.count = 0
+        self.positions.resize(height, -1)
+
+    cdef inline int32_t ensure_row(self, int32_t t) noexcept:
+        if self.positions[t] < 0:
+            self.positions[t] = self.count
+            self.count += 1
+        return self.positions[t]
+
+
+cdef bint _add_clique(_Interference adj, LiveSet current, LiveSet previous, vector[int32_t]& changed) except -1:
+    cdef int32_t t, w, j, k, q, row
     cdef uint64_t word
     # Every pair in the previous clique already interferes, even
     # across a block boundary. Only edges incident to a new member
@@ -243,14 +261,15 @@ cdef bint _add_clique(BitRows adj, LiveSet current, LiveSet previous, vector[int
         while word:
             t = first_set_bit(w, word)
             word &= word - 1
+            row = adj.ensure_row(t)
             if bs_get(previous.bits.data(), t):
                 for k in range(<int32_t>changed.size()):
                     q = changed[k]
-                    add_word(adj, t, q, current.bits[q])
+                    add_word(adj, row, q, current.bits[q])
             else:
                 for k in range(current.count):
                     q = current.active[k]
-                    add_word(adj, t, q, current.bits[q])
+                    add_word(adj, row, q, current.bits[q])
     return True
 
 
@@ -269,7 +288,7 @@ cdef void _check_clique_size(Func func, LiveSet current) except *:
             word &= word - 1
 
 
-cdef void _build_interference(Func func, Liveness L, uint64_t* mask, BitRows adj, bint coalesce) except *:
+cdef void _build_interference(Func func, Liveness L, uint64_t* mask, _Interference adj, bint coalesce) except *:
     """Add a clique for each store's live-out set, restricted to the temps in mask."""
     cdef int32_t nw = L.n_words
     cdef LiveSet current = LiveSet(nw)
@@ -309,11 +328,11 @@ cdef void _build_interference(Func func, Liveness L, uint64_t* mask, BitRows adj
                     for j in range(L.live_out.active[b >> 6].size()):
                         w = L.live_out.active[b >> 6][j]
                         word = word_at(L.live_out, b, w) & mask[w]
-                        add_word(adj, target, w, word)
+                        add_word(adj, adj.ensure_row(target), w, word)
                         while word:
                             t = first_set_bit(w, word)
                             word &= word - 1
-                            add_bit(adj, t, target)
+                            add_bit(adj, adj.ensure_row(t), target)
             elif L.preserve_stores:
                 # Even a dead store writes its slot. Keep it disjoint from all
                 # values that survive the write, including partially read arrays.
@@ -329,10 +348,10 @@ cdef void _build_interference(Func func, Liveness L, uint64_t* mask, BitRows adj
                 previous, current = current, previous
 
 
-cdef BitRows _pack(Func func, Liveness L, int32_t* temp_offset):
+cdef _Interference _pack(Func func, Liveness L, int32_t* temp_offset):
     cdef int32_t n_temps = func.n_temps
     cdef int32_t nw = L.n_words
-    cdef int32_t t, u, w, size, p, run, hi, start, end
+    cdef int32_t t, u, w, size, p, run, hi, start, end, row
     cdef size_t j
     cdef uint64_t word
     if n_temps == 0:
@@ -344,7 +363,7 @@ cdef BitRows _pack(Func func, Liveness L, int32_t* temp_offset):
             raise ValueError("Temporary memory limit exceeded")
         if func.temps[t].size > 0:
             bs_set(nonzero.data(), t)
-    cdef BitRows adj = BitRows(n_temps, nw)
+    cdef _Interference adj = _Interference(n_temps, nw)
     _build_interference(func, L, nonzero.data(), adj, False)
 
     # Place larger temps first, retaining temp-id order for ties. The first
@@ -356,9 +375,13 @@ cdef BitRows _pack(Func func, Liveness L, int32_t* temp_offset):
     cdef vector[uint8_t] cover = vector[uint8_t](TEMP_SIZE)
     for t in order:
         hi = 0
-        for j in range(adj.active[t >> 6].size()):
-            w = adj.active[t >> 6][j]
-            word = word_at(adj, t, w)
+        row = adj.positions[t]
+        if row < 0:
+            temp_offset[t] = 0
+            continue
+        for j in range(adj.active[row >> 6].size()):
+            w = adj.active[row >> 6][j]
+            word = word_at(adj, row, w)
             while word:
                 u = first_set_bit(w, word)
                 word &= word - 1
@@ -493,7 +516,7 @@ cdef int32_t _find_root(vector[int32_t]& parent, int32_t t) noexcept:
     return root
 
 
-cdef bint _copy_allocation_candidate(Func func, BitRows adj,
+cdef bint _copy_allocation_candidate(Func func, _Interference adj,
                                      int32_t* baseline, vector[uint64_t]& edges,
                                      vector[int32_t]& offsets) except -1:
     cdef int32_t nt = func.n_temps
@@ -506,7 +529,7 @@ cdef bint _copy_allocation_candidate(Func func, BitRows adj,
     cdef vector[pair[int64_t, uint64_t]] weighted
     cdef vector[uint8_t] forbidden = vector[uint8_t](TEMP_SIZE, 0)
     cdef size_t j, stop
-    cdef int32_t t, a, b, ga, gb, root, span, relative, u, w, lo, hi, end, base
+    cdef int32_t t, a, b, ga, gb, root, span, relative, u, w, lo, hi, end, base, row
     cdef uint64_t word, key
     cdef bint changed = False
     # Cython translates allocation failures for resize, but not assign(count, value).
@@ -559,12 +582,15 @@ cdef bint _copy_allocation_candidate(Func func, BitRows adj,
             continue
         span = length[root]
         a = head[root]
-        relative = 0
         end = 0
-        while a >= 0:
-            for j in range(adj.active[a >> 6].size()):
-                w = adj.active[a >> 6][j]
-                word = word_at(adj, a, w)
+        for relative in range(span):
+            row = adj.positions[a]
+            a = next_temp[a]
+            if row < 0:
+                continue
+            for j in range(adj.active[row >> 6].size()):
+                w = adj.active[row >> 6][j]
+                word = word_at(adj, row, w)
                 while word:
                     u = first_set_bit(w, word)
                     word &= word - 1
@@ -575,8 +601,6 @@ cdef bint _copy_allocation_candidate(Func func, BitRows adj,
                     if lo < hi:
                         memset(forbidden.data() + lo, 1, hi - lo)
                         end = max(end, hi)
-            relative += 1
-            a = next_temp[a]
         base = 0
         while base <= TEMP_SIZE - span and forbidden[base]:
             base += 1
@@ -652,7 +676,7 @@ cdef int64_t _allocation_fusion_score(Func func, vector[Instr]& original,
     return score
 
 
-cdef void _prefer_copy_allocation(Func func, BitRows adj, int32_t* offsets) except *:
+cdef void _prefer_copy_allocation(Func func, _Interference adj, int32_t* offsets) except *:
     cdef int32_t p, t
     cdef vector[uint64_t] edges
     cdef vector[int32_t] candidate
@@ -782,7 +806,7 @@ cdef void allocate_func(Func func, int32_t strategy, int32_t* temp_slots=NULL) e
     cdef vector[int32_t] temp_offset = vector[int32_t](n_temps, -2)  # unallocated
     cdef int32_t t
     cdef Liveness L
-    cdef BitRows adj
+    cdef _Interference adj
     if strategy == ALLOC_BUMP or (strategy in (ALLOC_TRY_BUMP, ALLOC_MINIMAL) and _bump_fits(func)):
         _bump(func, temp_offset.data())
     elif strategy in (ALLOC_PACKING, ALLOC_TRY_BUMP, ALLOC_MINIMAL):
@@ -1873,7 +1897,7 @@ cdef class _Lower(_UnSSA):
 # Coalescing on the final schedule.
 # --------------------------------------------------------------------------
 
-cdef void _merge_copies(Func func, set copy_pairs, BitRows adj) except *:
+cdef void _merge_copies(Func func, set copy_pairs, _Interference adj) except *:
     """Coalesce noninterfering webs in sorted pair order, using the minimum temp id for each web."""
     cdef int32_t nt = func.n_temps
     cdef vector[int32_t] parent = vector[int32_t](nt)
@@ -1881,7 +1905,7 @@ cdef void _merge_copies(Func func, set copy_pairs, BitRows adj) except *:
     cdef vector[int32_t] size = vector[int32_t](nt, 1)
     cdef vector[int32_t] tail = vector[int32_t](nt)
     cdef vector[int32_t] next_temp = vector[int32_t](nt, -1)
-    cdef int32_t t, s, a, b, member, w, pid
+    cdef int32_t t, s, a, b, member, w, pid, row_a, row_b
     cdef size_t j
 
     for t in range(nt):
@@ -1898,14 +1922,16 @@ cdef void _merge_copies(Func func, set copy_pairs, BitRows adj) except *:
         # Each root's row contains all original neighbors of its members.
         # Interference is symmetric, so testing the smaller web's members
         # against the larger web's row checks every cross-web conflict.
+        row_a = adj.ensure_row(a)
+        row_b = adj.ensure_row(b)
         member = b
-        while member >= 0 and not has_bit(adj, a, member):
+        while member >= 0 and not has_bit(adj, row_a, member):
             member = next_temp[member]
         if member >= 0:
             # Later pairs can name the same webs. Cache the conflict at
             # both roots, which remain members even after further unions.
-            add_bit(adj, a, b)
-            add_bit(adj, b, a)
+            add_bit(adj, row_a, b)
+            add_bit(adj, row_b, a)
             continue
 
         parent[b] = a
@@ -1915,9 +1941,9 @@ cdef void _merge_copies(Func func, set copy_pairs, BitRows adj) except *:
         tail[a] = tail[b]
         # Adding to a cannot grow this list. If a and b share a row
         # group, every contributing tile is already allocated there.
-        for j in range(adj.active[b >> 6].size()):
-            w = adj.active[b >> 6][j]
-            add_word(adj, a, w, word_at(adj, b, w))
+        for j in range(adj.active[row_b >> 6].size()):
+            w = adj.active[row_b >> 6][j]
+            add_word(adj, row_a, w, word_at(adj, row_b, w))
 
     for pid in range(func.n_places):
         if func.places[pid].kind == PLACE_TEMP_SCALAR:
@@ -1934,7 +1960,7 @@ cdef void _coalesce(Func func) except *:
     cdef PlaceInfo* places = func.places
     cdef int32_t i, t, s, pid, vid, spid
     cdef vector[uint64_t] endpoints
-    cdef BitRows adj
+    cdef _Interference adj
 
     # Copy pairs: SET(scalar t) = GET(scalar s), with t live-out.
     copy_pairs = set()
@@ -1969,7 +1995,7 @@ cdef void _coalesce(Func func) except *:
     if not copy_pairs:
         return
 
-    adj = BitRows(n_temps, L.n_words)
+    adj = _Interference(n_temps, L.n_words)
     _build_interference(func, L, endpoints.data(), adj, True)
     _merge_copies(func, copy_pairs, adj)
 
