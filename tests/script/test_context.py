@@ -30,7 +30,7 @@ def test_unrolled_iterations_do_not_accumulate_expression_bindings():
 
     @meta_fn
     def observe():
-        scopes.append(set(ctx().scope.bindings))
+        scopes.append(set(ctx().scope._bindings))
 
     def callback():
         t = time()

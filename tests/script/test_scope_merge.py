@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import copy
 from typing import Any, ClassVar
 
 import pytest
@@ -13,6 +14,7 @@ from sonolus.script.internal.context import (
     CallbackContextState,
     ConflictBinding,
     Context,
+    EmptyBinding,
     ModeContextState,
     ProjectContextState,
     Scope,
@@ -123,12 +125,56 @@ class ReferenceProbe(MergeProbe):
 
 
 def _context(bindings: dict[str, ValueBinding] | None = None) -> Context:
-    return Context(
-        ProjectContextState(),
-        ModeContextState(Mode.PLAY),
-        CallbackContextState("update"),
-        Scope(bindings),
-    )
+    context = Context(ProjectContextState(), ModeContextState(Mode.PLAY), CallbackContextState("update"))
+    if bindings:
+        for name, binding in bindings.items():
+            context.scope.set_binding(name, binding)
+    return context
+
+
+def test_scope_copies_share_read_counts_and_rebind_names_independently():
+    binding = ValueBinding(ReferenceProbe("shared"))
+    parent = Scope()
+    parent.set_binding("item", binding)
+    first = copy(parent)
+    second = parent.copy()
+
+    assert second.get_value("item") is binding.value
+    assert binding.read_count == 1
+    parent.delete_binding("item")
+    replacement = ReferenceProbe("replacement")
+    first.set_value("item", replacement)
+
+    assert first.get_value("item") is replacement
+    assert second.get_binding("item") is binding
+    assert isinstance(parent.get_binding("item"), EmptyBinding)
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_meeting_unchanged_scopes_shares_reads_but_isolates_writes(count):
+    entry = _context()
+    binding = ValueBinding(ReferenceProbe("item"))
+    entry.scope.set_binding("item", binding)
+    branches = [entry.branch(i) for i in range(count)]
+    joined = Context.meet(branches)
+
+    branches[0].scope.delete_binding("item")
+    assert joined.scope.get_value("item") is binding.value
+    assert binding.read_count == 1
+    joined.scope.delete_binding("item")
+    assert branches[1].scope.get_binding("item") is binding
+    assert entry.scope.get_binding("item") is binding
+
+
+def test_meeting_unchanged_scopes_still_creates_a_fresh_conflict():
+    entry = _context()
+    conflict = ConflictBinding()
+    entry.scope.set_binding("item", conflict)
+    joined = Context.meet([entry.branch(0), entry.branch(None)])
+
+    result = joined.scope.get_binding("item")
+    assert isinstance(result, ConflictBinding)
+    assert result is not conflict
 
 
 def test_identical_binding_object_is_preserved_with_its_read_count():
@@ -183,11 +229,16 @@ def test_merge_hook_uses_snapshot_key_order_and_observes_mutated_later_binding()
     later_binding = ValueBinding(later_value, read_count=7)
     added_binding = ValueBinding(ReferenceProbe("added"))
     removed_binding = ValueBinding(ReferenceProbe("removed"))
-    first = _context({"trigger": ValueBinding(first_value), "removed": removed_binding})
+    first = _context()
+    first.scope.set_binding("trigger", ValueBinding(first_value))
+    first.scope.set_binding("removed", removed_binding)
+    original = first.scope.copy()
     second = _context({"trigger": ValueBinding(second_value), "later": later_binding})
     target = _context()
+    snapshots = []
 
     def mutate_first_source():
+        snapshots.append(target.scope.copy())
         first.scope.set_binding("later", later_binding)
         first.scope.set_binding("added_during_hook", added_binding)
         first.scope.delete_binding("removed")
@@ -195,10 +246,12 @@ def test_merge_hook_uses_snapshot_key_order_and_observes_mutated_later_binding()
     MergeProbe.reset(mutate_first_source)
     Scope.apply_merge(target, [first, second])
 
-    assert list(target.scope.bindings) == ["trigger", "removed", "later"]
+    assert list(original._bindings) == ["trigger", "removed"]
+    assert not snapshots[0]._bindings
+    assert list(target.scope._bindings) == ["trigger", "removed", "later"]
     assert isinstance(target.scope.get_binding("removed"), ConflictBinding)
     assert target.scope.get_binding("later") is later_binding
-    assert "added_during_hook" not in target.scope.bindings
+    assert isinstance(target.scope.get_binding("added_during_hook"), EmptyBinding)
 
     target_event, first_set, second_set = MergeProbe.events
     assert target_event[0] == "target"
@@ -231,4 +284,4 @@ def test_failing_merge_restores_the_callers_context(count):
         with pytest.raises(RuntimeError, match="failed assignment"):
             Scope.apply_merge(target, incoming)
         assert ctx() is caller
-    assert "item" not in target.scope.bindings
+    assert isinstance(target.scope.get_binding("item"), EmptyBinding)
