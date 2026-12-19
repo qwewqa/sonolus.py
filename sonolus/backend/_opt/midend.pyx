@@ -55,7 +55,7 @@ lets ``to_basic_blocks`` export it unchanged.
 """
 
 from libc.stdint cimport INT32_MAX, int16_t, int32_t, int64_t, uint8_t, uint16_t, uint32_t, uint64_t
-from libc.stdlib cimport calloc, free, malloc, realloc
+from libc.stdlib cimport malloc, realloc
 from libc.string cimport memcpy
 from libc.math cimport floor, isfinite, isnan, signbit
 from libcpp.algorithm cimport lower_bound
@@ -2032,146 +2032,149 @@ cdef enum:
 
 cdef class _SCCP:
     cdef Func f
-    cdef list lk            # per vid: lattice kind
-    cdef list lc            # per vid: const double (kind==CONST)
-    cdef list ls            # per vid: frozenset[int] of canon-bits (kind==SET)
+    cdef vector[uint8_t] kinds
+    cdef vector[double] constants  # _LAT_CONST
+    cdef list sets  # frozensets of bit patterns for _LAT_SET
     cdef list is_bool
-    cdef uint8_t* executable    # [n_edges]
-    cdef uint8_t* reached       # [n_blocks]
-    cdef list use_of            # per vid: list[int]; >=0 value user, <0 encodes -(block+1) test user
-    cdef list incoming          # per block: list of edge ids (ascending == contract)
-    cdef list flow_wl
-    cdef list val_wl
-    cdef list test_wl
+    cdef vector[uint8_t] executable
+    cdef vector[uint8_t] reached
+    cdef vector[size_t] use_start
+    cdef vector[int32_t] uses
+    cdef vector[vector[int32_t]] incoming
+    cdef vector[int32_t] flow_wl
+    cdef vector[int32_t] val_wl
+    cdef vector[int32_t] test_wl
 
     def __cinit__(self, Func f):
         self.f = f
         cdef int32_t n = f.n_instrs
         cdef int32_t nb = f.n_blocks
         cdef int32_t ne = f.n_edges
-        self.lk = [_LAT_TOP] * n
-        self.lc = [0.0] * n
-        self.ls = [None] * n
+        self.kinds.resize(n)  # _LAT_TOP == 0
+        self.constants.resize(n)
+        self.sets = [None] * n
         self.is_bool = _compute_bool(f)
-        self.executable = <uint8_t*>calloc(ne if ne > 0 else 1, sizeof(uint8_t))
-        self.reached = <uint8_t*>calloc(nb if nb > 0 else 1, sizeof(uint8_t))
-        if self.executable == NULL or self.reached == NULL:
-            raise MemoryError()
-        self.flow_wl = []
-        self.val_wl = []
-        self.test_wl = []
-        self.incoming = [[] for _ in range(nb)]
-        cdef int32_t e, b, i, k, op, astart, nargs, a, pid, tv
+        self.executable.resize(ne)
+        self.reached.resize(nb)
+        self.incoming.resize(nb)
+        cdef int32_t e
         for e in range(ne):
-            (<list>self.incoming[f.edges[e].dst]).append(e)
-        # SSA def-use edges (value users + block-test users).
-        self.use_of = [[] for _ in range(n)]
+            self.incoming[f.edges[e].dst].push_back(e)
+        self._index_uses()
+
+    cdef void _index_uses(self) except *:
+        cdef Func f = self.f
+        cdef int32_t n = f.n_instrs
+        cdef int32_t nb = f.n_blocks
+        cdef int32_t b, i, k, op, astart, a, tv
+        self.use_start.resize(<size_t>n + 1)
+
+        # A load is always unknown and a store has no result. Neither
+        # transfer function depends on its arguments or address.
         for i in range(n):
             op = f.instrs[i].op
-            if op == OPX_CONST or op == OPX_UNDEF:
+            if op == OPX_GET or op == OPX_SET:
                 continue
             astart = f.instrs[i].arg_start
-            nargs = f.instrs[i].nargs
-            for k in range(nargs):
-                a = <int32_t>f.args[astart + k]
-                (<list>self.use_of[a]).append(i)
-            if op == OPX_GET or op == OPX_SET:
-                pid = f.instrs[i].aux
-                if f.places[pid].kind == PLACE_DYNAMIC_BLOCK:
-                    (<list>self.use_of[f.places[pid].block_ref]).append(i)
-                if f.places[pid].index_val >= 0:
-                    (<list>self.use_of[f.places[pid].index_val]).append(i)
+            for k in range(f.instrs[i].nargs):
+                self.use_start[f.args[astart + k]] += 1
         for b in range(nb):
             tv = f.blocks[b].test_val
             if tv >= 0:
-                (<list>self.use_of[tv]).append(-(b + 1))
-
-    def __dealloc__(self):
-        free(self.executable)
-        free(self.reached)
+                self.use_start[tv] += 1
+        # Fill each slice backwards to keep users in instruction order.
+        for i in range(n):
+            self.use_start[i + 1] += self.use_start[i]
+        self.uses.resize(self.use_start[n])
+        for b in range(nb - 1, -1, -1):
+            tv = f.blocks[b].test_val
+            if tv >= 0:
+                self.use_start[tv] -= 1
+                self.uses[self.use_start[tv]] = -(b + 1)  # negative ids encode block tests
+        for i in range(n - 1, -1, -1):
+            op = f.instrs[i].op
+            if op == OPX_GET or op == OPX_SET:
+                continue
+            astart = f.instrs[i].arg_start
+            for k in range(f.instrs[i].nargs - 1, -1, -1):
+                a = <int32_t>f.args[astart + k]
+                self.use_start[a] -= 1
+                self.uses[self.use_start[a]] = i
 
     # -- lattice helpers ---------------------------------------------------
 
     cdef bint _set_lat(self, int32_t v, int32_t kind, double cval, object sfz):
         # Executable edges are permanent. A test that has taken every edge
         # cannot become a constant and promote two of them to defaults.
-        cdef int32_t ok = <int32_t>self.lk[v]
+        cdef int32_t ok = self.kinds[v]
         if ok == _LAT_BOTTOM or kind == _LAT_TOP:
             return False
         if ok == kind:
             if kind == _LAT_CONST:
-                if _dbits(<double>self.lc[v]) == _dbits(cval):
+                if _dbits(self.constants[v]) == _dbits(cval):
                     return False
                 kind = _LAT_BOTTOM
-            elif self.ls[v] == sfz:
+            elif self.sets[v] == sfz:
                 return False
-        self.lk[v] = kind
-        self.lc[v] = cval
-        self.ls[v] = sfz
+        self.kinds[v] = kind
+        self.constants[v] = cval
+        self.sets[v] = sfz
         return True
 
-    cdef _propagate(self, int32_t v):
+    cdef void _propagate(self, int32_t v) except *:
         cdef int32_t x
-        for x in <list>self.use_of[v]:
+        cdef size_t j
+        for j in range(self.use_start[v], self.use_start[v + 1]):
+            x = self.uses[j]
             if x >= 0:
-                self.val_wl.append(x)
+                self.val_wl.push_back(x)
             else:
-                self.test_wl.append(-x - 1)
+                self.test_wl.push_back(-x - 1)
 
     cdef bint _bool_arg(self, int32_t v):
         if <bint>self.is_bool[v]:
             return True
-        if <int32_t>self.lk[v] == _LAT_CONST:
-            if <double>self.lc[v] == 0.0 or <double>self.lc[v] == 1.0:
+        if self.kinds[v] == _LAT_CONST:
+            if self.constants[v] == 0.0 or self.constants[v] == 1.0:
                 return True
         return False
 
     cdef bint _is_zero(self, int32_t v):
-        return self.lk[v] == _LAT_CONST and self.lc[v] == 0.0
+        return self.kinds[v] == _LAT_CONST and self.constants[v] == 0.0
 
     cdef bint _and_zero(self, int32_t a0, int32_t a1):
-        if <int32_t>self.lk[a0] == _LAT_CONST and <double>self.lc[a0] == 0.0 and self._bool_arg(a1):
+        if self.kinds[a0] == _LAT_CONST and self.constants[a0] == 0.0 and self._bool_arg(a1):
             return True
-        if <int32_t>self.lk[a1] == _LAT_CONST and <double>self.lc[a1] == 0.0 and self._bool_arg(a0):
+        if self.kinds[a1] == _LAT_CONST and self.constants[a1] == 0.0 and self._bool_arg(a0):
             return True
         return False
 
     cdef bint _or_one(self, int32_t a0, int32_t a1):
-        if <int32_t>self.lk[a0] == _LAT_CONST and <double>self.lc[a0] == 1.0 and self._bool_arg(a1):
+        if self.kinds[a0] == _LAT_CONST and self.constants[a0] == 1.0 and self._bool_arg(a1):
             return True
-        if <int32_t>self.lk[a1] == _LAT_CONST and <double>self.lc[a1] == 1.0 and self._bool_arg(a0):
+        if self.kinds[a1] == _LAT_CONST and self.constants[a1] == 1.0 and self._bool_arg(a0):
             return True
         return False
 
     # -- transfer function for a non-phi value -----------------------------
 
-    cdef object _transfer(self, int32_t i):
+    cdef int32_t _transfer(self, int32_t i, double* value) except -1:
         cdef Func f = self.f
         cdef int32_t op = f.instrs[i].op
         cdef int32_t astart = f.instrs[i].arg_start
         cdef int32_t n = f.instrs[i].nargs
         cdef int32_t k, a, kk, a0, a1
-        cdef bint saw_bottom, saw_top
+        cdef bint saw_top = False
         cdef double stackbuf[16]
         cdef double* buf = stackbuf
-        cdef int32_t nc
-        cdef double r
-        cdef int status
-        cdef object result
+        cdef vector[double] wide
         if op == OPX_CONST:
-            return (_LAT_CONST, f.consts[f.instrs[i].aux], None)
-        if op == OPX_UNDEF:
-            # A read of a never-written scalar is a concrete unknown (the runtime
-            # reads the shared never-written slot, e.g. -1.0), NOT optimistic TOP.
-            # Treating it as BOTTOM keeps SCCP from folding a live phi(UNDEF, v)
-            # merge to v; a *dead* UNDEF path is still pruned by edge executability
-            # (its incoming edge is never marked), so the provably-dead collapse
-            # the plan relies on is preserved.
-            return (_LAT_BOTTOM, 0.0, None)
-        if op == OPX_GET:
-            return (_LAT_BOTTOM, 0.0, None)
-        if op == OPX_SET:
-            return None
+            value[0] = f.consts[f.instrs[i].aux]
+            return _LAT_CONST
+        if op == OPX_UNDEF or op == OPX_GET:
+            # A never-written scalar reads the shared uninitialized slot.
+            # Treating it as TOP would fold a live phi(UNDEF, x) to x.
+            return _LAT_BOTTOM
         # --- policy exceptions, applied before the strict fold ---
         if op == OP_Multiply and n == 2:
             a0 = <int32_t>f.args[astart]
@@ -2179,84 +2182,66 @@ cdef class _SCCP:
             # A zero factor determines the product even before the other
             # input is known. An infinite factor would give NaN.
             if self._is_zero(a0) or self._is_zero(a1):
-                return (_LAT_CONST, 0.0, None)
+                value[0] = 0.0
+                return _LAT_CONST
         if op == OP_And and n == 2:
             if self._and_zero(<int32_t>f.args[astart], <int32_t>f.args[astart + 1]):
-                return (_LAT_CONST, 0.0, None)
+                value[0] = 0.0
+                return _LAT_CONST
         if op == OP_Or and n == 2:
             if self._or_one(<int32_t>f.args[astart], <int32_t>f.args[astart + 1]):
-                return (_LAT_CONST, 1.0, None)
-        # --- strict value semantics over the argument lattice ---
-        saw_bottom = False
-        saw_top = False
-        nc = 0
-        # 16-slot stack fast path; heap-fallback for wider variadic ops (large
-        # Switch*) so >16-arg instances still fold rather than going BOTTOM.
-        buf = stackbuf
+                value[0] = 1.0
+                return _LAT_CONST
+        # Most operators fit on the stack. Variadic switches can be much wider.
         if n > 16:
-            buf = <double*>malloc(<size_t>n * sizeof(double))
-            if buf == NULL:
-                return (_LAT_BOTTOM, 0.0, None)
-        # try/finally so the heap buffer is always freed even if boxing r or
-        # building the result tuple raises (mirrors kernels.pyx fold()).
-        try:
-            for k in range(n):
-                a = <int32_t>f.args[astart + k]
-                kk = <int32_t>self.lk[a]
-                if kk == _LAT_BOTTOM or kk == _LAT_SET:
-                    saw_bottom = True
-                elif kk == _LAT_TOP:
-                    saw_top = True
-                else:
-                    buf[nc] = <double>self.lc[a]
-                    nc += 1
-            if saw_bottom:
-                result = (_LAT_BOTTOM, 0.0, None)
-            elif saw_top:
-                result = (_LAT_TOP, 0.0, None)
-            elif op < OP_RUNTIME_COUNT and SONOLUS_OP_FOLDABLE[op] != 0:
-                status = fold_op(<uint16_t>op, buf, n, &r)
-                if status == FOLD_OK:
-                    result = (_LAT_CONST, r, None)
-                else:
-                    result = (_LAT_BOTTOM, 0.0, None)
+            wide.resize(n)
+            buf = wide.data()
+        for k in range(n):
+            a = <int32_t>f.args[astart + k]
+            kk = self.kinds[a]
+            if kk == _LAT_BOTTOM or kk == _LAT_SET:
+                return _LAT_BOTTOM
+            if kk == _LAT_TOP:
+                saw_top = True
             else:
-                result = (_LAT_BOTTOM, 0.0, None)
-        finally:
-            if n > 16:
-                free(buf)
-        return result
+                buf[k] = self.constants[a]
+        if saw_top:
+            return _LAT_TOP
+        if op < OP_RUNTIME_COUNT and SONOLUS_OP_FOLDABLE[op] != 0:
+            if fold_op(<uint16_t>op, buf, n, value) == FOLD_OK:
+                return _LAT_CONST
+        return _LAT_BOTTOM
 
-    cdef _eval_and_propagate(self, int32_t v):
-        cdef object r = self._transfer(v)
-        if r is None:
+    cdef void _eval_and_propagate(self, int32_t v) except *:
+        if self.f.instrs[v].op == OPX_SET:
             return
-        if self._set_lat(v, <int32_t>r[0], <double>r[1], r[2]):
+        cdef double value = 0.0
+        cdef int32_t kind = self._transfer(v, &value)
+        if self._set_lat(v, kind, value, None):
             self._propagate(v)
 
     # -- phi meet over executable incoming edges ---------------------------
 
-    cdef _meet_phi(self, int32_t p):
+    cdef void _meet_phi(self, int32_t p) except *:
         cdef Func f = self.f
         cdef int32_t b = f.instrs[p].block
         cdef int32_t astart = f.instrs[p].arg_start
-        cdef list inc = <list>self.incoming[b]
         cdef int32_t k, e, a, kk
-        if self.lk[p] == _LAT_BOTTOM:
+        if self.kinds[p] == _LAT_BOTTOM:
             return
         cdef set elems = set()
-        for k in range(len(inc)):
-            e = <int32_t>inc[k]
+        for k in range(f.instrs[p].nargs):
+            e = self.incoming[b][k]
             if not self.executable[e]:
                 continue
             a = <int32_t>f.args[astart + k]
-            kk = <int32_t>self.lk[a]
+            kk = self.kinds[a]
             if kk == _LAT_TOP:
                 continue
             if kk == _LAT_CONST:
-                elems.add(_dbits(<double>self.lc[a]))
+                elems.add(_dbits(self.constants[a]))
             elif kk == _LAT_SET:
-                elems.update(self.ls[a])
+                elems.update(self.sets[a])
             if kk == _LAT_BOTTOM or len(elems) > 100:
                 if self._set_lat(p, _LAT_BOTTOM, 0.0, None):
                     self._propagate(p)
@@ -2270,9 +2255,9 @@ cdef class _SCCP:
 
     # -- edge marking ------------------------------------------------------
 
-    cdef _mark_edge(self, int32_t e):
+    cdef void _mark_edge(self, int32_t e) except *:
         if not self.executable[e]:
-            self.flow_wl.append(e)
+            self.flow_wl.push_back(e)
 
     cdef int32_t _select_edge(self, int32_t b, double c):
         cdef Func f = self.f
@@ -2287,7 +2272,7 @@ cdef class _SCCP:
                 none_e = e
         return none_e
 
-    cdef _mark_out_edges(self, int32_t b):
+    cdef void _mark_out_edges(self, int32_t b) except *:
         cdef Func f = self.f
         cdef int32_t es = f.blocks[b].edge_start
         cdef int32_t ec = f.blocks[b].edge_count
@@ -2300,7 +2285,7 @@ cdef class _SCCP:
             for e in range(es, es + ec):
                 self._mark_edge(e)
             return
-        kind = <int32_t>self.lk[tv]
+        kind = self.kinds[tv]
         if kind == _LAT_BOTTOM:
             for e in range(es, es + ec):
                 self._mark_edge(e)
@@ -2308,17 +2293,17 @@ cdef class _SCCP:
         if kind == _LAT_TOP:
             return
         if kind == _LAT_CONST:
-            taken = self._select_edge(b, <double>self.lc[tv])
+            taken = self._select_edge(b, self.constants[tv])
             if taken >= 0:
                 self._mark_edge(taken)
             return
-        for bits in <object>self.ls[tv]:
+        for bits in <object>self.sets[tv]:
             c = _bits_to_d(<uint64_t><object>bits)
             taken = self._select_edge(b, c)
             if taken >= 0:
                 self._mark_edge(taken)
 
-    cdef _visit_block_first(self, int32_t b):
+    cdef void _visit_block_first(self, int32_t b) except *:
         cdef Func f = self.f
         cdef int32_t istart = f.blocks[b].instr_start
         cdef int32_t icount = f.blocks[b].instr_count
@@ -2329,12 +2314,13 @@ cdef class _SCCP:
             self._eval_and_propagate(i)
         self._mark_out_edges(b)
 
-    cdef _drain(self):
+    cdef void _drain(self) except *:
         cdef Func f = self.f
-        cdef int32_t e, d, v, b, op, p, pstart, pcount
-        while self.flow_wl or self.val_wl or self.test_wl:
-            while self.flow_wl:
-                e = <int32_t>self.flow_wl.pop()
+        cdef int32_t e, d, v, b, p, pstart, pcount
+        while not self.flow_wl.empty() or not self.val_wl.empty() or not self.test_wl.empty():
+            while not self.flow_wl.empty():
+                e = self.flow_wl.back()
+                self.flow_wl.pop_back()
                 if self.executable[e]:
                     continue
                 self.executable[e] = 1
@@ -2346,21 +2332,22 @@ cdef class _SCCP:
                 if not self.reached[d]:
                     self.reached[d] = 1
                     self._visit_block_first(d)
-            while self.val_wl:
-                v = <int32_t>self.val_wl.pop()
-                op = f.instrs[v].op
-                if op == OPX_PHI:
-                    if self.reached[f.instrs[v].block]:
-                        self._meet_phi(v)
+            while not self.val_wl.empty():
+                v = self.val_wl.back()
+                self.val_wl.pop_back()
+                if not self.reached[f.instrs[v].block]:
+                    continue
+                if f.instrs[v].op == OPX_PHI:
+                    self._meet_phi(v)
                 else:
-                    if self.reached[f.instrs[v].block]:
-                        self._eval_and_propagate(v)
-            while self.test_wl:
-                b = <int32_t>self.test_wl.pop()
+                    self._eval_and_propagate(v)
+            while not self.test_wl.empty():
+                b = self.test_wl.back()
+                self.test_wl.pop_back()
                 if self.reached[b]:
                     self._mark_out_edges(b)
 
-    cdef _resolve_top_tests(self):
+    cdef void _resolve_top_tests(self) except *:
         # A reached block whose test never resolved (stays TOP) or is BOTTOM but
         # somehow unmarked takes ALL out-edges conservatively; a CONST/SET test
         # that legitimately selected nothing (default-less miss) stays an exit.
@@ -2384,20 +2371,20 @@ cdef class _SCCP:
                 if any_exec:
                     continue
                 tv = f.blocks[b].test_val
-                kind = <int32_t>self.lk[tv] if tv >= 0 else -1
+                kind = self.kinds[tv] if tv >= 0 else -1
                 if tv >= 0 and kind == _LAT_TOP:
                     self._set_lat(tv, _LAT_BOTTOM, 0.0, None)
                     self._propagate(tv)
                 if tv < 0 or kind == _LAT_BOTTOM or kind == _LAT_TOP:
                     for e in range(es, es + ec):
-                        self.flow_wl.append(e)
+                        self.flow_wl.push_back(e)
                     added = True
             if added:
                 self._drain()
             else:
                 break
 
-    cdef run(self):
+    cdef void run(self) except *:
         cdef int32_t entry = self.f.entry_block
         self.reached[entry] = 1
         self._visit_block_first(entry)
@@ -2472,14 +2459,14 @@ cdef class _SCCP:
             es = f.blocks[bi].instr_start
             ec = f.blocks[bi].instr_count
             for i in range(es, es + ec):
-                if <int32_t>self.lk[i] != _LAT_CONST:
+                if self.kinds[i] != _LAT_CONST:
                     continue
                 op = f.instrs[i].op
                 if op == OPX_CONST or op == OPX_PHI or op == OPX_UNDEF or op == OPX_GET or op == OPX_SET:
                     continue
                 if f.instrs[i].flags & FLAG_STMT_ROOT:
                     continue
-                cv = <double>self.lc[i]
+                cv = self.constants[i]
                 if cv == 0.0 and signbit(cv):
                     # Do NOT materialize a folded -0.0 as a standalone constant.
                     # -0.0 is unrepresentable across the boundary: the Python
@@ -2504,7 +2491,7 @@ cdef class _SCCP:
             es = f.blocks[bi].edge_start
             ec = f.blocks[bi].edge_count
             tv = f.blocks[bi].test_val
-            kind = <int32_t>self.lk[tv] if tv >= 0 else -1
+            kind = self.kinds[tv] if tv >= 0 else -1
             if kind == _LAT_CONST:
                 for e in range(es, es + ec):
                     if keep_edge[e]:
@@ -2541,7 +2528,7 @@ cdef class _SCCP:
                     exhaustive = orig_has_none
                     if not exhaustive:
                         exhaustive = True
-                        for bits in <object>self.ls[tv]:
+                        for bits in <object>self.sets[tv]:
                             cv = _bits_to_d(<uint64_t><object>bits)
                             matched = False
                             for e in range(es, es + ec):
