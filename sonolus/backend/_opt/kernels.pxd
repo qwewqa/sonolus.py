@@ -17,7 +17,15 @@ See ``kernels.pyx`` for the numeric contract (a literal transcription of
 ``sonolus/backend/interpret.py`` and ``math_impls``/``easing.py``/``bucket.py``).
 """
 
+from libc.math cimport isnan
 from libc.stdint cimport uint16_t
+
+
+cdef inline bint _f32_exact(double v) noexcept nogil:
+    # Fold guard for the If/Switch* test and keys: fold only when `v` survives an
+    # f32 roundtrip, so compile-time f64 selection agrees exactly with the 32-bit
+    # runtime. NaN folds through (truthiness and `==` key-miss agree in both widths).
+    return isnan(v) or v == <double><float>v
 
 
 cdef enum:

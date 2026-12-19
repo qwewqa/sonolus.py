@@ -27,21 +27,9 @@ from sonolus.backend.optimize import (
 from sonolus.backend.optimize.flow import BasicBlock
 from sonolus.backend.place import BlockPlace, TempBlock
 from sonolus.script.internal.context import ReadOnlyMemory
+from tests.backend._float32 import Float32Interpreter
 
 A, B = 20, 21
-
-
-class _Float32Interpreter(Interpreter):
-    """An interpreter with f32 leaves, memory, and arithmetic for these scalar fixtures."""
-
-    def run(self, node):
-        return np.float32(super().run(node))
-
-    def get(self, block, index):
-        return np.float32(super().get(block, index))
-
-    def set(self, block, index, value):
-        return super().set(block, index, np.float32(value))
 
 
 def _run(cfg, initial=None, interpreter_type=Interpreter):
@@ -116,8 +104,8 @@ def test_commuted_update_preserves_f32_result_and_zero_sign(op, constant, value)
     arithmetic = operator.add if op == Op.Add else operator.mul
     with np.errstate(invalid="ignore", over="ignore"):
         expected = arithmetic(np.float32(constant), np.float32(value))
-        original = _run(reference, {A: [value]}, _Float32Interpreter)
-        result = _run(optimized, {A: [value]}, _Float32Interpreter)
+        original = _run(reference, {A: [value]}, Float32Interpreter)
+        result = _run(optimized, {A: [value]}, Float32Interpreter)
     for actual in [original.get(A, 0), *original.log, result.get(A, 0), *result.log]:
         if np.isnan(expected):
             assert np.isnan(actual)
@@ -128,7 +116,7 @@ def test_commuted_update_preserves_f32_result_and_zero_sign(op, constant, value)
     assert len(returned_cfg.statements) == 1
     assert _find(cfg_to_engine_node(returned_cfg), Op.DebugLog)[0].args[0].func == fused
     with np.errstate(invalid="ignore", over="ignore"):
-        returned = _run(returned_cfg, {A: [value]}, _Float32Interpreter)
+        returned = _run(returned_cfg, {A: [value]}, Float32Interpreter)
     for actual in [returned.get(A, 0), *returned.log]:
         if np.isnan(expected):
             assert np.isnan(actual)
