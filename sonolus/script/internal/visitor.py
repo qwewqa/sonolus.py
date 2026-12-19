@@ -603,34 +603,10 @@ _SCOPE_DECLARATION_MESSAGES = {
     ast.Global: "Global statements are not supported",
     ast.Nonlocal: "Nonlocal statements are not supported",
 }
-_NESTED_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
-_UNSCANNED = object()
 # A user property, __len__, or __getitem__ read by a sequence or class sub-pattern can terminate mid-pattern.
 # Contexts the pattern has already opened may still be live with no continuation left to give them, so the pattern
 # is rejected rather than traced on.
 _TERMINATING_MATCH_READ_MESSAGE = "A call that terminates on every path is not supported inside a match pattern"
-
-
-def _find_scope_declaration(node: ast.FunctionDef) -> ast.Global | ast.Nonlocal | None:
-    """Return the first `global` or `nonlocal` statement in this function's own body, or None."""
-    found = getattr(node, "scope_declaration", _UNSCANNED)
-    if found is _UNSCANNED:
-        found = _scan_scope_declaration(node)
-        node.scope_declaration = found
-    return found
-
-
-def _scan_scope_declaration(node: ast.AST) -> ast.Global | ast.Nonlocal | None:
-    for child in ast.iter_child_nodes(node):
-        if isinstance(child, _NESTED_SCOPE_NODES):
-            # A nested scope declares for itself, and is scanned when it is traced.
-            continue
-        if isinstance(child, ast.Global | ast.Nonlocal):
-            return child
-        found = _scan_scope_declaration(child)
-        if found is not None:
-            return found
-    return None
 
 
 def _exception_message(cause: Exception) -> str:
@@ -791,7 +767,7 @@ class Visitor(ast.NodeVisitor):
         ctx().callback_state.is_in_generator = ctx().callback_state.is_in_generator or is_generator_fn
         match node:
             case ast.FunctionDef(body=body):
-                declaration = _find_scope_declaration(node)
+                declaration = node.scope_declaration
                 if declaration is not None:
                     self.raise_exception_at_node(
                         declaration, NotImplementedError(_SCOPE_DECLARATION_MESSAGES[type(declaration)])

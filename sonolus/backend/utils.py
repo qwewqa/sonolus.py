@@ -74,8 +74,7 @@ def _has_async_expression(node: ast.AST) -> bool:
 
 
 class FindFunction(ast.NodeVisitor):
-    def __init__(self, line):
-        self.line = line
+    def __init__(self):
         self.results: list[ast.FunctionDef | ast.Lambda] = []
         self.current_fn = None
 
@@ -118,6 +117,7 @@ class FindFunction(ast.NodeVisitor):
     def visit_FunctionDef(self, node: ast.FunctionDef):
         if self.current_fn is not None:
             self.current_fn.declared_locals.add(node.name)
+        node.scope_declaration = None
         self.results.append(node)
         self._visit_function_expressions(node)
         self._visit_scope(node, node.body)
@@ -144,7 +144,17 @@ class FindFunction(ast.NodeVisitor):
             self.visit(type_param)
         self._visit_scope(node, node.body)
 
-    # Visitors have high overhead, so we detect generators here rather than in a separate pass.
+    # Collect declarations even in dead branches. The tracer reports the first
+    # one only if it enters this scope, leaving unused nested functions alone.
+    def _record_scope_declaration(self, node: ast.Global | ast.Nonlocal):
+        if isinstance(self.current_fn, ast.FunctionDef) and self.current_fn.scope_declaration is None:
+            self.current_fn.scope_declaration = node
+
+    def visit_Global(self, node: ast.Global):
+        self._record_scope_declaration(node)
+
+    def visit_Nonlocal(self, node: ast.Nonlocal):
+        self._record_scope_declaration(node)
 
     def visit_Yield(self, node):
         self.current_fn.has_yield = True
@@ -231,7 +241,7 @@ class FindFunction(ast.NodeVisitor):
 
 @cache
 def get_functions(tree: ast.Module) -> list[ast.FunctionDef | ast.Lambda]:
-    visitor = FindFunction(0)
+    visitor = FindFunction()
     visitor.visit(tree)
     return visitor.results
 
