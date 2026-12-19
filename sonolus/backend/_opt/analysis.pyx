@@ -256,7 +256,7 @@ cdef class Liveness:
         return d
 
     def is_array_init_map(self):
-        """Map each array-target OPX_SET root instr index to its is_array_init bit."""
+        """Report which array stores end the previous value's lifetime in the current analysis."""
         cdef dict d = {}
         cdef Func f = self.func
         cdef int32_t i

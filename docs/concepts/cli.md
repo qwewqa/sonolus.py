@@ -101,10 +101,11 @@ Runtime cost depends on which paths the engine executes.
 
 To find helpers the compiler traces repeatedly, set `SONOLUS_VISIT_STATS=1` before running `check`
 or `build` with `--profile-json`. Callbacks with recorded frontend visits include a `visits` map keyed
-by qualified name. This includes the callback itself and calls to `@meta_fn` functions. The `count`
-measures completed visits during compilation. A retry can count a helper twice, and functions with
-the same qualified name share an entry. Use `own_ns` to exclude nested visits. The inclusive
-`total_ns` values overlap. Leave these timers off when comparing build times.
+by qualified name. The `count` includes completed traces of the callback and its helpers.
+Calls to `@meta_fn` functions also count, even when they raise an exception that the caller
+catches. A retry can count a helper twice, and functions with the same qualified name share
+an entry. Use `own_ns` to exclude nested visits. The inclusive `total_ns` values overlap.
+Leave these timers off when comparing build times.
 
 ## Programmatic usage
 Most of the same functionality is available as methods on [`Project`][sonolus.script.project.Project]:
