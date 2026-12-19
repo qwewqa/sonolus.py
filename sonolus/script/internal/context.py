@@ -798,21 +798,7 @@ class Scope:
                                 binding.merged_into.append(merged)
                     target_bindings[key] = merged
                     continue
-                types = {type(first_value), type(second_value)}
-                if len(types) > 1:
-                    target_bindings[key] = ConflictBinding()
-                    continue
-                values = [first_value, second_value]
-                common_type: type[Value] = types.pop()
-                with using_ctx(target):
-                    target_value = common_type._get_merge_target_(values)
-                if target_value is not NotImplemented:
-                    for inc, value in zip(incoming, values, strict=True):
-                        with using_ctx(inc):
-                            target_value._set_(value)
-                    target.scope.set_value(key, target_value)
-                else:
-                    target_bindings[key] = ConflictBinding()
+                cls._merge_values(target, incoming, target_bindings, key, [first_value, second_value])
             return
         bindings_by_source = [context.scope.bindings for context in incoming]
         first_bindings = bindings_by_source[0]
@@ -852,22 +838,31 @@ class Scope:
                             binding.merged_into.append(merged)
                 target_bindings[key] = merged
                 continue
-            types = {type(value) for value in values}
-            if len(types) > 1:
-                target_bindings[key] = ConflictBinding()
-                continue
-            common_type: type[Value] = types.pop()
-            with using_ctx(target):
-                target_value = common_type._get_merge_target_(values)
+            cls._merge_values(target, incoming, target_bindings, key, values)
+
+    @staticmethod
+    def _merge_values(
+        target: Context, incoming: list[Context], target_bindings: dict[str, Binding], key: str, values: list[Value]
+    ):
+        types = {type(value) for value in values}
+        if len(types) > 1:
+            target_bindings[key] = ConflictBinding()
+            return
+        common_type = types.pop()
+        # Only the hooks need a temporary context. Restore the caller once for the whole merge.
+        previous = set_ctx(target)
+        try:
+            target_value = common_type._get_merge_target_(values)
             if target_value is not NotImplemented:
                 for inc, value in zip(incoming, values, strict=True):
-                    with using_ctx(inc):
-                        target_value._set_(value)
-                target.scope.set_value(key, target_value)
-                continue
-            else:
-                target_bindings[key] = ConflictBinding()
-                continue
+                    set_ctx(inc)
+                    target_value._set_(value)
+        finally:
+            set_ctx(previous)
+        if target_value is NotImplemented:
+            target_bindings[key] = ConflictBinding()
+        else:
+            target.scope.set_value(key, target_value)
 
 
 def _new_cfg_block(statements, test) -> BasicBlock:
