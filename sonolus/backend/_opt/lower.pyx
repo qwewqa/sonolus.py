@@ -6,7 +6,7 @@ Two layers live here:
 * ``lower_from_ssa`` -- out-of-SSA + treeify (``midend.out_of_ssa`` is a naive
   debug-only variant). It takes a value-based SSA ``Func`` (from ``build_ssa``)
   and produces a legal non-SSA arena ready for ``allocate_func`` + ``emit_func``.
-  See ``_Lower`` below for the full contract.
+  ``_Lower`` specializes the expression scheduler and tree rewrites in ``midend._UnSSA``.
 * ``allocate_func`` -- rewrites every temp place (size-1 scalar, size>1
   array, size-0 placeholder) to a ``BlockPlace(10000, ...)`` real-block place,
   using the selected strategy.
@@ -148,17 +148,17 @@ from sonolus.backend._opt.analysis cimport (
 from sonolus.backend._opt.midend cimport (
     _MAX_FOLD_DEPTH,
     ValueUses,
-    collect_uses,
+    _UnSSA,
+    _bake_const_index,
     build_ssa,
     cfg_cleanup,
+    collect_uses,
     copy_ssa_value,
     midend_round,
-    plan_phi_copies,
     remap_undef,
 )
 
 from sonolus.backend._opt.ir import marshal_in, to_basic_blocks
-from sonolus.backend._opt.midend import _seq_parallel_copies
 from sonolus.backend.rom import ROM_ZERO_COUNT, ROM_ZERO_START
 
 cdef int32_t _ROM_ZERO_COUNT = ROM_ZERO_COUNT
@@ -197,40 +197,6 @@ cdef int64_t _CASE_SPAN_LIMIT = <int64_t>16777216  # 2**24
 # depth. Materializing a subtree prevents further doublings since its
 # temp read is no longer a runtime constant.
 cdef int32_t _RTC_DUP_BUDGET = 16384
-
-
-cdef inline bint _int32_block_const(double d) noexcept nogil:
-    # A constant dynamic-block id may be folded to a static REAL_BLOCK int32 place
-    # only when it is a finite integer in int32 range; the range check precedes the
-    # ``<int64_t>d`` cast so that cast is always in-range (never UB).
-    return isfinite(d) and -2147483648.0 <= d <= 2147483647.0 and d == <double>(<int64_t>d)
-
-
-cdef inline bint _bake_const_index(Func src, int32_t* off, int32_t* iv) noexcept:
-    # Bake a constant index into a place's offset, the way marshal-in bakes a literal one
-    # (ir.pyx ``_intern_place``), so the fused pipeline and a re-marshal of the exported CFG
-    # address the same cell the same way. Returns whether it baked. Range checks precede the
-    # int64 cast (never UB); a non-integral or out-of-range index stays a value reference, and so
-    # does a sum leaving int32, which marshal-in refuses outright instead. That accept-vs-refuse
-    # split is deliberate: no block holds more than 4096 cells, so such an address is out of range
-    # either way. The sum's range check compares in doubles (exact
-    # up to 2^53, and |off + index| < 2^33 here) because an integer ``-2147483648`` bound is a
-    # trap: C parses it as ``-(2147483648)``, whose inner constant is unsigned on an LLP64 target,
-    # so the comparison silently becomes ``2147483648 <= x``, and Cython folds a spelled-out
-    # ``-2147483647 - 1`` back into that same literal.
-    cdef double folded_index
-    cdef int64_t baked_off
-    if iv[0] < 0 or src.instrs[iv[0]].op != OPX_CONST:
-        return False
-    folded_index = src.consts[src.instrs[iv[0]].aux]
-    if not _int32_block_const(folded_index):
-        return False
-    baked_off = <int64_t>off[0] + <int64_t>folded_index
-    if not (-2147483648.0 <= <double>baked_off <= 2147483647.0):
-        return False
-    off[0] = <int32_t>baked_off
-    iv[0] = -1
-    return True
 
 
 # --------------------------------------------------------------------------
@@ -1844,31 +1810,14 @@ cdef bint _should_fold(
             and effects[use.position] == effects[i + 1])
 
 
-cdef class _Lower:
-    cdef Func src
-    cdef Func dst
-    cdef vector[int32_t] value_temp
+cdef class _Lower(_UnSSA):
     cdef dict emit_rtc_memo
-    cdef vector[int32_t] edge_pos
-    # temps / places
-    cdef dict array_temp_map
-    cdef dict scalar_place
-    cdef int32_t undef_temp
-    cdef int32_t undef_place
-    cdef int32_t name_counter
 
-    def __cinit__(self, Func src not None):
-        self.src = src
-        self.dst = Func()
-        self.array_temp_map = {}
-        self.scalar_place = {}
-        self.undef_temp = -1
-        self.undef_place = -1
-        self.name_counter = 0
-        self.value_temp.resize(src.n_instrs, -1)
+    def __cinit__(self, Func src):
+        self.bake_indices = True
         self.emit_rtc_memo = {}
 
-    def _analyze(self):
+    cdef void _analyze(self) except *:
         cdef Func src = self.src
         cdef LoopForest loops = compute_loops(src, compute_dominators(src))
         cdef vector[ValueUses] uses
@@ -1900,117 +1849,19 @@ cdef class _Lower:
                 trees[i] = temp
             self.value_temp[i] = self._new_temp(1)
 
-    def _new_temp(self, int32_t size):
-        cdef int32_t tid = self.dst._add_temp(f"s{self.name_counter}", size)
-        self.name_counter += 1
-        return tid
-
-    def _scalar_place_of(self, int32_t temp):
-        cached = self.scalar_place.get(temp)
-        if cached is not None:
-            return <int32_t>cached
-        cdef int32_t pid = self.dst._add_place(PLACE_TEMP_SCALAR, PLACE_WRITABLE, temp, -1, 0)
-        self.scalar_place[temp] = pid
-        return pid
-
-    def _get_undef_place(self):
-        if self.undef_place < 0:
-            self.undef_temp = self._new_temp(1)
-            self.undef_place = self._scalar_place_of(self.undef_temp)
-        return self.undef_place
-
-    def _map_array_temp(self, int32_t old):
-        cached = self.array_temp_map.get(old)
-        if cached is not None:
-            return <int32_t>cached
-        cdef int32_t tid = self.dst._add_temp(self.src.names[self.src.temps[old].name_id], self.src.temps[old].size)
-        self.array_temp_map[old] = tid
-        return tid
-
-    def _new_place(self, int32_t src_pid, int32_t block):
-        cdef Func src = self.src
-        cdef int32_t kind = src.places[src_pid].kind
-        cdef int32_t flags = src.places[src_pid].flags
-        cdef int32_t br = src.places[src_pid].block_ref
-        cdef int32_t iv = src.places[src_pid].index_val
-        cdef int32_t off = src.places[src_pid].offset
-        if kind == PLACE_TEMP_ARRAY or kind == PLACE_TEMP_SIZE0:
-            br = self._map_array_temp(br)
-            # A temp place's index bakes like any other, so the lowered arena carries the same
-            # address marshal-in would have built. Allocation bakes again for whatever reaches it
-            # unbaked; this is the site the pre-allocation inspection form (lower_debug,
-            # visualize_cfg) shows.
-            _bake_const_index(src, &off, &iv)
-        elif kind == PLACE_DYNAMIC_BLOCK:
-            # Fold a constant block id to a static REAL_BLOCK only when it is a
-            # finite integer in int32 range. A non-integral / non-finite / out-of-
-            # range id (e.g. a block index folded from user arithmetic) is left
-            # dynamic so emission preserves its exact value; folding it into the
-            # int32 block_ref field would truncate or wrap it (a miscompile), and
-            # ``int()`` on inf/NaN would raise.
-            if src.instrs[br].op == OPX_CONST and _int32_block_const(src.consts[src.instrs[br].aux]):
-                kind = PLACE_REAL_BLOCK
-                br = <int32_t>(<int64_t>src.consts[src.instrs[br].aux])
-                # An index SCCP folded alongside the block id: baking it here is what lets the flag
-                # re-derivation below see the same constant-index answer a re-marshal would.
-                _bake_const_index(src, &off, &iv)
-                # A pointer's flags are the conservative answer for an unknown target; the fold is
-                # where the target becomes known, so re-derive them rather than dropping them --
-                # emission's address rewrite reads PLACE_RUNTIME_CONST. ``iv < 0`` == constant index.
-                flags = self.dst._folded_block_flags(br, iv < 0)
-            else:
-                # The block id stays a runtime value, but the index still bakes: the pointer
-                # target's flags are the conservative answer either way, so nothing re-derives.
-                _bake_const_index(src, &off, &iv)
-                br = self._emit_ref(br, block)
-        elif _bake_const_index(src, &off, &iv) and kind == PLACE_REAL_BLOCK:
-            # A block id that was static all along, with an index that reached lowering constant
-            # (folded by a pass, or a spelling marshal-in leaves as a value). Flags come from the
-            # place rather than from the block id: nothing about the block changed. The scalar-temp
-            # kind bakes through the same arm and re-derives nothing (there is no block to resolve).
-            flags = src._baked_index_flags(br, flags)
-        if iv >= 0:
-            iv = self._emit_ref(iv, block)
-        return self.dst._add_place(<uint8_t>kind, <uint8_t>flags, br, iv, off)
-
     # -- tree emission -----------------------------------------------------
 
-    def _emit_ref(self, int32_t v, int32_t block):
-        cdef Func src = self.src
-        cdef int32_t op = src.instrs[v].op
-        if op == OPX_CONST:
-            return self.dst._emit(OPX_CONST, src.instrs[v].flags, block, src.instrs[v].aux, [])
-        if op == OPX_UNDEF:
-            return self.dst._emit(OPX_GET, FLAG_PINNED, block, self._get_undef_place(), [])
-        if self.value_temp[v] >= 0:
-            return self.dst._emit(OPX_GET, FLAG_PINNED, block,
-                                  self._scalar_place_of(self.value_temp[v]), [])
-        return self._emit_tree(v, block)
-
-    def _emit_tree(self, int32_t v, int32_t block):
-        cdef Func src = self.src
-        cdef int32_t op = src.instrs[v].op
-        cdef int32_t astart, nargs, k, pid
-        cdef list args
-        if op == OPX_GET:
-            pid = self._new_place(src.instrs[v].aux, block)
-            return self.dst._emit(OPX_GET, src.instrs[v].flags, block, pid, [])
-        astart = src.instrs[v].arg_start
-        nargs = src.instrs[v].nargs
-        args = [self._emit_ref(<int32_t>src.args[astart + k], block) for k in range(nargs)]
-        return self._emit_op(op, src.instrs[v].flags, args, block)
-
-    def _is_dst_const(self, int32_t a, double val):
+    cdef bint _is_dst_const(self, int32_t a, double val) except -1:
         cdef Func dst = self.dst
         if dst.instrs[a].op != OPX_CONST:
             return False
         return dst.consts[dst.instrs[a].aux] == val
 
-    def _dst_const(self, double val, int32_t block):
+    cdef int32_t _dst_const(self, double val, int32_t block) except -1:
         cdef int32_t cid = self.dst._intern_const(val)
         return self.dst._emit(OPX_CONST, FLAG_PURE | FLAG_CONST_IS_INT, block, cid, [])
 
-    def _emit_op(self, int32_t op, int32_t flags, list args, int32_t block):
+    cdef int32_t _emit_op(self, int32_t op, int32_t flags, list args, int32_t block) except -1:
         cdef Func dst = self.dst
         cdef int32_t a0, k, na
         cdef list rest
@@ -2043,115 +1894,6 @@ cdef class _Lower:
             if len(args) == 1:
                 return <int32_t>args[0]
         return self.dst._emit(<uint16_t>op, <uint8_t>flags, block, -1, args)
-
-    def _emit_tree_root(self, int32_t v, int32_t block):
-        cdef Func src = self.src
-        cdef int32_t astart = src.instrs[v].arg_start
-        cdef int32_t nargs = src.instrs[v].nargs
-        cdef int32_t k
-        cdef list args = [self._emit_ref(<int32_t>src.args[astart + k], block) for k in range(nargs)]
-        cdef int32_t r = self.dst._emit(src.instrs[v].op, src.instrs[v].flags, block, -1, args)
-        self.dst.instrs[r].flags = <uint8_t>(self.dst.instrs[r].flags | FLAG_STMT_ROOT)
-
-    # -- phi copies --------------------------------------------------------
-
-    def _make_cycle_temp(self):
-        return self._new_temp(1)
-
-    def _emit_copies(self, int32_t edge, int32_t block):
-        cdef Func src = self.src
-        cdef int32_t d = src.edges[edge].dst
-        cdef int32_t pstart = src.blocks[d].phi_start
-        cdef int32_t pcount = src.blocks[d].phi_count
-        cdef int32_t pi, operand, opnd_op, dtemp, ref, dplace
-        cdef list copies = []
-        for pi in range(pstart, pstart + pcount):
-            if self.value_temp[pi] < 0:
-                continue
-            operand = phi_operand(src, pi, edge, self.edge_pos)
-            opnd_op = src.instrs[operand].op
-            if opnd_op == OPX_CONST:
-                skey = ("c", src.instrs[operand].aux, <int32_t>src.instrs[operand].flags)
-            elif opnd_op == OPX_UNDEF:
-                skey = ("u",)
-            elif self.value_temp[operand] < 0:
-                # Only runtime-constant trees may fold into a phi copy.
-                assert opnd_op != OPX_PHI
-                skey = ("t", operand)
-            else:
-                skey = self.value_temp[operand]
-            dtemp = self.value_temp[pi]
-            copies.append((dtemp, skey))
-        cdef list seq = _seq_parallel_copies(copies, self._make_cycle_temp)
-        for dtemp, skey in seq:
-            dplace = self._scalar_place_of(<int32_t>dtemp)
-            if isinstance(skey, tuple):
-                if skey[0] == "c":
-                    ref = self.dst._emit(OPX_CONST, <int32_t>skey[2], block, <int32_t>skey[1], [])
-                elif skey[0] == "u":
-                    ref = self.dst._emit(OPX_GET, FLAG_PINNED, block, self._get_undef_place(), [])
-                else:
-                    ref = self._emit_tree(<int32_t>skey[1], block)
-            else:
-                ref = self.dst._emit(OPX_GET, FLAG_PINNED, block, self._scalar_place_of(<int32_t>skey), [])
-            self.dst._emit(OPX_SET, FLAG_SIDE_EFFECT | FLAG_PINNED | FLAG_STMT_ROOT, block, dplace, [ref])
-
-    # -- planning + build --------------------------------------------------
-
-    def build(self):
-        cdef Func src = self.src
-        cdef Func dst = self.dst
-        self._analyze()
-
-        dst._copy_pools(src, False)
-        dst.is_ssa = False
-
-        cdef vector[int32_t] copy_edge
-        plan_phi_copies(src, dst, self.edge_pos, copy_edge)
-        cdef int32_t b, i, op, istart, tv, val, pid
-        for b in range(src.n_blocks):
-            istart = dst.n_instrs
-            dst.blocks[b].instr_start = istart
-            dst.blocks[b].phi_start = 0
-            dst.blocks[b].phi_count = 0
-            for i in range(src.blocks[b].instr_start, src.blocks[b].instr_start + src.blocks[b].instr_count):
-                op = src.instrs[i].op
-                if op == OPX_PHI or op == OPX_CONST or op == OPX_UNDEF:
-                    continue
-                if src.instrs[i].flags & FLAG_STMT_ROOT:
-                    if op == OPX_SET:
-                        pid = src.instrs[i].aux
-                        if src.places[pid].kind == PLACE_DYNAMIC_BLOCK or src.places[pid].index_val >= 0:
-                            pid = self._new_place(pid, b)
-                            val = self._emit_ref(<int32_t>src.args[src.instrs[i].arg_start], b)
-                        else:
-                            val = self._emit_ref(<int32_t>src.args[src.instrs[i].arg_start], b)
-                            pid = self._new_place(pid, b)
-                        dst._emit(OPX_SET, src.instrs[i].flags, b, pid, [val])
-                    else:
-                        self._emit_tree_root(i, b)
-                elif self.value_temp[i] >= 0:
-                    val = self._emit_tree(i, b)
-                    dst._emit(OPX_SET, FLAG_SIDE_EFFECT | FLAG_PINNED | FLAG_STMT_ROOT, b,
-                              self._scalar_place_of(self.value_temp[i]), [val])
-            if copy_edge[b] >= 0:
-                self._emit_copies(copy_edge[b], b)
-            tv = src.blocks[b].test_val
-            if tv >= 0:
-                dst.blocks[b].test_val = self._emit_ref(tv, b)
-            else:
-                dst.blocks[b].test_val = -1
-            dst.blocks[b].instr_count = dst.n_instrs - istart
-
-        for b in range(src.n_blocks, dst.n_blocks):
-            dst.blocks[b].instr_start = dst.n_instrs
-            dst.blocks[b].phi_start = 0
-            dst.blocks[b].phi_count = 0
-            self._emit_copies(copy_edge[b], b)
-            dst.blocks[b].test_val = -1
-            dst.blocks[b].instr_count = dst.n_instrs - dst.blocks[b].instr_start
-
-        return dst
 
 
 # --------------------------------------------------------------------------
@@ -2488,7 +2230,7 @@ cdef Func lower_from_ssa(Func func):
     emission (``_Lower``), then final-schedule coalescing, phi-free cfg_cleanup
     (RPO layout), and normalize_switch. Ready for ``allocate_func`` + emission.
     """
-    cdef Func lowered = <Func>_Lower(func).build()
+    cdef Func lowered = _Lower(func).build()
     _coalesce(lowered)
     cdef Func cleaned = cfg_cleanup(lowered, True)
     _normalize_switch(cleaned)

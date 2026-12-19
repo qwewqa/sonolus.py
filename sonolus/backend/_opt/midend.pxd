@@ -31,9 +31,6 @@ cdef Func cfg_cleanup(Func func, bint phi_safe)
 cdef Func build_ssa(Func func)
 cdef Func out_of_ssa(Func func)
 cdef int32_t _MAX_FOLD_DEPTH
-cdef void plan_phi_copies(
-    Func src, Func dst, vector[int32_t]& edge_pos, vector[int32_t]& copy_edge,
-) except *
 
 # Mid-end core round: SCCP -> simplify/GVN ->
 # DCE over the SSA arena, repeated once more when ``allow_repeat`` and anything
@@ -68,3 +65,31 @@ cdef struct ValueUses:
 
 
 cdef void collect_uses(Func src, vector[ValueUses]& uses) except *
+
+
+cdef bint _bake_const_index(Func src, int32_t* off, int32_t* iv) noexcept
+
+
+cdef class _UnSSA:
+    cdef Func src
+    cdef Func dst
+    cdef vector[int32_t] value_temp
+    cdef vector[int32_t] edge_pos
+    cdef bint bake_indices
+    cdef dict array_temp_map
+    cdef dict scalar_place
+    cdef int32_t undef_place
+    cdef int32_t name_counter
+
+    cdef void _analyze(self) except *
+    cdef int32_t _new_temp(self, int32_t size) except -1
+    cdef int32_t _scalar_place_of(self, int32_t temp) except -1
+    cdef int32_t _get_undef_place(self) except -1
+    cdef int32_t _map_array_temp(self, int32_t old) except -1
+    cdef int32_t _new_place(self, int32_t src_pid, int32_t block) except -1
+    cdef int32_t _emit_ref(self, int32_t v, int32_t block) except -1
+    cdef int32_t _emit_tree(self, int32_t v, int32_t block) except -1
+    cdef int32_t _emit_op(self, int32_t op, int32_t flags, list args, int32_t block) except -1
+    cdef void _emit_copies(self, int32_t edge, int32_t block) except *
+    cdef Func build(self)
+    cdef void _emit_tree_root(self, int32_t v, int32_t block) except *

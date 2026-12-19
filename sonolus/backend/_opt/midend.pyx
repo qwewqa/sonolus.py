@@ -167,19 +167,16 @@ from sonolus.backend._opt.ir import marshal_in, register_phase, to_basic_blocks
 
 
 cdef inline bint _int32_block_const(double d) noexcept nogil:
-    # A constant dynamic-block id folds to a static REAL_BLOCK int32 place only when
-    # it is a finite integer in int32 range; the range check precedes the <int64_t>
-    # cast so the cast is always in range (Cython lowers <int32_t>int(double) to a
-    # raw C double->int cast, UB for inf/NaN/out-of-range). Duplicated from lower.pyx
-    # (a cimport would create a midend<->lower cycle).
+    # Test the range before casting. Converting infinity, NaN or an
+    # out-of-range double directly to an integer is undefined.
     return isfinite(d) and -2147483648.0 <= d <= 2147483647.0 and d == <double>(<int64_t>d)
 
 
 cdef inline bint _bake_index_value(double folded_index, int32_t* off, int32_t* iv) noexcept nogil:
-    # Bake a known-constant index into a place's offset, the way marshal-in bakes a literal one
-    # (ir.pyx ``_intern_place``), and report whether it baked. Duplicated from lower.pyx, whose
-    # copy carries the reasoning behind the double-typed bounds and behind leaving an
-    # int32-overflowing sum unbaked where marshal-in refuses it outright.
+    # Match marshal-in for literal indices. Leave an overflowing sum
+    # unbaked (the address is out of range for every Sonolus block).
+    # Compare the sum in doubles, exact for this range. An integer
+    # -2147483648 can parse as unsigned on LLP64 targets.
     cdef int64_t baked_off
     if not _int32_block_const(folded_index):
         return False
@@ -191,7 +188,7 @@ cdef inline bint _bake_index_value(double folded_index, int32_t* off, int32_t* i
     return True
 
 
-cdef inline bint _bake_const_index(Func src, int32_t* off, int32_t* iv) noexcept:
+cdef bint _bake_const_index(Func src, int32_t* off, int32_t* iv) noexcept:
     if iv[0] < 0 or src.instrs[iv[0]].op != OPX_CONST:
         return False
     return _bake_index_value(src.consts[src.instrs[iv[0]].aux], off, iv)
@@ -1534,7 +1531,7 @@ cdef void collect_uses(Func src, vector[ValueUses]& uses) except *:
             _record_use(uses[v], b, pos)
 
 
-cdef void plan_phi_copies(
+cdef void _plan_phi_copies(
     Func src, Func dst, vector[int32_t]& edge_pos, vector[int32_t]& copy_edge,
 ) except *:
     # copy_edge[b] identifies the incoming edge whose phi copies run in
@@ -1583,28 +1580,20 @@ cdef void plan_phi_copies(
 
 
 cdef class _UnSSA:
-    cdef Func src
-    cdef Func dst
-    cdef vector[int32_t] value_temp
-    cdef vector[int32_t] edge_pos
-    # temps / places
-    cdef dict array_temp_map
-    cdef dict scalar_place
-    cdef int32_t undef_temp
-    cdef int32_t undef_place
-    cdef int32_t name_counter
-
+    # The debug path materializes conservatively. Production lowering
+    # specializes _analyze and _emit_op, sharing the emission
+    # order and the placement and sequencing of parallel copies.
     def __cinit__(self, Func src not None):
         self.src = src
         self.dst = Func()
+        self.bake_indices = False
         self.array_temp_map = {}
         self.scalar_place = {}
-        self.undef_temp = -1
         self.undef_place = -1
         self.name_counter = 0
         self.value_temp.resize(src.n_instrs, -1)
 
-    def _analyze(self):
+    cdef void _analyze(self) except *:
         cdef Func src = self.src
         cdef vector[ValueUses] uses
         collect_uses(src, uses)
@@ -1631,12 +1620,12 @@ cdef class _UnSSA:
                         continue
             self.value_temp[i] = self._new_temp(1)
 
-    def _new_temp(self, int32_t size):
+    cdef int32_t _new_temp(self, int32_t size) except -1:
         cdef int32_t tid = self.dst._add_temp(f"s{self.name_counter}", size)
         self.name_counter += 1
         return tid
 
-    def _scalar_place_of(self, int32_t temp):
+    cdef int32_t _scalar_place_of(self, int32_t temp) except -1:
         cached = self.scalar_place.get(temp)
         if cached is not None:
             return <int32_t>cached
@@ -1644,13 +1633,12 @@ cdef class _UnSSA:
         self.scalar_place[temp] = pid
         return pid
 
-    def _get_undef_place(self):
+    cdef int32_t _get_undef_place(self) except -1:
         if self.undef_place < 0:
-            self.undef_temp = self._new_temp(1)
-            self.undef_place = self._scalar_place_of(self.undef_temp)
+            self.undef_place = self._scalar_place_of(self._new_temp(1))
         return self.undef_place
 
-    def _map_array_temp(self, int32_t old):
+    cdef int32_t _map_array_temp(self, int32_t old) except -1:
         cached = self.array_temp_map.get(old)
         if cached is not None:
             return <int32_t>cached
@@ -1658,36 +1646,36 @@ cdef class _UnSSA:
         self.array_temp_map[old] = tid
         return tid
 
-    def _new_place(self, int32_t src_pid, int32_t block):
+    cdef int32_t _new_place(self, int32_t src_pid, int32_t block) except -1:
         cdef Func src = self.src
         cdef int32_t kind = src.places[src_pid].kind
         cdef int32_t flags = src.places[src_pid].flags
         cdef int32_t br = src.places[src_pid].block_ref
         cdef int32_t iv = src.places[src_pid].index_val
         cdef int32_t off = src.places[src_pid].offset
+        # The debug path preserves SSA indices except when resolving a
+        # pointer to a constant block. That fold needs the actual index
+        # to recover the target's runtime-constant and writable flags.
+        cdef bint folded = (kind == PLACE_DYNAMIC_BLOCK and src.instrs[br].op == OPX_CONST
+                            and _int32_block_const(src.consts[src.instrs[br].aux]))
+        if self.bake_indices or folded:
+            if _bake_const_index(src, &off, &iv) and kind == PLACE_REAL_BLOCK:
+                flags = src._baked_index_flags(br, flags)
         if kind == PLACE_TEMP_ARRAY or kind == PLACE_TEMP_SIZE0:
             br = self._map_array_temp(br)
+        elif folded:
+            kind = PLACE_REAL_BLOCK
+            br = <int32_t>(<int64_t>src.consts[src.instrs[br].aux])
+            flags = self.dst._folded_block_flags(br, iv < 0)
         elif kind == PLACE_DYNAMIC_BLOCK:
-            # If SSA collapsed the pointer to a compile-time constant block id
-            # (a scalar temp holding a block id dissolved), lower it to a plain
-            # real-block place -- a non-SSA BasicBlock cannot carry an IRConst as
-            # its block.
-            if src.instrs[br].op == OPX_CONST and _int32_block_const(src.consts[src.instrs[br].aux]):
-                kind = PLACE_REAL_BLOCK
-                br = <int32_t>(<int64_t>src.consts[src.instrs[br].aux])
-                # Bake an index folded alongside the block id, as lower_from_ssa's fold does.
-                _bake_const_index(src, &off, &iv)
-                # Re-derive the now-known target's flags, as lower_from_ssa's fold does.
-                flags = self.dst._folded_block_flags(br, iv < 0)
-            else:
-                br = self._emit_ref(br, block)
+            br = self._emit_ref(br, block)
         if iv >= 0:
             iv = self._emit_ref(iv, block)
         return self.dst._add_place(<uint8_t>kind, <uint8_t>flags, br, iv, off)
 
     # -- tree emission -----------------------------------------------------
 
-    def _emit_ref(self, int32_t v, int32_t block):
+    cdef int32_t _emit_ref(self, int32_t v, int32_t block) except -1:
         # A value in operand position -> a dst instruction id.
         cdef Func src = self.src
         cdef int32_t op = src.instrs[v].op
@@ -1699,7 +1687,7 @@ cdef class _UnSSA:
             return self.dst._emit(OPX_GET, FLAG_PINNED, block, self._scalar_place_of(self.value_temp[v]), [])
         return self._emit_tree(v, block)
 
-    def _emit_tree(self, int32_t v, int32_t block):
+    cdef int32_t _emit_tree(self, int32_t v, int32_t block) except -1:
         # Build v's expression fresh (for a materialized def RHS or an inlined use).
         cdef Func src = self.src
         cdef int32_t op = src.instrs[v].op
@@ -1711,47 +1699,57 @@ cdef class _UnSSA:
         astart = src.instrs[v].arg_start
         nargs = src.instrs[v].nargs
         args = [self._emit_ref(<int32_t>src.args[astart + k], block) for k in range(nargs)]
-        return self.dst._emit(op, src.instrs[v].flags, block, -1, args)
+        return self._emit_op(op, src.instrs[v].flags, args, block)
+
+    cdef int32_t _emit_op(self, int32_t op, int32_t flags, list args, int32_t block) except -1:
+        return self.dst._emit(op, flags, block, -1, args)
 
     # -- phi copies --------------------------------------------------------
 
     def _make_cycle_temp(self):
         return self._new_temp(1)
 
-    def _emit_copies(self, int32_t edge, int32_t block):
+    cdef void _emit_copies(self, int32_t edge, int32_t block) except *:
         cdef Func src = self.src
         cdef int32_t d = src.edges[edge].dst
         cdef int32_t pstart = src.blocks[d].phi_start
         cdef int32_t pcount = src.blocks[d].phi_count
-        cdef int32_t pi, operand, opnd_op, dtemp
+        cdef int32_t pi, operand, opnd_op, dtemp, ref, dplace
         cdef list copies = []
         for pi in range(pstart, pstart + pcount):
+            if self.value_temp[pi] < 0:
+                continue
             operand = phi_operand(src, pi, edge, self.edge_pos)
             opnd_op = src.instrs[operand].op
             if opnd_op == OPX_CONST:
                 skey = ("c", src.instrs[operand].aux, <int32_t>src.instrs[operand].flags)
             elif opnd_op == OPX_UNDEF:
                 skey = ("u",)
+            elif self.value_temp[operand] < 0:
+                # Only runtime-constant trees may fold into a phi copy.
+                assert opnd_op != OPX_PHI
+                skey = ("t", operand)
             else:
                 skey = self.value_temp[operand]
             dtemp = self.value_temp[pi]
             copies.append((dtemp, skey))
         cdef list seq = _seq_parallel_copies(copies, self._make_cycle_temp)
-        cdef int32_t ref, dplace
         for dtemp, skey in seq:
             dplace = self._scalar_place_of(<int32_t>dtemp)
             if isinstance(skey, tuple):
                 if skey[0] == "c":
                     ref = self.dst._emit(OPX_CONST, <int32_t>skey[2], block, <int32_t>skey[1], [])
-                else:
+                elif skey[0] == "u":
                     ref = self.dst._emit(OPX_GET, FLAG_PINNED, block, self._get_undef_place(), [])
+                else:
+                    ref = self._emit_tree(<int32_t>skey[1], block)
             else:
                 ref = self.dst._emit(OPX_GET, FLAG_PINNED, block, self._scalar_place_of(<int32_t>skey), [])
             self.dst._emit(OPX_SET, FLAG_SIDE_EFFECT | FLAG_PINNED | FLAG_STMT_ROOT, block, dplace, [ref])
 
     # -- driver ------------------------------------------------------------
 
-    def build(self):
+    cdef Func build(self):
         cdef Func src = self.src
         cdef Func dst = self.dst
         self._analyze()
@@ -1760,7 +1758,7 @@ cdef class _UnSSA:
         dst.is_ssa = False
 
         cdef vector[int32_t] copy_edge
-        plan_phi_copies(src, dst, self.edge_pos, copy_edge)
+        _plan_phi_copies(src, dst, self.edge_pos, copy_edge)
         cdef int32_t b, i, op, istart, tv, val, pid
         for b in range(src.n_blocks):
             istart = dst.n_instrs
@@ -1806,13 +1804,9 @@ cdef class _UnSSA:
             dst.blocks[b].test_val = -1
             dst.blocks[b].instr_count = dst.n_instrs - dst.blocks[b].instr_start
 
-        # A split can dominate its destination. Restore RPO before a
-        # subsequent SSA pass without running any cleanup rewrites.
-        if dst.n_blocks != src.n_blocks:
-            return _Cleaner(dst, True).rebuild()
         return dst
 
-    def _emit_tree_root(self, int32_t v, int32_t block):
+    cdef void _emit_tree_root(self, int32_t v, int32_t block) except *:
         cdef Func src = self.src
         cdef int32_t astart = src.instrs[v].arg_start
         cdef int32_t nargs = src.instrs[v].nargs
@@ -1824,8 +1818,12 @@ cdef class _UnSSA:
 
 cdef Func out_of_ssa(Func func):
     """Lower an SSA Func back to non-SSA form (naive split-edges + parallel copies)."""
-    cdef _UnSSA u = _UnSSA(func)
-    return <Func>u.build()
+    cdef Func dst = _UnSSA(func).build()
+    # A split can dominate its destination. Restore RPO before a
+    # subsequent SSA pass without running any cleanup rewrites.
+    if dst.n_blocks != func.n_blocks:
+        return _Cleaner(dst, True).rebuild()
+    return dst
 
 
 def run_unssa(entry, mode=None, callback=None):
