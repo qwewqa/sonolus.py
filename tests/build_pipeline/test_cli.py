@@ -195,6 +195,7 @@ def test_profile_json_groups_stages_by_compiled_callback(tmp_path, monkeypatch, 
     try:
         main()
     finally:
+        sys.modules.pop("profilemod_xyz", None)
         sys.setrecursionlimit(limit)
         if gc_enabled:
             gc.enable()
@@ -210,7 +211,10 @@ def test_profile_json_groups_stages_by_compiled_callback(tmp_path, monkeypatch, 
         assert note["ir"] == {}
     else:
         assert note["ir"]["marshal_in"]["blocks"] == note["trace"]["blocks"]
+        assert note["ir"]["marshal_in"]["statement_roots"] == note["trace"]["statements"]
+        assert note["ir"]["marshal_in"]["buffer_bytes"] > 0
         assert note["ir"]["cfg_cleanup"]["instrs"] > 0
+        assert 0 <= note["ir"]["allocate"]["temp_slots"] <= 4096
         assert ("lower" in note["ir"]) == (level != "-O0")
         assert ("if_convert" in note["ir"]) == (level == "-O2")
     for stage, totals in report["stages"].items():

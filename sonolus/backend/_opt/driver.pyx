@@ -18,6 +18,8 @@ registering the pipeline phases (``cfg_cleanup``, ``ssa``, ``unssa``, ``ifconv``
 ``minimal``). For example, ``debug_run(cfg, phases=["cfg_cleanup", "minimal"])`` runs the -O0 pipeline.
 """
 
+from libc.stdint cimport int32_t
+
 from sonolus.backend._opt.ir cimport Func
 from sonolus.backend._opt.midend cimport build_ssa, cfg_cleanup, midend_round, midend_standard, out_of_ssa
 from sonolus.backend._opt.analysis cimport compute_dominators
@@ -139,6 +141,8 @@ cdef Func _pipeline(object entry, int level, object mode, object callback, bint 
     minimal, post-lower_from_ssa (temps unallocated) for fast/standard.
     """
     cdef bint prof = _prof.enabled
+    cdef int32_t slots = 0
+    cdef int32_t* temp_slots = &slots if prof else NULL
     cdef long long t0 = 0
     # Reuse one local so a replaced arena can be reclaimed immediately.
     cdef Func func
@@ -157,8 +161,8 @@ cdef Func _pipeline(object entry, int level, object mode, object callback, bint 
     if level == LEVEL_MINIMAL:
         if allocate:
             if prof: t0 = _prof.now_ns()
-            allocate_func(func, ALLOC_MINIMAL)
-            if prof: _prof.record("allocate", _prof.now_ns() - t0)
+            allocate_func(func, ALLOC_MINIMAL, temp_slots)
+            if prof: _prof.record("allocate", _prof.now_ns() - t0, func, temp_slots=slots)
             if _TRACE:
                 _trace_dump(func, "allocate(minimal)")
         return func
@@ -192,11 +196,11 @@ cdef Func _pipeline(object entry, int level, object mode, object callback, bint 
         _trace_dump(func, "lower_from_ssa")
     if allocate:
         if prof: t0 = _prof.now_ns()
-        allocate_func(func, ALLOC_TRY_BUMP if level == LEVEL_FAST else ALLOC_PACKING)
+        allocate_func(func, ALLOC_TRY_BUMP if level == LEVEL_FAST else ALLOC_PACKING, temp_slots)
         fuse_rmw(func)
         fuse_copy(func)
         fuse_store_results(func)
-        if prof: _prof.record("allocate", _prof.now_ns() - t0)
+        if prof: _prof.record("allocate", _prof.now_ns() - t0, func, temp_slots=slots)
         if _TRACE:
             strategy = "try_bump" if level == LEVEL_FAST else "packing"
             _trace_dump(func, f"allocate({strategy})+fuse_rmw+fuse_copy+fuse_store_results")

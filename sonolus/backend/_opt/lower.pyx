@@ -795,7 +795,7 @@ cdef void _rewrite_places(Func func, int32_t* temp_offset) except *:
 # Driver.
 # --------------------------------------------------------------------------
 
-cdef void allocate_func(Func func, int32_t strategy) except *:
+cdef void allocate_func(Func func, int32_t strategy, int32_t* temp_slots=NULL) except *:
     cdef int32_t n_temps = func.n_temps
     cdef int32_t* temp_offset = <int32_t*>malloc(<size_t>(n_temps if n_temps > 0 else 1) * sizeof(int32_t))
     if temp_offset == NULL:
@@ -815,6 +815,11 @@ cdef void allocate_func(Func func, int32_t strategy) except *:
         else:
             raise ValueError(f"Unknown allocation strategy code {strategy}")
         _rewrite_places(func, temp_offset)
+        if temp_slots != NULL:
+            # Copy preferences can change offsets after packing.
+            temp_slots[0] = 0
+            for t in range(n_temps):
+                temp_slots[0] = max(temp_slots[0], temp_offset[t] + func.temps[t].size)
     finally:
         free(temp_offset)
 

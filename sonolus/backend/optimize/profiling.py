@@ -77,7 +77,7 @@ def now_ns() -> int:
     return perf_counter_ns()
 
 
-def record(name: str, ns: int, arena=None) -> None:
+def record(name: str, ns: int, arena=None, *, temp_slots: int | None = None) -> None:
     """Add a `ns`-nanosecond sample to stage `name`."""
     entry = _stages.get(name)
     if entry is None:
@@ -89,7 +89,10 @@ def record(name: str, ns: int, arena=None) -> None:
         stages = _current["stages"]
         stages[name] = stages.get(name, 0) + ns
         if arena is not None:
-            _current["ir"][name] = arena.stats()
+            stats = arena.stats()
+            if temp_slots is not None:
+                stats["temp_slots"] = temp_slots
+            _current["ir"][name] = stats
 
 
 def snapshot() -> dict[str, dict[str, int]]:

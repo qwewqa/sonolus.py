@@ -58,7 +58,7 @@ sonolus-py schema [module]
 | `--play`/`--watch`/`--preview`/`--tutorial` | all by default | Restrict built/checked components to those given. |
 | `-v`, `--verbose` | off | Print full compilation tracebacks. |
 | `--profile` | off | Print a per-stage compile timing summary to stderr. Not available for `dev`. |
-| `--profile-json PATH` | | Write stage and callback profiles to a JSON file and print the summary. Unavailable for `dev`. |
+| `--profile-json PATH` | | Write stage and callback profiles as JSON and print the summary. Unavailable for `dev`. |
 
 `check` takes the `-O` options for compatibility with `build` and `dev`, but ignores them.
 
@@ -84,10 +84,20 @@ Each entry covers one compiled callback. Derived archetypes share the entry for 
 Global callbacks have a null `archetype`. The `stages` values in each entry are nanoseconds and `total_ns`
 is their sum. Importing the project, registering nodes and packaging the engine take additional time.
 
-Use `trace` to see how many blocks, edges and statements the frontend reached. Compare the instruction
-and block counts in `ir` before and after optimization to see where a callback grows. These counts describe
-the compiler's intermediate representation. Runtime cost depends on which paths the engine executes.
+Use `trace` to see how many blocks, edges and statements the frontend reached. Even a build with
+`--play` can include callbacks from the default Watch and Tutorial implementations.
 `check --profile-json` only traces callbacks, so its `ir` entries are empty.
+
+Compare the intermediate representation in `ir` across stages to see where a callback grows.
+
+- `instrs` counts all instructions in the arena, including operands and any instructions left unused
+  by a rewrite. `statement_roots` counts instructions marked as top-level statements.
+- `buffer_bytes` measures the capacity of the arena's seven main buffers in bytes. It excludes other
+  arenas, lookup tables, scratch space and Python objects.
+- `allocate` includes the final instruction fusions at `-O1` and `-O2`. Its `temp_slots` field gives the
+  number of slots from zero through the highest slot reserved. Gaps and unused array elements count.
+
+Runtime cost depends on which paths the engine executes.
 
 ## Programmatic usage
 Most of the same functionality is available as methods on [`Project`][sonolus.script.project.Project]:
