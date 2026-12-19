@@ -2265,9 +2265,9 @@ cdef Func lower_from_ssa(Func func):
 # runtime folds it); a reference to a value defined ABOVE/IN P (not in the arm)
 # costs 3 (it is an independent temp/foldable); an arm-defined pure op costs
 # 1 + sum(children), saturating past the budget. A direct side (no arm) is a
-# single leaf (<= 3), always within budget. Both walks are depth-bounded, so every
-# FLAG_MUST_FOLD tree a conversion creates stays within ~(_MAX_FOLD_DEPTH +
-# IFCONV_ARM_BUDGET) -- the bound _Lower._analyze's depth-cap exemption relies on.
+# single leaf (<= 3), always within budget. The RTC depth limit and arm budget
+# bound FLAG_MUST_FOLD trees to about _MAX_FOLD_DEPTH + IFCONV_ARM_BUDGET
+# levels. Lowering relies on this when it exempts them from the depth cap.
 #
 # TRANSFORM (fresh SSA arena rebuild): the select ``If`` is created at the END of
 # P; every arm instr is MOVED into P (pure => relocation legal; P dominates the
@@ -2306,93 +2306,48 @@ cdef class _IfConv:
     cdef Func src
     cdef vector[int32_t] counts
     cdef vector[int32_t] edge_pos
-    cdef vector[uint8_t] use_count
-    cdef list rtc_memo       # per value -> runtime-constant tri-state (None unknown)
+    cdef vector[ValueUses] uses
+    cdef vector[int32_t] rtc_depth
 
     def __cinit__(self, Func src):
         self.src = src
         index_incoming_edges(src, self.counts, self.edge_pos)
-        self.rtc_memo = [None] * src.n_instrs
-        self._count_uses()
+        collect_uses(src, self.uses)
+        self._measure_constants()
 
-    cdef inline void _record_use(self, int32_t v) noexcept:
-        # An arm instruction can be dead, single-use or shared.
-        if self.use_count[v] < 2:
-            self.use_count[v] += 1
-
-    cdef void _count_uses(self) except *:
+    cdef void _measure_constants(self) except *:
+        # A constant subtree costs one, but must still fit the depth
+        # budget when embedded in a larger tree. Caching just a boolean
+        # would let an earlier query hide the depth of a shared prefix.
         cdef Func src = self.src
-        cdef int32_t ni = src.n_instrs
-        cdef int32_t i, op, astart, nargs, k, pid, b
-        self.use_count.resize(ni)
-        for i in range(ni):
-            op = src.instrs[i].op
-            if op == OPX_CONST or op == OPX_UNDEF:
-                continue
-            astart = src.instrs[i].arg_start
-            nargs = src.instrs[i].nargs
-            for k in range(nargs):
-                self._record_use(<int32_t>src.args[astart + k])
-            if op == OPX_GET or op == OPX_SET:
-                pid = src.instrs[i].aux
-                if src.places[pid].kind == PLACE_DYNAMIC_BLOCK:
-                    self._record_use(src.places[pid].block_ref)
-                if src.places[pid].index_val >= 0:
-                    self._record_use(src.places[pid].index_val)
-        for b in range(src.n_blocks):
-            if src.blocks[b].test_val >= 0:
-                self._record_use(src.blocks[b].test_val)
+        cdef int32_t i, k, depth, child
+        cdef Instr* ins
+        self.rtc_depth.resize(src.n_instrs)
+        for i in range(src.n_instrs):
+            ins = &src.instrs[i]
+            if ins.op == OPX_CONST:
+                self.rtc_depth[i] = 1
+            elif ins.op == OPX_GET:
+                if src.places[ins.aux].flags & PLACE_RUNTIME_CONST:
+                    self.rtc_depth[i] = 1
+            elif ins.op < OP_RUNTIME_COUNT and ins.flags & FLAG_PURE:
+                depth = 1
+                for k in range(ins.nargs):
+                    child = self.rtc_depth[src.args[ins.arg_start + k]]
+                    if child == 0 or child >= _MAX_FOLD_DEPTH:
+                        break
+                    depth = max(depth, child + 1)
+                else:
+                    self.rtc_depth[i] = depth
 
-    # -- analyses ----------------------------------------------------------
-
-    def _is_rtc(self, int32_t v, int32_t depth_left):
-        # Runtime-constant tree: pure ops over OPX_CONST + PLACE_RUNTIME_CONST reads.
-        # Terminates at phi/undef (returns False). ``depth_left`` bounds the C-stack
-        # recursion and guarantees termination on the one cyclic shape SSA permits
-        # (an uninitialized self-referential loop variable): a deeper-than-budget
-        # subtree classifies as NOT runtime-constant. Memoized, except results hit
-        # by an exhausted budget; an ancestor's False may still be memoized and can
-        # poison a later (even cross-diamond) query into rejecting a conversion --
-        # perf-only collateral on deeper-than-cap graphs, never unsound.
-        cached = self.rtc_memo[v]
-        if cached is not None:
-            return <bint>cached
-        if depth_left <= 0:
-            return False  # budget-dependent -> deliberately NOT memoized
-        cdef Func src = self.src
-        cdef int32_t op = src.instrs[v].op
-        cdef int32_t astart, nargs, k, o
-        cdef bint r
-        if op == OPX_CONST:
-            r = True
-        elif op == OPX_GET:
-            r = (src.places[src.instrs[v].aux].flags & PLACE_RUNTIME_CONST) != 0
-        elif op < OP_RUNTIME_COUNT and (src.instrs[v].flags & FLAG_PURE):
-            r = True
-            astart = src.instrs[v].arg_start
-            nargs = src.instrs[v].nargs
-            for k in range(nargs):
-                o = <int32_t>src.args[astart + k]
-                if not self._is_rtc(o, depth_left - 1):
-                    r = False
-                    break
-        else:
-            r = False
-        self.rtc_memo[v] = r
-        return r
-
-    def _arm_cost(self, int32_t v, int32_t arm_block, int32_t budget):
+    cdef int32_t _arm_cost(self, int32_t v, int32_t arm_block, int32_t budget) except -1:
         # Effective runtime cost of the folded arm tree rooted at v, SATURATING at
         # the budget: exact when the true cost is <= budget, else some value
         # > budget (callers only test "> budget"). Saturation also bounds this
         # recursion at ~budget frames.
         cdef Func src = self.src
-        cdef int32_t op, astart, nargs, k
-        cdef int32_t r
-        if self._is_rtc(v, _MAX_FOLD_DEPTH):
-            return 1
-        op = src.instrs[v].op
-        if op == OPX_CONST:
+        cdef int32_t astart, nargs, k, r
+        if self.rtc_depth[v]:
             return 1
         if src.instrs[v].block != arm_block:
             return 3  # a value defined above/in P: an independent temp/foldable leaf.
@@ -2403,7 +2358,7 @@ cdef class _IfConv:
         for k in range(nargs):
             if r > budget:
                 return r  # saturated: already over budget, the caller rejects.
-            r += <int32_t>self._arm_cost(<int32_t>src.args[astart + k], arm_block, budget - r)
+            r += self._arm_cost(<int32_t>src.args[astart + k], arm_block, budget - r)
         return r
 
     cdef bint _arm_legal_op(self, int32_t i):
@@ -2437,7 +2392,7 @@ cdef class _IfConv:
                 continue  # pure, freely duplicable, multi-use OK.
             if not self._arm_legal_op(i):
                 return False
-            if self.use_count[i] > 1:
+            if self.uses[i].count > 1:
                 return False  # must be single-use (a pure tree, not a shared DAG).
         return True
 
@@ -2503,10 +2458,10 @@ cdef class _IfConv:
         jpc = src.blocks[j].phi_count
         for phi in range(jps, jps + jpc):
             operand = phi_operand(src, phi, ejt, self.edge_pos)
-            if <int32_t>self._arm_cost(operand, arm_t, budget) > budget:
+            if self._arm_cost(operand, arm_t, budget) > budget:
                 return None
             operand = phi_operand(src, phi, ejf, self.edge_pos)
-            if <int32_t>self._arm_cost(operand, arm_f, budget) > budget:
+            if self._arm_cost(operand, arm_f, budget) > budget:
                 return None
 
         cdef _Conversion conv = _Conversion()
@@ -2695,7 +2650,7 @@ cdef class _IfConv:
                             arg += 1
                     else:
                         arg = copy_ssa_value(dst, src, ni, i, k, arg, newidx, places, None, False)
-                        if s != b and src.instrs[i].op < OP_RUNTIME_COUNT and self.use_count[i] == 1:
+                        if s != b and src.instrs[i].op < OP_RUNTIME_COUNT and self.uses[i].count == 1:
                             dst.instrs[ni].flags |= FLAG_MUST_FOLD
                     ni += 1
             if conv is None:

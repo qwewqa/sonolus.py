@@ -293,6 +293,26 @@ def test_deep_runtime_constant_arm_rejected_and_pipeline_bounded():
         assert std_log == ref_log
 
 
+@pytest.mark.parametrize("direct_case", [None, 0])
+def test_if_conversion_counts_the_depth_of_a_shared_constant_prefix(direct_case):
+    # Both halves fit alone. The direct arm uses the prefix, and the other
+    # arm extends it past the cap, whichever arm the cost check visits first.
+    value = BlockPlace(TempBlock("value", 1), 0)
+    head = BasicBlock(
+        statements=[IRSet(value, IRGet(BlockPlace(PlayBlock.EngineRom, 0)))],
+        test=IRGet(BlockPlace(_SEED_BLOCK, 3)),
+    )
+    head.statements.extend(IRSet(value, IRPureInstr(Op.Sin, [IRGet(value)])) for _ in range(512))
+    arm = BasicBlock(statements=[IRSet(value, IRPureInstr(Op.Cos, [IRGet(value)])) for _ in range(512)])
+    join = BasicBlock(statements=[IRInstr(Op.DebugLog, [IRGet(value)]) for _ in range(2)])
+    head.connect_to(join, direct_case)
+    head.connect_to(arm, 0 if direct_case is None else None)
+    arm.connect_to(join, None)
+
+    _, conversions = lower.run_ifconv_counted(head, Mode.PLAY, "updateSequential")
+    assert conversions == 0
+
+
 def test_if_convert_walks_alone_are_depth_bounded():
     # if_convert's own _is_rtc/_arm_cost recursion used to overflow the C stack at
     # arm depth ~8000 even before any conversion decision; probe it above that.
