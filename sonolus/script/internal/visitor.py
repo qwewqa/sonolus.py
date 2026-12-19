@@ -1961,7 +1961,7 @@ class Visitor(ast.NodeVisitor):
         set_ctx(Context.meet([ctx_true, ctx_false]))
         if not ctx().live:
             return validate_value(None)
-        return ctx().scope.get_value(res_name)
+        return ctx().scope.take_value(res_name)
 
     def visit_Dict(self, node):
         from sonolus.script.internal.dict_impl import DictImpl
@@ -2135,12 +2135,6 @@ class Visitor(ast.NodeVisitor):
             if isinstance(op, ast.Is):
                 return Num._accept_(l_val._is_py_() and l_val._as_py_() is None)
             return Num._accept_(not (l_val._is_py_() and l_val._as_py_() is None))
-        result = None
-        reflected_name = rcomp_ops.get(type(op))
-        right_has_priority = reflected_name is not None and _is_strict_subclass(l_val, r_val)
-        right_method = (
-            self._real_method(r_val, reflected_name) if reflected_name is not None else _SPECIAL_METHOD_MISSING
-        )
         if (
             type(l_val) is Num
             and type(r_val) is Num
@@ -2149,8 +2143,14 @@ class Visitor(ast.NodeVisitor):
         ):
             # Num comparison operators never return NotImplemented for Num operands.
             self.active_ctx = active_ctx
-            result = getattr(l_val, comp_fn_name)(r_val)
-        elif right_has_priority and right_method is not _SPECIAL_METHOD_MISSING:
+            return getattr(l_val, comp_fn_name)(r_val)
+        result = None
+        reflected_name = rcomp_ops.get(type(op))
+        right_has_priority = reflected_name is not None and _is_strict_subclass(l_val, r_val)
+        right_method = (
+            self._real_method(r_val, reflected_name) if reflected_name is not None else _SPECIAL_METHOD_MISSING
+        )
+        if right_has_priority and right_method is not _SPECIAL_METHOD_MISSING:
             result = self.handle_call(node, right_method, l_val)
         left_method = self._real_method(l_val, comp_ops[type(op)]) if type(op) in comp_ops else _SPECIAL_METHOD_MISSING
         if (result is None or self.is_not_implemented(result)) and left_method is not _SPECIAL_METHOD_MISSING:
@@ -2182,6 +2182,13 @@ class Visitor(ast.NodeVisitor):
         return result
 
     def visit_Compare(self, node):
+        if len(node.ops) == 1 and not isinstance(node.ops[0], ast.In | ast.NotIn):
+            l_val = self.visit(node.left)
+            if not ctx().live:
+                return validate_value(None)
+            r_val = self.visit(node.comparators[0])
+            return self.handle_comparison(node, node.ops[0], l_val, r_val)
+
         result_name = self.new_name("compare")
         ctx().scope.set_value(result_name, Num._accept_(0))
         l_val = self.visit(node.left)
@@ -2194,8 +2201,6 @@ class Visitor(ast.NodeVisitor):
                 break
             inverted = isinstance(op, ast.NotIn)
             raw_result = self.handle_comparison(node, op, l_val, r_val)
-            if len(node.ops) == 1 and not isinstance(op, ast.In | ast.NotIn):
-                return raw_result
             if isinstance(op, ast.In | ast.NotIn):
                 result = (
                     self.convert_to_boolean_num(node, raw_result)
@@ -2226,7 +2231,7 @@ class Visitor(ast.NodeVisitor):
                 l_val = r_val
         last_ctx = ctx()
         set_ctx(Context.meet([last_ctx, *false_ctxs]))
-        return ctx().scope.get_value(result_name)
+        return ctx().scope.take_value(result_name)
 
     def visit_Call(self, node):
         from sonolus.script.internal.dict_impl import DictImpl
@@ -2459,9 +2464,7 @@ class Visitor(ast.NodeVisitor):
         ctx_false = ctx()
 
         set_ctx(Context.meet([ctx_true, ctx_false]))
-        if l_val._is_py_() and r_val._is_py_():
-            return Num._accept_(l_val._as_py_() and r_val._as_py_())
-        return ctx().scope.get_value(res_name)
+        return ctx().scope.take_value(res_name)
 
     def handle_or(self, l_val: Value, r_expr: ast.expr) -> Value:
         ctx_init = ctx()
@@ -2486,9 +2489,7 @@ class Visitor(ast.NodeVisitor):
         ctx_false = ctx()
 
         set_ctx(Context.meet([ctx_true, ctx_false]))
-        if l_val._is_py_() and r_val._is_py_():
-            return Num._accept_(l_val._as_py_() or r_val._as_py_())
-        return ctx().scope.get_value(res_name)
+        return ctx().scope.take_value(res_name)
 
     def generic_visit(self, node):
         if isinstance(node, ast.stmt | ast.expr):

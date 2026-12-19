@@ -738,6 +738,12 @@ class Scope:
             case EmptyBinding():
                 raise RuntimeError(f"Binding '{name}' is not defined")
 
+    def take_value(self, name: str) -> Value:
+        """Read a private expression result once so later branches do not keep copying it."""
+        value = self.get_value(name)
+        self.delete_binding(name)
+        return value
+
     def set_value(self, name: str, value: Any):
         if isinstance(value, Value):
             self.bindings[name] = ValueBinding(value)

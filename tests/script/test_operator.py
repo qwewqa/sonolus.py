@@ -568,6 +568,15 @@ def test_standalone_comparison_returns_record_result():
     assert run_and_validate(fn) == 3
 
 
+@pytest.mark.parametrize(("gate", "expected"), [(0, 1), (2, 4), (4, 3)])
+def test_chained_comparison_merges_assignments_only_on_evaluated_paths(gate, expected):
+    def fn():
+        ok = (x := 1) < Array(gate)[0] < (x := 3)
+        return x + ok
+
+    assert run_and_validate(fn) == expected
+
+
 def test_eq_not_implemented():
     def fn():
         x = EqNotImplemented()
