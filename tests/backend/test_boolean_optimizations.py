@@ -398,6 +398,18 @@ def test_select_keeps_negative_zero_result_arms(level, negative_arm):
 
 
 @pytest.mark.parametrize("level", LEVELS)
+@pytest.mark.parametrize("negative_first", [False, True])
+def test_and_returns_the_first_zero_with_its_sign(level, negative_first):
+    negative_zero = IRPureInstr(Op.Negate, [IRConst(0)])
+    args = [negative_zero, _not(_read())] if negative_first else [_not(_read()), negative_zero]
+    node = optimize_and_finalize(BasicBlock(statements=[_log(IRPureInstr(Op.And, args))]), level)
+    for x in [0, 1]:
+        result = _run(node, [x]).log[0]
+        assert result == 0
+        assert math.copysign(1, result) == (-1 if negative_first or not x else 1)
+
+
+@pytest.mark.parametrize("level", LEVELS)
 def test_boolean_select_over_negative_zero_phi_returns_positive_zero(level):
     value = BlockPlace(TempBlock("signed_boolean", 1), 0)
     entry = BasicBlock(test=_read())
