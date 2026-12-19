@@ -2434,36 +2434,6 @@ cdef class _SCCP:
 
     # -- iterative RPO over the surviving (executable) subgraph ------------
 
-    def _rpo(self, list succ):
-        # Iterative DFS postorder, reversed. Avoids negative list indexing (broken
-        # under release-mode wraparound=False) via explicit parallel stacks.
-        cdef Func f = self.f
-        cdef int32_t entry = f.entry_block
-        cdef int32_t node, idx, ch, depth
-        visited = [False] * f.n_blocks
-        order = []
-        node_stack = [entry]
-        idx_stack = [0]
-        visited[entry] = True
-        while node_stack:
-            depth = len(node_stack) - 1
-            node = <int32_t>node_stack[depth]
-            idx = <int32_t>idx_stack[depth]
-            slist = <list>succ[node]
-            if idx < len(slist):
-                idx_stack[depth] = idx + 1
-                ch = <int32_t>slist[idx]
-                if not <bint>visited[ch]:
-                    visited[ch] = True
-                    node_stack.append(ch)
-                    idx_stack.append(0)
-            else:
-                order.append(node)
-                node_stack.pop()
-                idx_stack.pop()
-        order.reverse()
-        return order
-
     # -- build the rebuild decisions from the fixpoint ---------------------
 
     def decisions(self):
@@ -2492,7 +2462,7 @@ cdef class _SCCP:
                         items.append((0, f.edges[e].cond, f.edges[e].dst))
             items.sort()
             succ[b] = [it[2] for it in items]
-        order = self._rpo(succ)
+        order = _reverse_postorder(succ, f.entry_block)
         # Const-valued value instrs become OPX_CONST (their uses see the const).
         const_override = {}
         for b in order:
@@ -3006,7 +2976,9 @@ def _collapse_trivial_phis(Func f):
                 operand = <int32_t>f.args[f.instrs[p].arg_start]
                 if operand == p:
                     continue  # self-referential single operand: not a copy
-                subst[p] = operand
+                # The sole predecessor dominates this block. Resolve its
+                # copies now so a chain of pruned diamonds stays linear.
+                subst[p] = _resolve(subst, operand)
     if subst:
         _apply_subst(f, subst)
         return (f, True)
@@ -3195,25 +3167,31 @@ def _canon_branch_not(Func f):
 # --------------------------------------------------------------------------
 
 
-def _dce_rpo(list succ, int32_t entry):
+cdef list _reverse_postorder(list succ, int32_t entry):
+    cdef int32_t node, idx, ch, depth
     visited = [False] * len(succ)
-    post = []
-    stack = [(entry, 0)]
+    order = []
+    node_stack = [entry]
+    idx_stack = [0]
     visited[entry] = True
-    cdef int32_t b, k, ch
-    while stack:
-        b, k = stack[len(stack) - 1]
-        if k < len(<list>succ[b]):
-            stack[len(stack) - 1] = (b, k + 1)
-            ch = <int32_t>succ[b][k]
+    while node_stack:
+        depth = len(node_stack) - 1
+        node = <int32_t>node_stack[depth]
+        idx = <int32_t>idx_stack[depth]
+        slist = <list>succ[node]
+        if idx < len(slist):
+            idx_stack[depth] = idx + 1
+            ch = <int32_t>slist[idx]
             if not <bint>visited[ch]:
                 visited[ch] = True
-                stack.append((ch, 0))
+                node_stack.append(ch)
+                idx_stack.append(0)
         else:
-            post.append(b)
-            stack.pop()
-    post.reverse()
-    return post
+            order.append(node)
+            node_stack.pop()
+            idx_stack.pop()
+    order.reverse()
+    return order
 
 
 def _dce_finite_component(Func f, list component, list incoming, list succ):
@@ -3374,7 +3352,7 @@ def _dce_control_info(Func f):
         if <bint>implicit_exit[b]:
             succ[b].append(nb)
             pred[nb].append(b)
-    reverse_rpo = _dce_rpo(pred, nb)
+    reverse_rpo = _reverse_postorder(pred, nb)
     rank = [-1] * (nb + 1)
     for b in range(len(reverse_rpo)):
         rank[<int32_t>reverse_rpo[b]] = b
@@ -3383,6 +3361,7 @@ def _dce_control_info(Func f):
     changed = True
     while changed:
         changed = False
+        last_source = [-1] * (nb + 1)
         for b in reverse_rpo:
             if b == nb:
                 continue
@@ -3395,9 +3374,14 @@ def _dce_control_info(Func f):
                     continue
                 q = a
                 while p != q:
-                    while <int32_t>rank[p] > <int32_t>rank[q]:
+                    if <int32_t>rank[p] > <int32_t>rank[q]:
                         p = <int32_t>postdom[p]
-                    while <int32_t>rank[q] > <int32_t>rank[p]:
+                    elif <int32_t>last_source[q] == b:
+                        # An earlier successor of b already took this path.
+                        # Its meet put p at or above q, and p only moves up.
+                        break
+                    else:
+                        last_source[q] = b
                         q = <int32_t>postdom[q]
             if p >= 0 and p != <int32_t>postdom[b]:
                 postdom[b] = p
@@ -3408,7 +3392,12 @@ def _dce_control_info(Func f):
         for a in <list>succ[b]:
             runner = a
             while runner != stop and runner != nb:
-                control[runner].append(b)
+                # Paths from different successors share the suffix from
+                # their first common postdominator to stop.
+                deps = <list>control[runner]
+                if deps and <int32_t>deps[len(deps) - 1] == b:
+                    break
+                deps.append(b)
                 runner = <int32_t>postdom[runner]
     return control, cycle_roots, rank, incoming
 
@@ -3519,7 +3508,7 @@ def _run_dce(Func f):
             for e in range(es, es + ec):
                 edges[e] = _KEEP_EDGE
                 (<list>succ[b]).append(f.edges[e].dst)
-    order = _dce_rpo(succ, f.entry_block)
+    order = _reverse_postorder(succ, f.entry_block)
     if not changed and len(order) == nb and False not in live:
         return (f, False)
     newf = _build_compacted(f, order, live, None, edges)
