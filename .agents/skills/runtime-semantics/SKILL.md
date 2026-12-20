@@ -29,8 +29,8 @@ implementation.
 ## The runtime computes in 32-bit floats
 
 The runtime uses f32. The default interpreter and fold kernels use f64, so they can agree on the wrong branch.
-`Float32Interpreter` in `tests/backend/_float32.py` rounds scalar results and memory accesses for tests such as
-`test_rewrite_switch.py`. It does not round every intermediate within an op. Check those steps explicitly and
+`Float32Interpreter` in `tests/backend/_float32.py` rounds scalar results, memory accesses and each step of a
+variadic reduction. It does not round every intermediate within an op. Check those steps explicitly and
 keep the range checks in the optimizer.
 
 Guards currently in place:
@@ -49,6 +49,9 @@ to transform is always f32-safe, so returning nothing is the right answer whenev
 
 If you add a transformation that turns one arithmetic form into another, ask whether it is exact in f32, not just
 in f64. `numtools.py` has a `2**24` check of the same kind on the frontend side.
+
+To preserve arithmetic grouping, flatten only a matching operation in the first operand of a left fold.
+For example, `Add(a, Add(b, c))` can round differently from `Add(a, b, c)`.
 
 Use the [Num contract](../../../docs/concepts/types.md#num) when simplifying arithmetic. For example, SCCP
 can replace `0 * x` with positive zero before it knows `x`. The interpreter and fold kernels still exercise

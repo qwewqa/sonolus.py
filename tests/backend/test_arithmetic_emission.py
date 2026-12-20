@@ -1,11 +1,9 @@
 """Left-fold arithmetic emission with runtime-constant and effect boundaries."""
 
-import operator
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-import numpy as np
 import pytest
 from sonolus.backend._opt.lower import run_store_results  # ruff: ignore[import-private-name]
 
@@ -26,10 +24,10 @@ from sonolus.backend.optimize import (
 )
 from sonolus.backend.optimize.flow import BasicBlock
 from sonolus.backend.place import BlockPlace, TempBlock
+from tests.backend._float32 import Float32Interpreter
 
 _LEVELS = [MINIMAL_PASSES, FAST_PASSES, STANDARD_PASSES]
 _LEFT_FOLDS = [Op.Add, Op.Subtract, Op.Multiply, Op.Divide, Op.Power, Op.Mod, Op.Rem]
-_BINARY = {Op.Subtract: operator.sub, Op.Divide: operator.truediv, Op.Power: operator.pow}
 _INPUT, _OUTPUT = 500, 501
 
 
@@ -74,28 +72,15 @@ def _both_paths(cfg, level, config=None):
     return direct, exported
 
 
-class _F32Interpreter(Interpreter):
-    def run(self, node):
-        if isinstance(node, FunctionNode) and node.func in _BINARY:
-            values = [np.float32(self.run(arg)) for arg in node.args]
-            value = values[0]
-            for other in values[1:]:
-                value = np.float32(_BINARY[node.func](value, other))
-            return value
-        return super().run(node)
-
-
 @pytest.mark.parametrize("level", _LEVELS)
 @pytest.mark.parametrize(
     ("op", "values", "expected"),
     [
-        (Op.Subtract, [2**24, -1, 2**24], np.float32(0)),
-        (Op.Divide, [1, 3, 7], np.float32(np.float32(1) / np.float32(3)) / np.float32(7)),
-        (
-            Op.Power,
-            [1 + 2**-23, 3, 5],
-            np.float32(np.float32(1 + 2**-23) ** np.float32(3)) ** np.float32(5),
-        ),
+        (Op.Add, [2**24, 1, -(2**24)], 0),
+        (Op.Subtract, [2**24, -1, 2**24], 0),
+        (Op.Multiply, [0.1, 0.1, 100], 1 + 2**-23),
+        (Op.Divide, [0.63, 0.7, 0.9], 1 + 2**-23),
+        (Op.Power, [2, 0.5, 2], 2 - 2**-23),
     ],
 )
 def test_left_chain_preserves_each_f32_rounding_step(level, op, values, expected):
@@ -103,16 +88,24 @@ def test_left_chain_preserves_each_f32_rounding_step(level, op, values, expected
     for node in _both_paths(_log_cfg(expression), level):
         arithmetic = _find(node, Op.DebugLog)[0].args[0]
         assert arithmetic == FunctionNode(op, (FunctionNode(Op.Get, (_INPUT, 0)), *values[1:]))
-        interpreter = _F32Interpreter()
-        interpreter.blocks[_INPUT] = values
+        interpreter = Float32Interpreter()
+        interpreter.blocks[_INPUT] = [values[0]]
         interpreter.run(node)
-        assert np.float32(interpreter.log[0]).view(np.uint32) == expected.view(np.uint32)
+        assert interpreter.log == [expected]
 
 
 @pytest.mark.parametrize("level", _LEVELS)
 @pytest.mark.parametrize(
     ("op", "values", "expected"),
-    [(Op.Subtract, [20, 8, 2], 14), (Op.Divide, [24, 6, 2], 8), (Op.Power, [2, 3, 2], 512)],
+    [
+        (Op.Add, [1, 1e20, -1e20], 1),
+        (Op.Subtract, [20, 8, 2], 14),
+        (Op.Multiply, [0.1, 0.1, 100], 1),
+        (Op.Divide, [24, 6, 2], 8),
+        (Op.Power, [2, 3, 2], 512),
+        (Op.Mod, [17, 12, 5], 1),
+        (Op.Rem, [17, 12, 5], 1),
+    ],
 )
 def test_right_nested_arithmetic_keeps_its_grouping(level, op, values, expected):
     expression = IRPureInstr(op, [_read(0), IRPureInstr(op, [_read(1), _read(2)])])

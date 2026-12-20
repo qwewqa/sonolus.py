@@ -19,6 +19,14 @@ def test_num_basic():
     assert run_and_validate(fn) == 1
 
 
+def test_cancellation_depends_on_arithmetic_grouping():
+    def fn():
+        x = bb(1e20)
+        return Array((1 + x) - 1e20, 1 + (x - 1e20))
+
+    assert run_and_validate(fn) == Array(0, 1)
+
+
 @given(n=floats)
 def test_num_unary(n):
     def fn():
