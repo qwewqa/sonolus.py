@@ -92,17 +92,14 @@ Details:
 
 ### Precision and Range
 
-Sonolus uses 32-bit floats. Sonolus.py aims for that precision or better but doesn't guarantee it.
+Sonolus uses 32-bit floats. Sonolus.py aims for that precision or better but does not guarantee it in all cases.
 The compiler preserves arithmetic grouping. It can evaluate constant expressions using Python's 64-bit
-floats, so rounding can vary with the optimization level. Don't rely on the sign of zero.
+floats, so rounding can vary with the optimization level. The sign of zero is not guaranteed.
 
 Finite values must stay within the range of a 32-bit float. You can use `math.inf` and `-math.inf`
 as inputs. Operations with an infinite operand can return infinity. Division by zero, overflow from
-finite inputs, and NaN inputs or results are unsupported.
-
-In compiled code, `int`, `round`, `math.trunc`, `math.floor`, and `math.ceil` leave infinities unchanged,
-and `//` rounds the floating-point quotient down if either operand is infinite. For example,
-`-1 // math.inf` gives `0` and `math.inf // 2` gives `math.inf`.
+finite inputs, and NaN inputs or results are unsupported. These cases can go undetected at compile time
+and cause unexpected behavior at runtime.
 
 ## Array
 
