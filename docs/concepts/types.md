@@ -15,8 +15,12 @@ Typically, `Num` isn't directly used in code since `int`, `float`, and `bool` ar
 The main exception is for instance checking (`isinstance` or `match` patterns), where `Num` is the only supported
 way to check for numeric or boolean values.
 
-The Sonolus app uses 32-bit floating-point numbers for all numeric values, so precision may be lower compared to Python
-when running within Sonolus.
+Sonolus uses 32-bit floats. Sonolus.py aims for that precision or better, but makes no precision guarantee.
+Higher optimization levels can evaluate more constant expressions with 64-bit floats, as Python does.
+Allow for rounding near thresholds, even when only the optimization level changes.
+
+The compiler preserves arithmetic grouping. If `a` and `b` are constants, `x + (a + b)` lets the compiler
+add them at compile time. In `x + a + b`, it adds `x` and `a` first.
 
 Finite numbers must be within the 32-bit floating-point range. You can use `math.inf` and `-math.inf` as bounds.
 An infinite result is supported if and only if at least one operand is infinite, as in `math.inf / 2`.
@@ -26,7 +30,7 @@ In compiled code, `int`, `round`, `math.trunc`, `math.floor` and `math.ceil` pre
 result is still a floating-point number. With an infinite operand, `//` rounds the quotient down. For example,
 `-1 // math.inf` is zero and `math.inf // 2` is infinite. Python gives different results in these cases.
 
-Algebraic simplifications can change the sign of zero. Avoid relying on that sign, for example in `math.atan2`.
+Compilation can change the sign of zero. Avoid relying on that sign, for example in `math.atan2`.
 
 You can import `Num` from `sonolus.script.num`:
 
@@ -49,10 +53,6 @@ Nums support most of the standard Python operations:
 - Comparison operators: `==`, `!=`, `<`, `>`, `<=`, `>=`
 - Arithmetic operators: `+`, `-`, `*`, `/`, `//`, `%`, `**`
 - Unary operators: `+`, `-`
-
-!!! note
-    Floating point precision may be lower when running on Sonolus compared to Python.
-    Care should be taken when performing precision-sensitive operations.
 
 As in regular Python, `0` is considered `False`, while any non-zero value is considered `True`.
 
