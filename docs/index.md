@@ -29,8 +29,9 @@ See [Next SEKAI](https://github.com/Next-SEKAI/sonolus-next-sekai-engine) for a 
 engine written with Sonolus.py.
 
 When creating a new project, you may want to use the
-[new project template](https://github.com/qwewqa/sonolus.py-template-project). The
-[`sonolus-py` command line tool](concepts/cli.md) builds and serves a project.
+[new project template](https://github.com/qwewqa/sonolus.py-template-project).
+
+To check, build, or serve a project, use the [`sonolus-py` command line tool](concepts/cli.md).
 
 ## Documentation
 
