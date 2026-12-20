@@ -1,3 +1,8 @@
+### 1.4.0
+
+- Reduced build times and peak memory use, especially for large callbacks.
+- Bug fixes.
+
 ### 1.3.0
 
 - Added configurable entity storage lengths for play, watch, and preview modes.
