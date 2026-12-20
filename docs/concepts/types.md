@@ -15,23 +15,6 @@ Typically, `Num` isn't directly used in code since `int`, `float`, and `bool` ar
 The main exception is for instance checking (`isinstance` or `match` patterns), where `Num` is the only supported
 way to check for numeric or boolean values.
 
-Sonolus uses 32-bit floats. Sonolus.py aims for that precision or better, but makes no precision guarantee.
-Higher optimization levels can evaluate more constant expressions with 64-bit floats, as Python does.
-Allow for rounding near thresholds, even when only the optimization level changes.
-
-The compiler preserves arithmetic grouping. If `a` and `b` are constants, `x + (a + b)` lets the compiler
-add them at compile time. In `x + a + b`, it adds `x` and `a` first.
-
-Finite numbers must be within the 32-bit floating-point range. You can use `math.inf` and `-math.inf` as bounds.
-An infinite result is supported if and only if at least one operand is infinite, as in `math.inf / 2`.
-Division by zero, overflow of finite operands, and NaN inputs or results such as `0 * math.inf` are unsupported.
-
-In compiled code, `int`, `round`, `math.trunc`, `math.floor` and `math.ceil` preserve infinity because the
-result is still a floating-point number. With an infinite operand, `//` rounds the quotient down. For example,
-`-1 // math.inf` is zero and `math.inf // 2` is infinite. Python gives different results in these cases.
-
-Compilation can change the sign of zero. Avoid relying on that sign, for example in `math.atan2`.
-
 You can import `Num` from `sonolus.script.num`:
 
 ```python
@@ -106,6 +89,20 @@ Details:
 - `int`: Equivalent to `math.trunc`.
 - `float`: Validates that the value is a `Num` and returns it as is.
 - `bool`: Returns `True` for a truthy value and `False` for a falsy one.
+
+### Precision and Range
+
+Sonolus uses 32-bit floats. Sonolus.py aims for that precision or better but doesn't guarantee it.
+The compiler preserves arithmetic grouping. It can evaluate constant expressions using Python's 64-bit
+floats, so rounding can vary with the optimization level. Don't rely on the sign of zero.
+
+Finite values must stay within the range of a 32-bit float. You can use `math.inf` and `-math.inf`
+as inputs. Operations with an infinite operand can return infinity. Division by zero, overflow from
+finite inputs, and NaN inputs or results are unsupported.
+
+In compiled code, `int`, `round`, `math.trunc`, `math.floor`, and `math.ceil` leave infinities unchanged,
+and `//` rounds the floating-point quotient down if either operand is infinite. For example,
+`-1 // math.inf` gives `0` and `math.inf // 2` gives `math.inf`.
 
 ## Array
 
